@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -356,6 +357,40 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	t.Log("worker turned the fan's like into a notification the author reads through the API")
 
+	// Chunked uploads keep their sessions in Redis, so the script that checks the per-user limit and
+	// creates a session runs on real Redis here, not only on miniredis: three unfinished uploads are
+	// allowed and a fourth is refused, a session is visible to its creator only and expires in 24 hours.
+	type chunkSession struct {
+		SessionID string `json:"session_id"`
+		Chunks    int    `json:"chunks"`
+		Received  []int  `json:"received"`
+		State     string `json:"state"`
+	}
+	startChunkUpload := func(name string, want int) []byte {
+		t.Helper()
+		return jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": name, "size": 12 << 20, "md5": strings.Repeat("0123456789abcdef", 2)}, want, false)
+	}
+	var chunked chunkSession
+	if err := json.Unmarshal(startChunkUpload("compose-1.mp4", 201), &chunked); err != nil || len(chunked.SessionID) != 32 || chunked.Chunks != 3 {
+		t.Fatal("Compose chunked upload session failed")
+	}
+	startChunkUpload("compose-2.mp4", 201)
+	startChunkUpload("compose-3.mp4", 201)
+	startChunkUpload("compose-4.mp4", 429)
+	var progress chunkSession
+	if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false), &progress); err != nil ||
+		progress.SessionID != chunked.SessionID || progress.Received == nil || len(progress.Received) != 0 || progress.State != "uploading" {
+		t.Fatal("Compose chunked upload progress failed")
+	}
+	request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, fanLogin.Token, nil, "", 404, false)
+	if ttl, err := strconv.Atoi(redis("TTL gostream:upload:v1:session:" + chunked.SessionID)); err != nil || ttl < 86000 || ttl > 86400 {
+		t.Fatalf("the chunked upload session must expire in Redis within 24 hours, TTL %d (%v)", ttl, err)
+	}
+	if redis(fmt.Sprintf("ZCARD gostream:upload:v1:user:%d:sessions", author.ID)) != "3" {
+		t.Fatal("the author's three unfinished uploads must be counted in Redis")
+	}
+	t.Log("three chunked upload sessions created in Redis, the fourth refused; another user cannot see them")
+
 	// While the worker is stopped, a new comment waits in the outbox.
 	run(true, "stop", "--timeout", "8", "worker")
 	if run(false, "inspect", "--format", "{{.State.ExitCode}}", workerID) != "0" {
@@ -390,6 +425,8 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	request(apiBase, "GET", "/me", login.Token, nil, "", 200, false)
 	request(apiBase, "GET", fmt.Sprintf("/videos/%d", published.ID), "", nil, "", 200, false)
+	// An unfinished chunked upload outlives the API container, as its session is in Redis.
+	request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false)
 	if !bytes.Equal(request(apiBase, "GET", upload.PlayURL, "", nil, "", 200, false), mp4) {
 		t.Fatal("media missing after container recreation")
 	}
@@ -411,7 +448,7 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if unread, count := fanNotifications(apiBase); unread["like.created"] != 1 || unread["comment.created"] != 1 || count != 2 {
 		t.Fatalf("after recreation the author must read both notifications as unread, got %v and count %d", unread, count)
 	}
-	t.Log("after down/up: account/JWT, video record, uploaded file, Redis value, RabbitMQ message and notification retained; the waiting comment became a notification")
+	t.Log("after down/up: account/JWT, video record, chunked upload session, uploaded file, Redis value, RabbitMQ message and notification retained; the waiting comment became a notification")
 }
 
 // notificationHints opens a notification stream with the token, as the page does. The first

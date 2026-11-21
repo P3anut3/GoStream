@@ -98,20 +98,20 @@ func newServer(addr string, handler http.Handler, hub *notification.Hub) *http.S
 	return server
 }
 
-// openRedis 创建可选的 Redis 客户端（缓存、限流计数、登录会话和新通知提示）：未配置时返回 nil，限流和会话改存本进程内存；
-// 连不上只记录日志，之后各功能分别降级：缓存直接读 MySQL，限流单机计数，登录和刷新返回 503，新通知等 Redis 恢复后补发提示。
+// openRedis 创建可选的 Redis 客户端（缓存、限流计数、登录会话、新通知提示和分片上传会话）：未配置时返回 nil，限流和会话改存本进程内存；
+// 连不上只记录日志，之后各功能分别降级：缓存直接读 MySQL，限流单机计数，登录、刷新和分片上传返回 503，新通知等 Redis 恢复后补发提示。
 func openRedis(cfg config.RedisConfig) *redis.Client {
 	if cfg.Addr == "" {
-		log.Printf("未配置 Redis：缓存关闭，限流计数和登录会话只存在本进程内存里（API 重启后需要重新登录），新通知不实时推送")
+		log.Printf("未配置 Redis：缓存关闭，限流计数和登录会话只存在本进程内存里（API 重启后需要重新登录），新通知不实时推送，没有分片上传")
 		return nil
 	}
 	client := newRedisClient(cfg.Addr, cfg.Password)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
-		log.Printf("Redis 暂不可用：缓存直接读 MySQL，限流改为单机计数，登录和刷新会返回 503: %v", err)
+		log.Printf("Redis 暂不可用：缓存直接读 MySQL，限流改为单机计数，登录、刷新和分片上传会返回 503: %v", err)
 	} else {
-		log.Printf("已连接 Redis %s（缓存、限流计数、登录会话和新通知提示）", cfg.Addr)
+		log.Printf("已连接 Redis %s（缓存、限流计数、登录会话、新通知提示和分片上传会话）", cfg.Addr)
 	}
 	return client
 }
@@ -131,7 +131,7 @@ func newRedisClient(addr, password string) *redis.Client {
 	})
 }
 
-// newRouter 注册所有路由。hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询。
+// newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询。
 func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub) *gin.Engine {
 	router := gin.Default()
 	router.SetTrustedProxies(nil)
@@ -204,6 +204,12 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	router.DELETE("/videos/:id", jwt, writeLimit, videos.Delete)
 	router.POST("/uploads/videos", jwt, writeLimit, videos.Upload)
 	router.POST("/uploads/covers", jwt, writeLimit, videos.UploadCover)
+	if redisClient != nil {
+		// 分片上传的会话存在 Redis 里（所有实例共用，到期自动删除）；没有 Redis 就不提供分片上传，页面只用上面的普通上传。
+		chunkUploads := video.NewChunkHandler(video.NewChunkService(&video.RedisChunkStore{Client: redisClient}))
+		router.POST("/uploads/sessions", jwt, writeLimit, chunkUploads.Start)
+		router.GET("/uploads/sessions/:id", jwt, chunkUploads.Status)
+	}
 	router.PUT("/videos/:id/like", jwt, writeLimit, videos.Like)
 	router.GET("/videos/:id/like", jwt, videos.GetLikeStatus)
 	router.DELETE("/videos/:id/like", jwt, writeLimit, videos.UnLike)

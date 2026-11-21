@@ -179,6 +179,8 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 - 合并成功仍进入现有 uploads pending → Publish → published 流程。
 - 覆盖重复分片、越权、超限、过期和中断重试；使用已有清理机制思想处理遗留分片。
 - 不在本阶段引入参考栈没有明确要求的对象存储或转码集群。
+- 计划（2026-11-16）：拆成四步——上传会话（POST /uploads/sessions 创建、GET /uploads/sessions/:id 查进度）；上传分片（PUT /uploads/sessions/:id/chunks/:index，每片校验 MD5、先写临时文件再改名、重复上传同一片不出错）和取消（DELETE /uploads/sessions/:id）；合并（POST /uploads/sessions/:id/complete，按序拼接，校验大小、MD5 和 MP4 文件头，写 uploads pending，同时到达的合并只做一次）和前端（spark-md5、几片同时上传、进度、刷新后续传、取消）；遗留分片清理（接进 cleanup-uploads）。不做秒传：摘要不是凭证。
+- 进度（2026-11-21）：第一步完成。POST /uploads/sessions 用文件名、大小和 MD5 创建上传会话，GET /uploads/sessions/:id 查询会话和已收到的分片（第一步还收不了分片，列表总是空的）。分片 5 MiB、文件最大 1 GiB（最多 205 片）、会话从创建起 24 小时后过期（不滑动）、每人最多 3 个没传完的上传，都由服务端决定。会话存在 Redis：哈希存会话字段，位图记收到的分片（第二步开始写，每个字节高位在前），每个用户一个有序集合（分数是过期时间）数没传完的会话；Lua 脚本一次完成“清掉过期的、数一数、没满才创建”，时间由 Go 传入。会话绑定创建者，别人的、不存在的和 ID 格式不对的都是同一个 404；参数错误 400、满了 429、Redis 出错 503（不外泄内部错误）；没有 Redis 时不注册路由；创建计入写操作额度，查询不限流、不让缓存。MD5 只用于合并后校验，不做秒传。四个业务文件由用户编写，与参考实现一致（只差一处注释空格）。单元测试（miniredis：5 个用户各 20 个并发请求都只成功 3 个、到期那一刻释放名额、位图位序）、Service 与 Handler、路由（401、没有 Redis 时 404、写操作额度）、一次性 Redis 8.10.3 探针（50 个并发请求只成功 3 个）、62 处变异全部被单元测试抓住、全量 276 个顶层测试（MySQL + RabbitMQ）、Linux race、gostream-dev 只重建 api 和 worker（无迁移，两条新路由不带凭证返回 401）、隔离 Compose 浏览器验收（真实 Redis 上第 4 个会话 429、另一个账号 404、容器重建后会话还在）通过。下一步：上传分片与取消。
 
 ### M6：工程交付与面试证据
 
@@ -196,11 +198,11 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 | YAML / env | API/清理命令已接入加载、覆盖和校验 | M1 | 统一配置与部署覆盖 |
 | Vue 3 / TS / Pinia / Router / Vite | 已迁移并通过真实浏览器验收，Vite 8 原生 Rolldown | M1 | 可维护的展示和验收客户端 |
 | Docker Compose | 五服务编排（M4 第二步加入 worker，第五步起 worker 也连 Redis）和持久化重建测试通过 | M1 | 隔离且可复现的环境 |
-| go-redis / Redis | 视频详情 Cache-Aside、最新流时间线与限流计数已使用（go-redis v9），测试用 miniredis | M3 | 缓存、时间线、限流、后续上传会话 |
+| go-redis / Redis | 视频详情 Cache-Aside、最新流时间线、限流计数、登录会话、新通知提示和分片上传会话（M5 第一步）已使用（go-redis v9），测试用 miniredis | M3 | 缓存、时间线、限流、会话、上传会话 |
 | go-cache / singleflight | 视频详情已使用：go-cache 5 秒本地缓存，x/sync singleflight 合并单进程内的回源 | M3 | 短时本地缓存和进程内回源合并 |
 | amqp091-go / RabbitMQ / Worker | cmd/worker 投递员用 amqp091-go 发布点赞、评论事件（M4 第二步），消费者把它们写成通知（第三步） | M4 | 可靠异步通知与后续事件处理 |
 | SSE | GET /notifications/stream 已实现（M4 第五步）：fetch 带 Authorization 读流、Redis 发布订阅传提示、进程内 Hub、25 秒心跳复查会话、退避重连和退回轮询 | M4 | 通知即时提示与重连补读 |
-| 分片上传 / spark-md5 | 未实现 | M5 | 上传恢复与前端分片能力 |
+| 分片上传 / spark-md5 | 服务端上传会话已实现（M5 第一步：创建、查询进度）；分片、合并和 spark-md5 未实现 | M5 | 上传恢复与前端分片能力 |
 | CI / health / pprof | 健康检查已回归；基础 CI 已在 GitHub Actions 运行通过；pprof 待实现 | M1/M6 | 可运行、可回归、可定位 |
 
 对齐的是技术的有效使用与故障处理，不强制复制依赖补丁版本、全部接口或私聊/推荐模型。

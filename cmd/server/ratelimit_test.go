@@ -87,6 +87,13 @@ func TestRouterRateLimits(t *testing.T) {
 						t.Fatalf("marking notifications read shares the write allowance, got %d for %s", response.Code, path)
 					}
 				}
+				if response := do(http.MethodPost, "/uploads/sessions", userA); response.Code != http.StatusTooManyRequests {
+					t.Fatalf("starting a chunked upload shares the write allowance, got %d", response.Code)
+				}
+				// Checking an upload's progress is a read: still answered (404 for an unknown session).
+				if response := do(http.MethodGet, "/uploads/sessions/"+strings.Repeat("a", 32), userA); response.Code != http.StatusNotFound {
+					t.Fatalf("reading an upload's progress must not be limited, got %d", response.Code)
+				}
 				if response := do(http.MethodPost, "/videos", userB); response.Code != http.StatusBadRequest {
 					t.Fatalf("another user has their own allowance, got %d", response.Code)
 				}

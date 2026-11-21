@@ -10,6 +10,8 @@
 
 更新（2026-11-14，M4 第五步）：worker 新增 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD`，并等 Redis 健康后启动（写好通知后经 Redis 发布订阅提示 API）；API 新增推送连接 `GET /notifications/stream`。服务数不变，没有数据库迁移。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，不带凭证访问 `/notifications/stream` 返回 401，Redis 频道 `gostream:notifications:v1` 有 1 个订阅者（API），通知队列和死信队列都是 0。
 
+更新（2026-11-21，M5 第一步）：API 新增分片上传会话 `POST /uploads/sessions`、`GET /uploads/sessions/:id`，会话存在 Redis 里。服务数不变，没有数据库迁移，compose.yaml 也没有改。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，不带凭证访问这两个接口返回 401，API 日志显示 Redis 也用于分片上传会话；Redis 频道 `gostream:notifications:v1` 仍有 1 个订阅者，通知队列和死信队列都是 0。
+
 本机 `gostream-dev` 开发栈已启动，四服务均 healthy；首页返回 200，`/healthz` 和 `/readyz` 均返回 ok。使用全新的开发卷，没有导入原 Windows MySQL 数据。原停止状态的 redis 容器和原本机配置保留。
 
 ## 1. 这一轮解决什么问题
@@ -30,7 +32,7 @@ flowchart LR
     W -.->|redis:6379 发布新通知提示| R
 ```
 
-M3 起 API 通过 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 连接 Redis，用于缓存、限流计数和登录会话（虚线表示运行中 Redis 故障时 API 仍可服务：读请求回源 MySQL，已登录的请求按签名放行，登录和刷新暂时返回 503）。M4 第二步起 worker 从 MySQL 领取发件箱事件、发到 RabbitMQ，第三步起再从通知队列取回事件、写成通知；API 本身不连接 RabbitMQ。第五步起 worker 也用同一组变量连接 Redis，写好通知后往频道 `gostream:notifications:v1` 发布提示，API 订阅这个频道，再推给浏览器的推送连接；Redis 故障时通知照常写入，页面在轮询或重连时看到。
+M3 起 API 通过 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 连接 Redis，用于缓存、限流计数和登录会话，M5 起也存分片上传会话（虚线表示运行中 Redis 故障时 API 仍可服务：读请求回源 MySQL，已登录的请求按签名放行，登录、刷新和分片上传暂时返回 503，普通上传不受影响）。M4 第二步起 worker 从 MySQL 领取发件箱事件、发到 RabbitMQ，第三步起再从通知队列取回事件、写成通知；API 本身不连接 RabbitMQ。第五步起 worker 也用同一组变量连接 Redis，写好通知后往频道 `gostream:notifications:v1` 发布提示，API 订阅这个频道，再推给浏览器的推送连接；Redis 故障时通知照常写入，页面在轮询或重连时看到。
 
 ## 2. 首次启动与日常使用
 
@@ -123,6 +125,8 @@ M4 第四步（2026-11-14）再加上接口层面的检查：作者通过 `GET /
 
 M4 第五步（2026-11-14）再加两项推送检查：作者开着推送连接时，粉丝点赞后 20 秒内连接上出现 `event: notification`；粉丝另登录一次、打开推送连接，再直接删除 Redis 里这个会话的键，连接在下一次心跳（25 秒）时结束。真实浏览器测试中作者的页面不刷新、推送连着（`data-live="yes"`，不轮询），第二个账号点赞、评论后未读数变成 2。本轮带真实浏览器的 `TestComposeEnvironmentIntegration` 通过（约 85 秒，多出来的主要是等这一次心跳；本机记录，不是性能结论）。
 
+M5 第一步（2026-11-21）加上分片上传会话的检查：作者连续创建 3 个会话（201），第 4 个返回 429；查询自己的会话得到 `received: []`、`state: "uploading"`，粉丝查询同一个会话得到 404；在容器里用 redis-cli 确认会话的 TTL 在 86000～86400 秒之间、作者的集合里正好 3 个；重建全部容器后这个会话还能查到（会话在 Redis 里，Redis 开了 AOF）。这样 Lua 脚本在真实 Redis 上也跑过，不只是在 miniredis 里。本轮带真实浏览器的 `TestComposeEnvironmentIntegration` 通过（约 85 秒，本机记录，不是性能结论）。
+
 准备好四个本地镜像后可复现 Compose 测试：
 
 ```powershell
@@ -138,6 +142,6 @@ try {
 
 ## 7. 下一步与阅读检查
 
-Vue/TypeScript 迁移和基础 CI 配置已完成，见迁移记录；阶段提交、远端关联及 GitHub 首次 CI 运行也已于 2026-11-02 完成，M1 结束。M2 关注模块也已完成；M3 已接入 Redis；M4 第二步起 worker 向 RabbitMQ 发布事件，第三步起也消费通知队列、写成通知，第五步起经 Redis 提示 API，由 API 推给浏览器；M4 已完成。
+Vue/TypeScript 迁移和基础 CI 配置已完成，见迁移记录；阶段提交、远端关联及 GitHub 首次 CI 运行也已于 2026-11-02 完成，M1 结束。M2 关注模块也已完成；M3 已接入 Redis；M4 第二步起 worker 向 RabbitMQ 发布事件，第三步起也消费通知队列、写成通知，第五步起经 Redis 提示 API，由 API 推给浏览器；M4 已完成。M5 第一步起 API 也在 Redis 里保存分片上传会话。
 
 先尝试回答：API 为什么访问 mysql:3306，而你在 Windows 连接数据库却使用 127.0.0.1:13307？如果只删 API 容器，作品记录和视频文件分别靠什么保留？
