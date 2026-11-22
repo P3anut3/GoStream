@@ -4,17 +4,24 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// fakeChunkStore keeps sessions in a map; err, when set, is what every call returns.
+// fakeChunkStore keeps sessions in a map. err, when set, is what every call returns; markErr and
+// deleteErr fail only those calls, as when the session changes between the check and the write.
 type fakeChunkStore struct {
-	sessions map[string]ChunkSession
-	nows     []time.Time // the now each Create got
-	gets     int
-	err      error
+	sessions  map[string]ChunkSession
+	nows      []time.Time // the now each Create got
+	gets      int
+	marks     []int // the index of every MarkReceived, in order
+	onMark    func(id string, index int)
+	deleted   []string // the sessions Delete removed
+	err       error
+	markErr   error
+	deleteErr error
 }
 
 func (f *fakeChunkStore) Create(_ context.Context, session ChunkSession, now time.Time) error {
@@ -41,9 +48,77 @@ func (f *fakeChunkStore) Get(_ context.Context, id string) (ChunkSession, error)
 	return session, nil
 }
 
-// newTestChunkService returns a service whose clock stands at chunkTestNow.
-func newTestChunkService(store ChunkStore) *ChunkService {
-	service := NewChunkService(store)
+func (f *fakeChunkStore) MarkReceived(_ context.Context, id string, index int) error {
+	f.marks = append(f.marks, index)
+	if f.onMark != nil {
+		f.onMark(id, index)
+	}
+	if f.err != nil {
+		return f.err
+	}
+	if f.markErr != nil {
+		return f.markErr
+	}
+	session, ok := f.sessions[id]
+	if !ok {
+		return ErrChunkSessionNotFound
+	}
+	if session.State != ChunkStateUploading {
+		return ErrChunkSessionNotUploading
+	}
+	if !slices.Contains(session.Received, index) {
+		session.Received = append(session.Received, index)
+		slices.Sort(session.Received)
+	}
+	f.sessions[id] = session
+	return nil
+}
+
+func (f *fakeChunkStore) Delete(_ context.Context, session ChunkSession) error {
+	if f.err != nil {
+		return f.err
+	}
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	stored, ok := f.sessions[session.ID]
+	if !ok {
+		return ErrChunkSessionNotFound
+	}
+	if stored.State != ChunkStateUploading {
+		return ErrChunkSessionNotUploading
+	}
+	delete(f.sessions, session.ID)
+	f.deleted = append(f.deleted, session.ID)
+	return nil
+}
+
+func (f *fakeChunkStore) setState(id, state string) {
+	session := f.sessions[id]
+	session.State = state
+	f.sessions[id] = session
+}
+
+// putChunkSession stores a session of userID for the 10-byte file "0123456789" in chunks of 4
+// bytes: "0123", "4567" and "89". The chunk size is the session's, not the 5 MiB constant.
+func putChunkSession(store *fakeChunkStore, n int, userID uint64) ChunkSession {
+	session := ChunkSession{ID: testChunkID(n), UserID: userID, Filename: "small.mp4", Size: 10, ChunkSize: 4, Chunks: 3,
+		MD5: testMD5, ExpiresAt: chunkTestNow.Add(ChunkSessionTTL), State: ChunkStateUploading}
+	if store.sessions == nil {
+		store.sessions = map[string]ChunkSession{}
+	}
+	store.sessions[session.ID] = session
+	return session
+}
+
+// smallChunk returns chunk index of the file "0123456789" in chunks of 4 bytes.
+func smallChunk(index int) []byte {
+	return []byte("0123456789")[index*4 : min(index*4+4, 10)]
+}
+
+// newTestChunkService returns a service whose clock stands at chunkTestNow and whose chunks go to dir.
+func newTestChunkService(store ChunkStore, dir string) *ChunkService {
+	service := NewChunkService(store, dir)
 	service.now = func() time.Time { return chunkTestNow }
 	return service
 }
@@ -85,7 +160,7 @@ func TestChunkServiceStartRejectsInvalidUploads(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeChunkStore{}
-			if _, err := newTestChunkService(store).Start(context.Background(), 7, tc.filename, tc.size, tc.digest); !errors.Is(err, tc.want) {
+			if _, err := newTestChunkService(store, t.TempDir()).Start(context.Background(), 7, tc.filename, tc.size, tc.digest); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 			if len(store.sessions) != 0 {
@@ -97,7 +172,7 @@ func TestChunkServiceStartRejectsInvalidUploads(t *testing.T) {
 
 func TestChunkServiceStartCreatesASession(t *testing.T) {
 	store := &fakeChunkStore{}
-	service := newTestChunkService(store)
+	service := newTestChunkService(store, t.TempDir())
 	ctx := context.Background()
 	// The name is trimmed and its extension may be upper case; the digest is stored in lower case.
 	session, err := service.Start(ctx, 7, "  我的 Demo.MP4 ", 2*ChunkSize+1, "0123456789ABCDEF0123456789abcdef")
@@ -136,7 +211,7 @@ func TestChunkServiceStartCreatesASession(t *testing.T) {
 
 func TestChunkServiceStartPassesOnStoreErrors(t *testing.T) {
 	for _, storeErr := range []error{ErrTooManyChunkSessions, errors.New("redis: connection refused")} {
-		_, err := newTestChunkService(&fakeChunkStore{err: storeErr}).Start(context.Background(), 7, "demo.mp4", 100, testMD5)
+		_, err := newTestChunkService(&fakeChunkStore{err: storeErr}, t.TempDir()).Start(context.Background(), 7, "demo.mp4", 100, testMD5)
 		if !errors.Is(err, storeErr) {
 			t.Fatalf("got %v, want %v", err, storeErr)
 		}
@@ -145,7 +220,7 @@ func TestChunkServiceStartPassesOnStoreErrors(t *testing.T) {
 
 func TestChunkServiceStatusOnlyForTheOwner(t *testing.T) {
 	store := &fakeChunkStore{}
-	service := newTestChunkService(store)
+	service := newTestChunkService(store, t.TempDir())
 	ctx := context.Background()
 	session, err := service.Start(ctx, 7, "demo.mp4", 100, testMD5)
 	if err != nil {

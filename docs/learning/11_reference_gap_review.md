@@ -9,7 +9,7 @@
 | 模块 | 已实现并有验证的能力 | 现有源码 | 当前边界 |
 | --- | --- | --- | --- |
 | 用户与认证 | 注册、登录、当前用户、bcrypt、JWT 签名/校验、写接口身份来源、refresh token 轮换与重复使用检测、服务端退出与撤销 | internal/user、internal/auth | 没有资料编辑和多设备会话管理 |
-| 上传与媒体 | MP4、JPEG/PNG 上传，大小和类型检查、随机名、本地保存、公开媒体与 Range | internal/video/handler.go、cover.go、storage.go；internal/httpx | 普通上传；分片上传只完成了第一步的上传会话（创建、查询进度，internal/video/chunk*.go），还不能上传分片和续传；不是对象存储 |
+| 上传与媒体 | MP4、JPEG/PNG 上传，大小和类型检查、随机名、本地保存、公开媒体与 Range | internal/video/handler.go、cover.go、storage.go；internal/httpx | 普通上传；分片上传完成了前两步（上传会话、上传分片与取消，internal/video/chunk*.go），还不能合并和续传；不是对象存储 |
 | 发布与作品管理 | 校验资源归属，事务和行锁，发布更新上传状态，详情、个人列表、作者删除 | internal/video/handler.go、model.go | 发布/查询等部分仍直接在 Handler 使用 GORM；删作品不会立即删除物理文件 |
 | 最新 Feed | created_at+id 稳定排序、签名游标、limit+1、组合索引、批量作者/点赞信息、游客/登录状态 | internal/feed；scripts/migrations/005_feed_index.sql | MySQL 最新流与关注流（GET /feed/following）；最新流已有 Redis 时间线（最新 500 条，发布/删除后整条重建）；没有热榜或推荐模型 |
 | 点赞与评论 | 重复点赞/取消的幂等语义、联合唯一约束、评论校验/分页/本人删除、跨账号权限 | internal/video/like*、comment* | 同步 MySQL 写入，同一事务写发件箱事件（M4 第一步），由 worker 发到 RabbitMQ（第二步）并写成作者的通知（第三步），作者在通知页查看（第四步），有新通知时页面实时收到提示（第五步）；还没有已赞列表或 @ 提及 |
@@ -34,7 +34,7 @@
 | Worker / Outbox | 独立消费入口，发布事件从本地消息表补发；API 内也运行部分任务 | 事务 Outbox（M4 第一步）、独立 cmd/worker 投递员（第二步：SKIP LOCKED 领取、确认后标记、退避重试、定期清理）和通知消费者（第三步，同一进程的第二个任务）已实现；清理命令不是消息消费者 | — |
 | SSE / 通知 | 通知持久化、列表/未读/已读与实时流 | 通知持久化（notifications 表，按接收者和事件 ID 去重）、列表、未读数、已读和通知页已实现；SSE 实时提示已实现（M4 第五步：worker 经 Redis 发布订阅提示 API，进程内 Hub 推给 GET /notifications/stream，断开时退回 60 秒轮询） | 跨标签页共用连接、连接规模压测 |
 | Vue 3 / TS / Pinia / Router / Vite | 页面组件、类型约束、状态与路由、前端构建；参考 vite 指向 rolldown-vite 别名 | 已迁移，采用原生 Rolldown 的 Vite 8；构建及浏览器验收通过 | M1 已完成此项；不为复制旧别名降级 |
-| spark-md5 / 分片上传 | 浏览器文件摘要、Redis 会话、上传进度与分片合并 | Redis 上传会话已实现（M5 第一步：绑定用户、每人 3 个没传完的、Lua 原子检查上限、进度查询）；分片、合并和 spark-md5 未实现 | M5 第二、三步 |
+| spark-md5 / 分片上传 | 浏览器文件摘要、Redis 会话、上传进度与分片合并 | Redis 上传会话（M5 第一步：绑定用户、每人 3 个没传完的、Lua 原子检查上限、进度查询）和上传分片与取消（第二步：每片校验长度和 MD5、临时文件改名、位图记录、取消释放名额）已实现；合并和 spark-md5 未实现 | M5 第三步 |
 | Docker Compose | MySQL/Redis/RabbitMQ/API/Worker/前端、网络、卷和健康依赖 | 五服务已验收（M4 第二步加入 worker，复用 API 镜像）；Vue 构建产物由 API 镜像提供 | M1 环境就绪，worker 在 M4 第二步加入 |
 | CI / miniredis / pprof | 自动 Go 检查与前端构建、Redis 测试替身、性能诊断 | 基础 CI 已在 GitHub Actions 运行通过；miniredis 已用于缓存测试；无 pprof | 诊断与性能在 M6 |
 
@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | 关注/取关、关注与粉丝列表/计数、关注流 | social 和 feed.ListByFollowing | 关注/取关/状态与关注流已实现；粉丝列表/计数待做 |
 | 通知列表、未读、已读、SSE | worker/notificationworker.go、ssehub.go | 高：异步主线的用户可见结果；通知写入（第三步）、列表、未读和已读（第四步）、SSE（第五步）已完成 |
-| 分片、进度查询、合并、恢复上传 | video/chunk_handler.go | 高：完整技术栈对齐的一部分；会话和进度查询已完成（M5 第一步），上传分片、合并和恢复上传待做 |
+| 分片、进度查询、合并、恢复上传 | video/chunk_handler.go | 高：完整技术栈对齐的一部分；会话、进度查询（M5 第一步）和上传分片、取消（第二步）已完成，合并和恢复上传待做 |
 | Refresh Token、服务端登出/撤销、限流 | account/service.go、middleware/jwt、ratelimit | 已在 M3 实现：限流（internal/ratelimit：固定窗口，Redis 故障降级为单机计数）；刷新与撤销（internal/auth/session.go：Redis 会话、refresh token 轮换与重复使用检测，退出后 access token 立刻失效） |
 | 点赞榜、热榜、话题流 | feed 的排行/快照/ZSET 和 ListByTag | 可在缓存/事件基础完成后扩展，热度统计与 MQ 结合 |
 | 头像、简介、改名改密、主页统计、已赞列表 | account、video/like | 后续补齐普通业务，不阻塞核心中间件主线 |
@@ -103,4 +103,4 @@ M1 和 M6 的分工：M1 先建立基础自动检查，不等到功能全部完�
 
 JWT 身份与目标资源 ID 的区别、权限落在实际写条件中；发布和清理的行锁协调；上传文件与数据库的补偿边界；幂等点赞和联合唯一约束；组合游标和联合索引；批量组装避免逐条查询；健康检查与依赖就绪；容器内服务地址、普通用户权限和 MySQL 停机恢复。
 
-这些已有源码和验收记录支撑。Redis 缓存命中率、MQ 消费吞吐、SSE 连接规模（推送已实现，但没有做压测）、分片续传（只完成了第一步的上传会话）、生产 QPS 等还没有实现或测量，不能写成已完成成果。
+这些已有源码和验收记录支撑。Redis 缓存命中率、MQ 消费吞吐、SSE 连接规模（推送已实现，但没有做压测）、分片续传（完成了上传会话、上传分片与取消，还不能合并和在页面上续传）、生产 QPS 等还没有实现或测量，不能写成已完成成果。

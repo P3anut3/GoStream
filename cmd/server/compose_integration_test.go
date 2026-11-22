@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -374,7 +375,10 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if err := json.Unmarshal(startChunkUpload("compose-1.mp4", 201), &chunked); err != nil || len(chunked.SessionID) != 32 || chunked.Chunks != 3 {
 		t.Fatal("Compose chunked upload session failed")
 	}
-	startChunkUpload("compose-2.mp4", 201)
+	var second chunkSession
+	if err := json.Unmarshal(startChunkUpload("compose-2.mp4", 201), &second); err != nil || len(second.SessionID) != 32 {
+		t.Fatal("Compose second chunked upload session failed")
+	}
 	startChunkUpload("compose-3.mp4", 201)
 	startChunkUpload("compose-4.mp4", 429)
 	var progress chunkSession
@@ -390,6 +394,52 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatal("the author's three unfinished uploads must be counted in Redis")
 	}
 	t.Log("three chunked upload sessions created in Redis, the fourth refused; another user cannot see them")
+
+	// The chunks go into the uploads volume, written by the API's non-root user: the last chunk of the
+	// 12 MiB upload (2 MiB) is stored and marked, one that does not match its digest is refused, and
+	// cancelling the second upload frees its slot and removes its chunks.
+	putChunk := func(id string, index int, body []byte, digest string, want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/uploads/sessions/%s/chunks/%d", apiBase, id, index), bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+login.Token)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("X-Chunk-MD5", digest)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("test HTTP request PUT chunk %d failed", index)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("PUT chunk %d expected %d, got %d", index, want, resp.StatusCode)
+		}
+	}
+	lastChunk := bytes.Repeat([]byte("c"), 2<<20)
+	lastSum := md5.Sum(lastChunk)
+	putChunk(chunked.SessionID, 2, lastChunk, hex.EncodeToString(lastSum[:]), 204)
+	putChunk(chunked.SessionID, 2, lastChunk, strings.Repeat("0", 32), 400)
+	putChunk(second.SessionID, 0, lastChunk, hex.EncodeToString(lastSum[:]), 400)
+	receivedChunks := func() []int {
+		t.Helper()
+		var progress chunkSession
+		if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false), &progress); err != nil {
+			t.Fatal("Compose chunked upload progress failed")
+		}
+		return progress.Received
+	}
+	if received := receivedChunks(); len(received) != 1 || received[0] != 2 {
+		t.Fatalf("the stored chunk must be marked, received %v", received)
+	}
+	if run(true, "exec", "-T", "api", "ls", "/app/uploads/chunks/"+chunked.SessionID) != "2.part" {
+		t.Fatal("the chunk must be in the uploads volume, without a temporary file")
+	}
+	request(apiBase, "DELETE", "/uploads/sessions/"+second.SessionID, fanLogin.Token, nil, "", 404, false)
+	request(apiBase, "DELETE", "/uploads/sessions/"+second.SessionID, login.Token, nil, "", 204, false)
+	request(apiBase, "GET", "/uploads/sessions/"+second.SessionID, login.Token, nil, "", 404, false)
+	startChunkUpload("compose-4.mp4", 201)
+	t.Log("a chunk stored in the uploads volume and marked in Redis, a wrong one refused; cancelling freed a slot")
 
 	// While the worker is stopped, a new comment waits in the outbox.
 	run(true, "stop", "--timeout", "8", "worker")
@@ -425,8 +475,16 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	request(apiBase, "GET", "/me", login.Token, nil, "", 200, false)
 	request(apiBase, "GET", fmt.Sprintf("/videos/%d", published.ID), "", nil, "", 200, false)
-	// An unfinished chunked upload outlives the API container, as its session is in Redis.
-	request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false)
+	// An unfinished chunked upload outlives the API container: its session is in Redis and its chunks
+	// in the uploads volume, so it can go on where it stopped. Cancelling it then removes its chunks.
+	if received := receivedChunks(); len(received) != 1 || received[0] != 2 {
+		t.Fatalf("after recreation the stored chunk must still be marked, received %v", received)
+	}
+	if run(true, "exec", "-T", "api", "ls", "/app/uploads/chunks/"+chunked.SessionID) != "2.part" {
+		t.Fatal("the chunk must still be in the uploads volume")
+	}
+	request(apiBase, "DELETE", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 204, false)
+	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e /app/uploads/chunks/"+chunked.SessionID)
 	if !bytes.Equal(request(apiBase, "GET", upload.PlayURL, "", nil, "", 200, false), mp4) {
 		t.Fatal("media missing after container recreation")
 	}

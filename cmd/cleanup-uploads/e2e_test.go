@@ -133,7 +133,7 @@ func runCleanupConfigScenario(t *testing.T, ctx context.Context, binary string, 
 	if err := os.MkdirAll(configDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	yamlBody := fmt.Sprintf("http:\n  addr: \"127.0.0.1:8080\"\nstorage:\n  video_dir: %q\n  cover_dir: %q\n", yamlVideo, yamlCover)
+	yamlBody := fmt.Sprintf("http:\n  addr: \"127.0.0.1:8080\"\nstorage:\n  video_dir: %q\n  cover_dir: %q\n  chunk_dir: \"uploads/chunks\"\n", yamlVideo, yamlCover)
 	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(yamlBody), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func runCleanupConfigScenario(t *testing.T, ctx context.Context, binary string, 
 		for _, entry := range os.Environ() {
 			key, _, _ := strings.Cut(entry, "=")
 			switch strings.ToUpper(key) {
-			case "GOSTREAM_DSN", "JWT_SECRET", "GOSTREAM_FEED_CURSOR_SECRET", "GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR":
+			case "GOSTREAM_DSN", "JWT_SECRET", "GOSTREAM_FEED_CURSOR_SECRET", "GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR", "GOSTREAM_CHUNK_DIR":
 				continue
 			}
 			cmd.Env = append(cmd.Env, entry)

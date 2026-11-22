@@ -21,6 +21,10 @@ func applyEnv(cfg *Config) {
 		cfg.Storage.CoverDir = value
 	}
 
+	if value, exists := os.LookupEnv("GOSTREAM_CHUNK_DIR"); exists {
+		cfg.Storage.ChunkDir = value
+	}
+
 	if value, exists := os.LookupEnv("GOSTREAM_REDIS_ADDR"); exists {
 		cfg.Redis.Addr = value
 	}

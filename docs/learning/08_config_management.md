@@ -76,6 +76,7 @@ type HTTPConfig struct {
 type StorageConfig struct {
 	VideoDir string `yaml:"video_dir"`
 	CoverDir string `yaml:"cover_dir"`
+	ChunkDir string `yaml:"chunk_dir"` // M5 第二步加入：分片上传还没合并的分片
 }
 
 type DatabaseConfig struct {

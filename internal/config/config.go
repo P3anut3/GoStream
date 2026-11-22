@@ -15,6 +15,8 @@ type HTTPConfig struct {
 type StorageConfig struct {
 	VideoDir string `yaml:"video_dir"`
 	CoverDir string `yaml:"cover_dir"`
+	// ChunkDir 存放分片上传还没合并的分片，每个上传会话一个子目录；没有对外访问的路由。
+	ChunkDir string `yaml:"chunk_dir"`
 }
 
 // RedisConfig 是可选的缓存连接：Addr 为空表示不启用缓存，业务直接读写 MySQL。

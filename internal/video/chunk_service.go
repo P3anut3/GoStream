@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
+	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,6 +19,11 @@ type ChunkStore interface {
 	Create(ctx context.Context, session ChunkSession, now time.Time) error
 	// Get 读出会话和已经收到的分片；不存在或已过期时返回 ErrChunkSessionNotFound。
 	Get(ctx context.Context, id string) (ChunkSession, error)
+	// MarkReceived 记下第 index 片已经收到；会话不存在时返回 ErrChunkSessionNotFound，
+	// 不再接收分片时返回 ErrChunkSessionNotUploading。
+	MarkReceived(ctx context.Context, id string, index int) error
+	// Delete 删除会话并空出名额；返回的错误同 MarkReceived。
+	Delete(ctx context.Context, session ChunkSession) error
 }
 
 // 编译期检查：RedisChunkStore 必须实现 ChunkStore，方法签名对不上时这里直接编译失败。
@@ -23,11 +31,12 @@ var _ ChunkStore = (*RedisChunkStore)(nil)
 
 type ChunkService struct {
 	store ChunkStore
+	dir   string           // 分片目录：每个会话在里面有一个用会话 ID 命名的子目录
 	now   func() time.Time // 当前时间；测试里换成固定的时间
 }
 
-func NewChunkService(store ChunkStore) *ChunkService {
-	return &ChunkService{store: store, now: time.Now}
+func NewChunkService(store ChunkStore, dir string) *ChunkService {
+	return &ChunkService{store: store, dir: dir, now: time.Now}
 }
 
 // Start 检查要上传的文件，为 userID 创建上传会话。分片大小、片数和过期时间都由服务端决定。
@@ -77,6 +86,53 @@ func (s *ChunkService) Status(ctx context.Context, userID uint64, id string) (Ch
 		return ChunkSession{}, ErrChunkSessionNotFound
 	}
 	return session, nil
+}
+
+// UploadChunk 保存 userID 上传的第 index 片：先写文件，写好了再在位图里记下。
+// digest 是这一片的 MD5，body 是这一片的内容；同一片可以重传，结果一样。
+func (s *ChunkService) UploadChunk(ctx context.Context, userID uint64, id string, index int, digest string, body io.Reader) error {
+	// 不存在、过期、别人的、ID 格式不对：都是 ErrChunkSessionNotFound。
+	session, err := s.Status(ctx, userID, id)
+	if err != nil {
+		return err
+	}
+	if session.State != ChunkStateUploading {
+		return ErrChunkSessionNotUploading
+	}
+	if index < 0 || index >= session.Chunks {
+		return ErrInvalidChunkIndex
+	}
+	digest = strings.ToLower(digest)
+	if !isLowerHex32(digest) {
+		return ErrInvalidMD5
+	}
+	// 先写文件，再记位图：位图里是 1，就一定有完整的文件。
+	if err := saveChunk(s.sessionDir(id), index, chunkLength(session, index), digest, body); err != nil {
+		return err
+	}
+	return s.store.MarkReceived(ctx, id, index)
+}
+
+// Cancel 取消 userID 自己的上传：先删 Redis 里的会话、空出名额，再删磁盘上的分片。
+func (s *ChunkService) Cancel(ctx context.Context, userID uint64, id string) error {
+	session, err := s.Status(ctx, userID, id)
+	if err != nil {
+		return err
+	}
+	if err := s.store.Delete(ctx, session); err != nil {
+		return err
+	}
+	// 会话删掉了，名额也空出来了，取消已经生效；目录删不掉只记日志，留给第四步的清理。
+	if err := os.RemoveAll(s.sessionDir(id)); err != nil {
+		log.Printf("删除分片目录失败: %v", err)
+	}
+	return nil
+}
+
+// sessionDir 是会话 id 的分片目录。调用前 id 必须已经检查过格式：
+// 空的 id 会让它变成整个分片目录，RemoveAll 就会删掉所有人的分片。
+func (s *ChunkService) sessionDir(id string) string {
+	return filepath.Join(s.dir, id)
 }
 
 // newChunkSessionID 用 16 字节随机数生成会话 ID（32 个十六进制字符），别人猜不到。

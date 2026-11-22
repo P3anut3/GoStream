@@ -97,6 +97,16 @@ func TestRouterRateLimits(t *testing.T) {
 				if response := do(http.MethodPost, "/videos", userB); response.Code != http.StatusBadRequest {
 					t.Fatalf("another user has their own allowance, got %d", response.Code)
 				}
+				// Chunks have an allowance of their own: with every write used up, a chunk still reaches
+				// its handler (404 for an unknown session), while cancelling an upload is a write.
+				session := "/uploads/sessions/" + strings.Repeat("a", 32)
+				if response := do(http.MethodPut, session+"/chunks/0", userA); response.Code != http.StatusNotFound {
+					t.Fatalf("chunks must not use the write allowance, got %d", response.Code)
+				}
+				if response := do(http.MethodDelete, session, userA); response.Code != http.StatusTooManyRequests {
+					t.Fatalf("cancelling an upload shares the write allowance, got %d", response.Code)
+				}
+				expectLimit("chunk", 300, http.MethodPut, session+"/chunks/0", userB, http.StatusNotFound, 60)
 			}
 			// Reads are not limited in this step.
 			for range 100 {
@@ -110,6 +120,7 @@ func TestRouterRateLimits(t *testing.T) {
 					"gostream:ratelimit:v1:register:ip:192.0.2.1": time.Hour,
 					"gostream:ratelimit:v1:refresh:ip:192.0.2.1":  time.Minute,
 					"gostream:ratelimit:v1:write:user:7":          time.Minute,
+					"gostream:ratelimit:v1:chunk:user:8":          time.Minute,
 				} {
 					if ttl := redisServer.TTL(key); ttl <= 0 || ttl > window {
 						t.Fatalf("%s must be a counter that expires within %v, TTL %v", key, window, ttl)

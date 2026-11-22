@@ -17,6 +17,7 @@ func newTestStorage(t *testing.T) appconfig.StorageConfig {
 	return appconfig.StorageConfig{
 		VideoDir: filepath.Join(root, "video-files"),
 		CoverDir: filepath.Join(root, "cover-files"),
+		ChunkDir: filepath.Join(root, "chunk-files"),
 	}
 }
 

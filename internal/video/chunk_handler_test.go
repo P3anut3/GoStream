@@ -15,9 +15,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// newTestChunkRouter serves the chunk routes as userID, as the JWT middleware would; userID 0
-// stands for a route that forgot the middleware.
-func newTestChunkRouter(store ChunkStore, userID uint64) *gin.Engine {
+// newTestChunkRouter serves the chunk routes of service as userID, as the JWT middleware would;
+// userID 0 stands for a route that forgot the middleware.
+func newTestChunkRouter(service *ChunkService, userID uint64) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -25,9 +25,11 @@ func newTestChunkRouter(store ChunkStore, userID uint64) *gin.Engine {
 			c.Set("userID", userID)
 		}
 	})
-	handler := NewChunkHandler(newTestChunkService(store))
+	handler := NewChunkHandler(service)
 	router.POST("/uploads/sessions", handler.Start)
 	router.GET("/uploads/sessions/:id", handler.Status)
+	router.PUT("/uploads/sessions/:id/chunks/:index", handler.UploadChunk)
+	router.DELETE("/uploads/sessions/:id", handler.Cancel)
 	return router
 }
 
@@ -72,7 +74,7 @@ func expectChunkSession(t *testing.T, response *httptest.ResponseRecorder, sessi
 
 func TestChunkHandlerStart(t *testing.T) {
 	store := &fakeChunkStore{}
-	response := serveChunk(newTestChunkRouter(store, 7), http.MethodPost, "/uploads/sessions",
+	response := serveChunk(newTestChunkRouter(newTestChunkService(store, t.TempDir()), 7), http.MethodPost, "/uploads/sessions",
 		`{"filename":"我的 demo.mp4","size":10485761,"md5":"`+testMD5+`"}`)
 	if response.Code != http.StatusCreated {
 		t.Fatalf("got %d %s, want 201", response.Code, response.Body.String())
@@ -110,7 +112,7 @@ func TestChunkHandlerStartErrors(t *testing.T) {
 		{name: "redis_down", storeErr: errors.New("dial tcp redis:6379: connection refused"), body: body("a.mp4", "100", testMD5), want: 503, message: "上传服务暂时不可用，请稍后再试"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			response := serveChunk(newTestChunkRouter(&fakeChunkStore{err: tc.storeErr}, 7), http.MethodPost, "/uploads/sessions", tc.body)
+			response := serveChunk(newTestChunkRouter(newTestChunkService(&fakeChunkStore{err: tc.storeErr}, t.TempDir()), 7), http.MethodPost, "/uploads/sessions", tc.body)
 			if response.Code != tc.want {
 				t.Fatalf("got %d %s, want %d", response.Code, response.Body.String(), tc.want)
 			}
@@ -121,14 +123,14 @@ func TestChunkHandlerStartErrors(t *testing.T) {
 	}
 	// Without a user the route forgot the JWT middleware: a server error, and nothing is stored.
 	store := &fakeChunkStore{}
-	if response := serveChunk(newTestChunkRouter(store, 0), http.MethodPost, "/uploads/sessions", body("a.mp4", "100", testMD5)); response.Code != http.StatusInternalServerError || len(store.sessions) != 0 {
+	if response := serveChunk(newTestChunkRouter(newTestChunkService(store, t.TempDir()), 0), http.MethodPost, "/uploads/sessions", body("a.mp4", "100", testMD5)); response.Code != http.StatusInternalServerError || len(store.sessions) != 0 {
 		t.Fatalf("without a user: got %d and %d sessions, want 500 and none", response.Code, len(store.sessions))
 	}
 }
 
 func TestChunkHandlerStatus(t *testing.T) {
 	store := &fakeChunkStore{}
-	session, err := newTestChunkService(store).Start(context.Background(), 7, "我的 demo.mp4", 2*ChunkSize+1, testMD5)
+	session, err := newTestChunkService(store, t.TempDir()).Start(context.Background(), 7, "我的 demo.mp4", 2*ChunkSize+1, testMD5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +140,7 @@ func TestChunkHandlerStatus(t *testing.T) {
 			t.Fatalf("a user's upload must not be cached, got Cache-Control %q and Vary %q", response.Header().Get("Cache-Control"), response.Header().Get("Vary"))
 		}
 	}
-	owner := newTestChunkRouter(store, 7)
+	owner := newTestChunkRouter(newTestChunkService(store, t.TempDir()), 7)
 	path := "/uploads/sessions/" + session.ID
 	// No chunk yet: an empty list, not null.
 	response := serveChunk(owner, http.MethodGet, path, "")
@@ -156,7 +158,7 @@ func TestChunkHandlerStatus(t *testing.T) {
 	// Someone else's session, a missing one and a malformed ID give the same 404.
 	var bodies []string
 	for _, response := range []*httptest.ResponseRecorder{
-		serveChunk(newTestChunkRouter(store, 8), http.MethodGet, path, ""),
+		serveChunk(newTestChunkRouter(newTestChunkService(store, t.TempDir()), 8), http.MethodGet, path, ""),
 		serveChunk(owner, http.MethodGet, "/uploads/sessions/"+testChunkID(404), ""),
 		serveChunk(owner, http.MethodGet, "/uploads/sessions/not-a-session", ""),
 	} {
@@ -176,7 +178,7 @@ func TestChunkHandlerStatus(t *testing.T) {
 		t.Fatalf("got %d %s, want 503 without Redis' error", response.Code, response.Body.String())
 	}
 	store.err = nil
-	if response := serveChunk(newTestChunkRouter(store, 0), http.MethodGet, path, ""); response.Code != http.StatusInternalServerError {
+	if response := serveChunk(newTestChunkRouter(newTestChunkService(store, t.TempDir()), 0), http.MethodGet, path, ""); response.Code != http.StatusInternalServerError {
 		t.Fatalf("without a user: got %d, want 500", response.Code)
 	}
 }

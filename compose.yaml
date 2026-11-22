@@ -73,6 +73,7 @@ services:
       GOSTREAM_HTTP_ADDR: 0.0.0.0:8080
       GOSTREAM_VIDEO_DIR: /app/uploads/videos
       GOSTREAM_COVER_DIR: /app/uploads/covers
+      GOSTREAM_CHUNK_DIR: /app/uploads/chunks
     ports:
       - "127.0.0.1:${COMPOSE_API_PORT:-19080}:8080"
     volumes:

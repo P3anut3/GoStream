@@ -117,3 +117,70 @@ func receivedChunks(bitmap []byte, chunks int) []int {
 	}
 	return received
 }
+
+// markChunkScript 在会话还在接收分片时记下一片：检查状态和设置位图在一步里完成，
+// 第三步开始合并以后，晚到的分片就记不上了。KEYS[1] 是会话哈希，KEYS[2] 是位图，ARGV[1] 是分片序号。
+// 位图的过期时间设成会话里记的过期时间，两者同时消失。
+// 返回 1 表示记下了，0 表示会话已经不接收分片，-1 表示会话不存在。
+var markChunkScript = redis.NewScript(`
+local session = redis.call('HMGET', KEYS[1], 'state', 'expires')
+if not session[1] then
+  return -1
+end
+if session[1] ~= 'uploading' then
+  return 0
+end
+redis.call('SETBIT', KEYS[2], ARGV[1], 1)
+redis.call('EXPIREAT', KEYS[2], session[2])
+return 1
+`)
+
+// MarkReceived 在位图里记下第 index 片已经收到；同一片记两次和记一次一样。
+// 会话不存在时返回 ErrChunkSessionNotFound，不再接收分片时返回 ErrChunkSessionNotUploading。
+func (s *RedisChunkStore) MarkReceived(ctx context.Context, id string, index int) error {
+	keys := []string{chunkSessionKey(id), chunkBitmapKey(id)}
+	result, err := markChunkScript.Run(ctx, s.Client, keys, index).Int()
+	if err != nil {
+		return fmt.Errorf("记录分片失败: %w", err)
+	}
+	return chunkScriptResult(result)
+}
+
+// deleteChunkSessionScript 删除一个还在接收分片的会话：会话哈希、位图，以及它在用户集合里占的名额。
+// KEYS[1] 是会话哈希，KEYS[2] 是位图，KEYS[3] 是用户的有序集合，ARGV[1] 是会话 ID。返回值和 markChunkScript 一样。
+var deleteChunkSessionScript = redis.NewScript(`
+local state = redis.call('HGET', KEYS[1], 'state')
+if not state then
+  return -1
+end
+if state ~= 'uploading' then
+  return 0
+end
+redis.call('DEL', KEYS[1], KEYS[2])
+redis.call('ZREM', KEYS[3], ARGV[1])
+return 1
+`)
+
+// Delete 删除会话并空出名额（取消上传）；磁盘上的分片由调用方删除。返回的错误同 MarkReceived。
+func (s *RedisChunkStore) Delete(ctx context.Context, session ChunkSession) error {
+	keys := []string{chunkSessionKey(session.ID), chunkBitmapKey(session.ID), userChunkSessionsKey(session.UserID)}
+	result, err := deleteChunkSessionScript.Run(ctx, s.Client, keys, session.ID).Int()
+	if err != nil {
+		return fmt.Errorf("删除上传会话失败: %w", err)
+	}
+	return chunkScriptResult(result)
+}
+
+// chunkScriptResult 把两个脚本的返回值翻译成错误。
+func chunkScriptResult(result int) error {
+	switch result {
+	case 1:
+		return nil
+	case 0:
+		return ErrChunkSessionNotUploading
+	case -1:
+		return ErrChunkSessionNotFound
+	default:
+		return fmt.Errorf("上传会话脚本返回了意外的结果 %d", result)
+	}
+}

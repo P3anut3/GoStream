@@ -8,7 +8,7 @@ import (
 func validConfigFixture() Config {
 	return Config{
 		HTTP:     HTTPConfig{Addr: "127.0.0.1:8080"},
-		Storage:  StorageConfig{VideoDir: "test-media/videos", CoverDir: "test-media/covers"},
+		Storage:  StorageConfig{VideoDir: "test-media/videos", CoverDir: "test-media/covers", ChunkDir: "test-media/chunks"},
 		Database: DatabaseConfig{DSN: "test-user:config-private-marker@tcp(127.0.0.1:13306)/config_test"},
 		Auth:     AuthConfig{JWTSecret: strings.Repeat("j", 32), FeedCursorSecret: strings.Repeat("f", 32)},
 	}
@@ -33,6 +33,7 @@ func TestValidateConfig(t *testing.T) {
 		{"端口超限", func(c *Config) { c.HTTP.Addr = "localhost:65536" }, "端口"},
 		{"空视频目录", func(c *Config) { c.Storage.VideoDir = " \t" }, "视频保存目录"},
 		{"空封面目录", func(c *Config) { c.Storage.CoverDir = " \t" }, "封面保存目录"},
+		{"空分片目录", func(c *Config) { c.Storage.ChunkDir = " \t" }, "分片保存目录"},
 		{"空数据库配置", func(c *Config) { c.Database.DSN = " \t" }, "GOSTREAM_DSN"},
 		{"短JWT密钥", func(c *Config) { c.Auth.JWTSecret = strings.Repeat("j", 31) }, "JWT_SECRET"},
 		{"空白JWT密钥", func(c *Config) { c.Auth.JWTSecret = strings.Repeat(" ", 32) }, "JWT_SECRET"},
@@ -80,6 +81,7 @@ func TestLoadValidatesFinalEnvironmentValues(t *testing.T) {
 		{"无效端口覆盖有效YAML", "GOSTREAM_HTTP_ADDR", "127.0.0.1:65536"},
 		{"空视频目录覆盖有效YAML", "GOSTREAM_VIDEO_DIR", ""},
 		{"空封面目录覆盖有效YAML", "GOSTREAM_COVER_DIR", ""},
+		{"空分片目录覆盖有效YAML", "GOSTREAM_CHUNK_DIR", ""},
 		{"缺少DSN", "GOSTREAM_DSN", ""},
 		{"短JWT密钥", "JWT_SECRET", "private-marker"},
 		{"短游标签名密钥", "GOSTREAM_FEED_CURSOR_SECRET", "private-marker"},
@@ -90,6 +92,7 @@ func TestLoadValidatesFinalEnvironmentValues(t *testing.T) {
 			t.Setenv("GOSTREAM_HTTP_ADDR", cfg.HTTP.Addr)
 			t.Setenv("GOSTREAM_VIDEO_DIR", cfg.Storage.VideoDir)
 			t.Setenv("GOSTREAM_COVER_DIR", cfg.Storage.CoverDir)
+			t.Setenv("GOSTREAM_CHUNK_DIR", cfg.Storage.ChunkDir)
 			t.Setenv("GOSTREAM_DSN", cfg.Database.DSN)
 			t.Setenv("JWT_SECRET", cfg.Auth.JWTSecret)
 			t.Setenv("GOSTREAM_FEED_CURSOR_SECRET", cfg.Auth.FeedCursorSecret)
@@ -99,6 +102,7 @@ func TestLoadValidatesFinalEnvironmentValues(t *testing.T) {
 storage:
   video_dir: "original/videos"
   cover_dir: "original/covers"
+  chunk_dir: "original/chunks"
 `))
 			if err == nil {
 				t.Fatal("覆盖后的无效配置应被 Load 拒绝")

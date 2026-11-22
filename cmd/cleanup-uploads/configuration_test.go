@@ -8,7 +8,7 @@ import (
 )
 
 func TestOpenRuntimeRejectsInvalidConfiguration(t *testing.T) {
-	const validYAML = "http:\n  addr: 127.0.0.1:8080\nstorage:\n  video_dir: media/videos\n  cover_dir: media/covers\n"
+	const validYAML = "http:\n  addr: 127.0.0.1:8080\nstorage:\n  video_dir: media/videos\n  cover_dir: media/covers\n  chunk_dir: media/chunks\n"
 	for _, tc := range []struct {
 		name, body, key, value, dotenv, want string
 	}{
@@ -30,6 +30,7 @@ func TestOpenRuntimeRejectsInvalidConfiguration(t *testing.T) {
 			t.Setenv("GOSTREAM_HTTP_ADDR", "127.0.0.1:8080")
 			t.Setenv("GOSTREAM_VIDEO_DIR", "media/videos")
 			t.Setenv("GOSTREAM_COVER_DIR", "media/covers")
+			t.Setenv("GOSTREAM_CHUNK_DIR", "media/chunks")
 			if tc.key != "" {
 				t.Setenv(tc.key, tc.value)
 			}

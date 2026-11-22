@@ -33,7 +33,7 @@ COPY --from=builder /out/gostream-worker ./gostream-worker
 COPY --from=frontend /web/dist/ ./web/dist/
 COPY internal/config/config.yaml ./internal/config/config.yaml
 
-RUN mkdir -p uploads/videos uploads/covers \
+RUN mkdir -p uploads/videos uploads/covers uploads/chunks \
     && chown -R 10001:10001 /app
 
 ENV GIN_MODE=release \

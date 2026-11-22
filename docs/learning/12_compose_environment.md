@@ -10,6 +10,8 @@
 
 更新（2026-11-14，M4 第五步）：worker 新增 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD`，并等 Redis 健康后启动（写好通知后经 Redis 发布订阅提示 API）；API 新增推送连接 `GET /notifications/stream`。服务数不变，没有数据库迁移。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，不带凭证访问 `/notifications/stream` 返回 401，Redis 频道 `gostream:notifications:v1` 有 1 个订阅者（API），通知队列和死信队列都是 0。
 
+更新（2026-11-21，M5 第二步）：API 新增 `GOSTREAM_CHUNK_DIR: /app/uploads/chunks`，分片存在已有的 `uploads_data` 卷里（不加新卷），镜像里也建了这个目录；新增 `PUT /uploads/sessions/:id/chunks/:index`、`DELETE /uploads/sessions/:id`。服务数不变，没有数据库迁移。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，四条分片路由不带凭证返回 401，卷里的 `/app/uploads` 属于 API 的用户 10001，`chunks/` 在第一次收到分片时建立；Redis 频道仍有 1 个订阅者，通知队列和死信队列都是 0。
+
 更新（2026-11-21，M5 第一步）：API 新增分片上传会话 `POST /uploads/sessions`、`GET /uploads/sessions/:id`，会话存在 Redis 里。服务数不变，没有数据库迁移，compose.yaml 也没有改。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，不带凭证访问这两个接口返回 401，API 日志显示 Redis 也用于分片上传会话；Redis 频道 `gostream:notifications:v1` 仍有 1 个订阅者，通知队列和死信队列都是 0。
 
 本机 `gostream-dev` 开发栈已启动，四服务均 healthy；首页返回 200，`/healthz` 和 `/readyz` 均返回 ok。使用全新的开发卷，没有导入原 Windows MySQL 数据。原停止状态的 redis 容器和原本机配置保留。
@@ -92,7 +94,7 @@ API 启动前等待 MySQL 和 Redis 健康。Redis 只是缓存：运行中故�
 | 卷 | 挂载位置 | 保存什么 |
 | --- | --- | --- |
 | mysql_data | MySQL /var/lib/mysql | 账号、作品、上传记录、点赞、评论 |
-| uploads_data | API /app/uploads | 视频和封面文件 |
+| uploads_data | API /app/uploads | 视频和封面文件，M5 第二步起还有还没合并的分片（`chunks/`） |
 | redis_data | Redis /data | 启用 AOF 后的数据 |
 | rabbitmq_data | RabbitMQ /var/lib/rabbitmq | 节点、持久队列及消息等数据 |
 
@@ -127,6 +129,8 @@ M4 第五步（2026-11-14）再加两项推送检查：作者开着推送连接�
 
 M5 第一步（2026-11-21）加上分片上传会话的检查：作者连续创建 3 个会话（201），第 4 个返回 429；查询自己的会话得到 `received: []`、`state: "uploading"`，粉丝查询同一个会话得到 404；在容器里用 redis-cli 确认会话的 TTL 在 86000～86400 秒之间、作者的集合里正好 3 个；重建全部容器后这个会话还能查到（会话在 Redis 里，Redis 开了 AOF）。这样 Lua 脚本在真实 Redis 上也跑过，不只是在 miniredis 里。本轮带真实浏览器的 `TestComposeEnvironmentIntegration` 通过（约 85 秒，本机记录，不是性能结论）。
 
+M5 第二步（2026-11-21）再加分片的检查：作者给第一个会话传最后一片（2 MiB，204），同一片带错的摘要返回 400，给第二个会话传一片长度不对的返回 400；查询显示收到了第 2 片，`docker compose exec api ls` 看到卷里只有 `2.part`、没有临时文件（API 以非 root 用户建了分片目录）；粉丝取消作者的会话得到 404，作者取消第二个会话得到 204，之后能再建一个会话。重建全部容器后，第 2 片仍然记在位图里、文件仍在卷里；作者取消这个会话后，容器里的分片目录不见了。本轮带真实浏览器的 `TestComposeEnvironmentIntegration` 通过（约 86 秒，本机记录，不是性能结论）。
+
 准备好四个本地镜像后可复现 Compose 测试：
 
 ```powershell
@@ -142,6 +146,6 @@ try {
 
 ## 7. 下一步与阅读检查
 
-Vue/TypeScript 迁移和基础 CI 配置已完成，见迁移记录；阶段提交、远端关联及 GitHub 首次 CI 运行也已于 2026-11-02 完成，M1 结束。M2 关注模块也已完成；M3 已接入 Redis；M4 第二步起 worker 向 RabbitMQ 发布事件，第三步起也消费通知队列、写成通知，第五步起经 Redis 提示 API，由 API 推给浏览器；M4 已完成。M5 第一步起 API 也在 Redis 里保存分片上传会话。
+Vue/TypeScript 迁移和基础 CI 配置已完成，见迁移记录；阶段提交、远端关联及 GitHub 首次 CI 运行也已于 2026-11-02 完成，M1 结束。M2 关注模块也已完成；M3 已接入 Redis；M4 第二步起 worker 向 RabbitMQ 发布事件，第三步起也消费通知队列、写成通知，第五步起经 Redis 提示 API，由 API 推给浏览器；M4 已完成。M5 第一步起 API 也在 Redis 里保存分片上传会话，第二步起分片存在 uploads 卷的 `chunks/` 下。
 
 先尝试回答：API 为什么访问 mysql:3306，而你在 Windows 连接数据库却使用 127.0.0.1:13307？如果只删 API 容器，作品记录和视频文件分别靠什么保留？

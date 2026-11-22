@@ -23,6 +23,11 @@ var (
 	ErrInvalidFilename      = errors.New("文件名必须以 .mp4 结尾，最多 255 个字符")
 	ErrInvalidFileSize      = errors.New("文件大小必须在 1 字节到 1 GiB 之间")
 	ErrInvalidMD5           = errors.New("md5 必须是 32 位十六进制字符串")
+	// 下面四个是上传分片时的错误：第一个返回 409，其余返回 400。
+	ErrChunkSessionNotUploading = errors.New("这个上传已经开始合并或已经完成，不能再改动")
+	ErrInvalidChunkIndex        = errors.New("分片序号必须是这个上传范围内的整数")
+	ErrInvalidChunkSize         = errors.New("分片大小不对")
+	ErrChunkMD5Mismatch         = errors.New("分片内容和 X-Chunk-MD5 对不上，请重传这一片")
 )
 
 // ChunkSession 是一次分片上传的状态，保存在 Redis 里。
@@ -42,6 +47,15 @@ type ChunkSession struct {
 // chunkCount 计算 size 字节的文件要分几片：除法向上取整，最后一片可以不满。
 func chunkCount(size int64) int {
 	return int((size + ChunkSize - 1) / ChunkSize)
+}
+
+// chunkLength 返回第 index 片应该有多少字节：除了最后一片，每片都正好是会话的分片大小，
+// 最后一片是剩下的部分。用会话里记下的分片大小，不用常量。
+func chunkLength(session ChunkSession, index int) int64 {
+	if index == session.Chunks-1 {
+		return session.Size - session.ChunkSize*int64(session.Chunks-1)
+	}
+	return session.ChunkSize
 }
 
 // isLowerHex32 判断 s 是不是 32个小写十六进制字符：会话 ID 和 MD5 都是这个格式。

@@ -30,6 +30,11 @@ func (cfg Config) Validate() error {
 		return errors.New("封面保存目录不能为空")
 	}
 
+	// 分片目录为空时，分片会写进当前目录，取消上传时还可能删错地方，所以也必须配置。
+	if strings.TrimSpace(cfg.Storage.ChunkDir) == "" {
+		return errors.New("分片保存目录不能为空")
+	}
+
 	// Redis 可以不配置；一旦配置了地址，就必须是可连接的 host:port。
 	if strings.TrimSpace(cfg.Redis.Addr) != "" {
 		_, redisPort, err := net.SplitHostPort(cfg.Redis.Addr)

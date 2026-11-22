@@ -205,10 +205,15 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	router.POST("/uploads/videos", jwt, writeLimit, videos.Upload)
 	router.POST("/uploads/covers", jwt, writeLimit, videos.UploadCover)
 	if redisClient != nil {
-		// 分片上传的会话存在 Redis 里（所有实例共用，到期自动删除）；没有 Redis 就不提供分片上传，页面只用上面的普通上传。
-		chunkUploads := video.NewChunkHandler(video.NewChunkService(&video.RedisChunkStore{Client: redisClient}))
+		// 分片上传的会话存在 Redis 里（所有实例共用，到期自动删除），分片存在 storage.ChunkDir；
+		// 没有 Redis 就不提供分片上传，页面只用上面的普通上传。
+		chunkUploads := video.NewChunkHandler(video.NewChunkService(&video.RedisChunkStore{Client: redisClient}, storage.ChunkDir))
+		// 分片单独一个额度：和写操作共用每分钟 60 次的话，传一个 1 GiB 的文件（205 片）至少要 3 分半钟，期间也点不了赞。
+		chunkLimit := ratelimit.Middleware(limiter, ratelimit.Rule{Name: "chunk", Limit: 300, Window: time.Minute}, ratelimit.ByUser)
 		router.POST("/uploads/sessions", jwt, writeLimit, chunkUploads.Start)
 		router.GET("/uploads/sessions/:id", jwt, chunkUploads.Status)
+		router.PUT("/uploads/sessions/:id/chunks/:index", jwt, chunkLimit, chunkUploads.UploadChunk)
+		router.DELETE("/uploads/sessions/:id", jwt, writeLimit, chunkUploads.Cancel)
 	}
 	router.PUT("/videos/:id/like", jwt, writeLimit, videos.Like)
 	router.GET("/videos/:id/like", jwt, videos.GetLikeStatus)

@@ -13,8 +13,16 @@ import (
 	"gostream/internal/auth"
 )
 
-// TestChunkUploadRoutes: chunked uploads exist only with Redis, where their sessions live; both
-// routes need a login, and a session is visible to its creator only.
+// chunkRoutes are the four chunked upload routes, with a session ID in their path.
+var chunkRoutes = []struct{ method, path string }{
+	{http.MethodPost, "/uploads/sessions"},
+	{http.MethodGet, "/uploads/sessions/" + strings.Repeat("a", 32)},
+	{http.MethodPut, "/uploads/sessions/" + strings.Repeat("a", 32) + "/chunks/0"},
+	{http.MethodDelete, "/uploads/sessions/" + strings.Repeat("a", 32)},
+}
+
+// TestChunkUploadRoutes: chunked uploads exist only with Redis, where their sessions live; every
+// route needs a login, and a session is visible to its creator only.
 func TestChunkUploadRoutes(t *testing.T) {
 	secret := []byte("test-only-jwt-secret-at-least-32-bytes")
 	body := `{"filename":"demo.mp4","size":10485761,"md5":"0123456789abcdef0123456789abcdef"}`
@@ -31,13 +39,9 @@ func TestChunkUploadRoutes(t *testing.T) {
 	}
 	// Without Redis there are no chunked uploads: the page keeps uploading in one request.
 	withoutRedis := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil)
-	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		path := "/uploads/sessions"
-		if method == http.MethodGet {
-			path += "/" + strings.Repeat("a", 32)
-		}
-		if response := serve(withoutRedis, method, path, "", body); response.Code != http.StatusNotFound {
-			t.Fatalf("without Redis %s %s must not exist, got %d", method, path, response.Code)
+	for _, route := range chunkRoutes {
+		if response := serve(withoutRedis, route.method, route.path, "", body); response.Code != http.StatusNotFound {
+			t.Fatalf("without Redis %s %s must not exist, got %d", route.method, route.path, response.Code)
 		}
 	}
 
@@ -58,8 +62,10 @@ func TestChunkUploadRoutes(t *testing.T) {
 		}
 		return token
 	}
-	if response := serve(router, http.MethodPost, "/uploads/sessions", "", body); response.Code != http.StatusUnauthorized {
-		t.Fatalf("starting an upload needs a login, got %d", response.Code)
+	for _, route := range chunkRoutes {
+		if response := serve(router, route.method, route.path, "", body); response.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s needs a login, got %d", route.method, route.path, response.Code)
+		}
 	}
 	owner, other := tokenFor(7), tokenFor(8)
 	response := serve(router, http.MethodPost, "/uploads/sessions", owner, body)

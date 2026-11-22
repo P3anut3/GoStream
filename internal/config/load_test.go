@@ -23,6 +23,7 @@ func TestLoadYAML(t *testing.T) {
 	t.Setenv("GOSTREAM_HTTP_ADDR", "127.0.0.1:19080")
 	t.Setenv("GOSTREAM_VIDEO_DIR", "test-media/videos")
 	t.Setenv("GOSTREAM_COVER_DIR", "test-media/covers")
+	t.Setenv("GOSTREAM_CHUNK_DIR", "test-media/chunks")
 	t.Setenv("GOSTREAM_DSN", "test-user:test-password@tcp(127.0.0.1:13306)/config_test")
 	t.Setenv("JWT_SECRET", strings.Repeat("j", 32))
 	t.Setenv("GOSTREAM_FEED_CURSOR_SECRET", strings.Repeat("f", 32))
@@ -31,12 +32,13 @@ func TestLoadYAML(t *testing.T) {
 storage:
   video_dir: "test-media/videos"
   cover_dir: "test-media/covers"
+  chunk_dir: "test-media/chunks"
 `)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("加载合法 YAML 失败: %v", err)
 	}
-	if cfg.HTTP.Addr != "127.0.0.1:19080" || cfg.Storage.VideoDir != "test-media/videos" || cfg.Storage.CoverDir != "test-media/covers" {
+	if cfg.HTTP.Addr != "127.0.0.1:19080" || cfg.Storage.VideoDir != "test-media/videos" || cfg.Storage.CoverDir != "test-media/covers" || cfg.Storage.ChunkDir != "test-media/chunks" {
 		t.Fatal("YAML 字段未正确映射至 HTTP/Storage 配置")
 	}
 }
@@ -79,6 +81,7 @@ func TestLoadEnvironmentOverridesYAML(t *testing.T) {
 	t.Setenv("GOSTREAM_HTTP_ADDR", "127.0.0.1:29080")
 	t.Setenv("GOSTREAM_VIDEO_DIR", "override/videos")
 	t.Setenv("GOSTREAM_COVER_DIR", "override/covers")
+	t.Setenv("GOSTREAM_CHUNK_DIR", "override/chunks")
 	dsn := "test-user:test-password@tcp(127.0.0.1:13306)/config_test"
 	jwtSecret, cursorSecret := strings.Repeat("j", 32), strings.Repeat("f", 32)
 	t.Setenv("GOSTREAM_DSN", dsn)
@@ -89,11 +92,12 @@ func TestLoadEnvironmentOverridesYAML(t *testing.T) {
 storage:
   video_dir: "original/videos"
   cover_dir: "original/covers"
+  chunk_dir: "original/chunks"
 `))
 	if err != nil {
 		t.Fatalf("加载带环境覆盖的配置失败: %v", err)
 	}
-	if cfg.HTTP.Addr != "127.0.0.1:29080" || cfg.Storage.VideoDir != "override/videos" || cfg.Storage.CoverDir != "override/covers" {
+	if cfg.HTTP.Addr != "127.0.0.1:29080" || cfg.Storage.VideoDir != "override/videos" || cfg.Storage.CoverDir != "override/covers" || cfg.Storage.ChunkDir != "override/chunks" {
 		t.Fatal("环境变量应覆盖 YAML 中的非敏感配置")
 	}
 	if cfg.Database.DSN != dsn || cfg.Auth.JWTSecret != jwtSecret || cfg.Auth.FeedCursorSecret != cursorSecret {
@@ -105,13 +109,13 @@ func TestLoadRedisIsOptionalAndPasswordComesFromEnvironment(t *testing.T) {
 	t.Setenv("GOSTREAM_DSN", "test-user:test-password@tcp(127.0.0.1:13306)/config_test")
 	t.Setenv("JWT_SECRET", strings.Repeat("j", 32))
 	t.Setenv("GOSTREAM_FEED_CURSOR_SECRET", strings.Repeat("f", 32))
-	for _, key := range []string{"GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR", "GOSTREAM_REDIS_ADDR", "GOSTREAM_REDIS_PASSWORD"} {
+	for _, key := range []string{"GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR", "GOSTREAM_CHUNK_DIR", "GOSTREAM_REDIS_ADDR", "GOSTREAM_REDIS_PASSWORD"} {
 		t.Setenv(key, "temporary")
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
 		}
 	}
-	base := "http:\n  addr: \"127.0.0.1:8080\"\nstorage:\n  video_dir: \"v\"\n  cover_dir: \"c\"\n"
+	base := "http:\n  addr: \"127.0.0.1:8080\"\nstorage:\n  video_dir: \"v\"\n  cover_dir: \"c\"\n  chunk_dir: \"k\"\n"
 	// Without a redis section or environment the cache stays disabled.
 	cfg, err := Load(writeConfigFixture(t, base))
 	if err != nil || cfg.Redis != (RedisConfig{}) {
@@ -145,7 +149,7 @@ func TestApplyEnvUnsetAndEmpty(t *testing.T) {
 		{"显式空值也覆盖原配置", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, key := range []string{"GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR"} {
+			for _, key := range []string{"GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR", "GOSTREAM_CHUNK_DIR"} {
 				// Setenv registers restoration of the original process environment.
 				t.Setenv(key, "temporary")
 				if err := os.Unsetenv(key); err != nil {
@@ -160,10 +164,10 @@ func TestApplyEnvUnsetAndEmpty(t *testing.T) {
 			t.Setenv("GOSTREAM_FEED_CURSOR_SECRET", "")
 			cfg := Config{
 				HTTP:    HTTPConfig{Addr: "127.0.0.1:8080"},
-				Storage: StorageConfig{VideoDir: "original/videos", CoverDir: "original/covers"},
+				Storage: StorageConfig{VideoDir: "original/videos", CoverDir: "original/covers", ChunkDir: "original/chunks"},
 			}
 			applyEnv(&cfg)
-			if cfg.HTTP.Addr != tc.wantAddress || cfg.Storage.VideoDir != "original/videos" || cfg.Storage.CoverDir != "original/covers" {
+			if cfg.HTTP.Addr != tc.wantAddress || cfg.Storage.VideoDir != "original/videos" || cfg.Storage.CoverDir != "original/covers" || cfg.Storage.ChunkDir != "original/chunks" {
 				t.Fatal("未设置与显式空值的覆盖规则不符合约定")
 			}
 		})

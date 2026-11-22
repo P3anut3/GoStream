@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -64,6 +65,55 @@ func (h *ChunkHandler) Status(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
 	default:
 		c.JSON(http.StatusOK, chunkSessionJSON(session))
+	}
+}
+
+// UploadChunk 处理 PUT /uploads/sessions/:id/chunks/:index：请求体是这一片的原始字节，
+// 请求头 X-Chunk-MD5 是这一片的 MD5。成功返回 204，同一片再传一次也是 204。
+func (h *ChunkHandler) UploadChunk(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+	index, err := strconv.Atoi(c.Param("index"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": ErrInvalidChunkIndex.Error()})
+		return
+	}
+	err = h.service.UploadChunk(c.Request.Context(), userID, c.Param("id"), index, c.GetHeader("X-Chunk-MD5"), c.Request.Body)
+	switch {
+	case errors.Is(err, ErrChunkSessionNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrChunkSessionNotUploading):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrInvalidChunkIndex), errors.Is(err, ErrInvalidMD5), errors.Is(err, ErrInvalidChunkSize), errors.Is(err, ErrChunkMD5Mismatch):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case err != nil:
+		// 剩下的错误来自 Redis 或磁盘：原始错误只写进日志，客户端稍后重传这一片。
+		log.Printf("保存分片失败: %v", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
+	default:
+		c.Status(http.StatusNoContent)
+	}
+}
+
+// Cancel 处理 DELETE /uploads/sessions/:id：删掉会话和已经收到的分片，空出名额。成功返回 204。
+func (h *ChunkHandler) Cancel(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+	err := h.service.Cancel(c.Request.Context(), userID, c.Param("id"))
+	switch {
+	case errors.Is(err, ErrChunkSessionNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrChunkSessionNotUploading):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case err != nil:
+		log.Printf("取消上传失败: %v", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
+	default:
+		c.Status(http.StatusNoContent)
 	}
 }
 
