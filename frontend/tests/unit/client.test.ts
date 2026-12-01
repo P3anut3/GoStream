@@ -19,6 +19,21 @@ describe('HTTP contract', () => {
     expect(fetch.mock.calls[0][1].headers.has('Content-Type')).toBe(false)
     expect(fetch.mock.calls[0][1].body).toBe(body)
   })
+  it('sends chunk bytes as they are, with extra headers, and reads Retry-After', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response('{"error":"请求太频繁，请 7 秒后再试"}', { status: 429, headers: { 'Retry-After': '7' } }))
+    vi.stubGlobal('fetch', fetch)
+    const body = new Uint8Array([1, 2, 3]).buffer
+    expect(await request('/uploads/sessions/a/chunks/0', { method: 'PUT', body, headers: { 'X-Chunk-MD5': 'abc' }, token: 'issued-token' })).toBeNull()
+    const options = fetch.mock.calls[0][1]
+    expect(options.body).toBe(body)
+    expect(options.headers.get('Content-Type')).toBe('application/octet-stream')
+    expect(options.headers.get('X-Chunk-MD5')).toBe('abc')
+    expect(options.headers.get('Authorization')).toBe('Bearer issued-token')
+    const blob = new Blob(['x'])
+    await expect(request('/uploads/sessions/a/chunks/0', { method: 'PUT', body: blob })).rejects.toMatchObject({ status: 429, retryAfter: 7, message: '请求太频繁，请 7 秒后再试' })
+    expect(fetch.mock.calls[1][1].body).toBe(blob)
+  })
   it('preserves business error codes and hides non-JSON server failures', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('{"code":"INVALID_CURSOR","error":"请刷新"}', { status: 400 })).mockResolvedValueOnce(new Response('internal SQL detail', { status: 500 })))
     await expect(request('/feed')).rejects.toMatchObject({ status: 400, code: 'INVALID_CURSOR', message: '请刷新' })

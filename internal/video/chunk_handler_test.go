@@ -30,6 +30,7 @@ func newTestChunkRouter(service *ChunkService, userID uint64) *gin.Engine {
 	router.GET("/uploads/sessions/:id", handler.Status)
 	router.PUT("/uploads/sessions/:id/chunks/:index", handler.UploadChunk)
 	router.DELETE("/uploads/sessions/:id", handler.Cancel)
+	router.POST("/uploads/sessions/:id/complete", handler.Complete)
 	return router
 }
 

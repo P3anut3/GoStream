@@ -11,7 +11,7 @@ import (
 )
 
 // RedisChunkStore 把分片上传的会话存在 Redis 里：所有 API 实例共用，到期自动删除。每个会话用到三个键：
-//   - 会话哈希 session:{id}：用户、文件名、大小、分片规则、MD5、过期时间和状态；
+//   - 会话哈希 session:{id}：用户、文件名、大小、分片规则、MD5、过期时间和状态；合并时还有令牌和锁的过期时间；
 //   - 分片位图 session:{id}:chunks：第 i 位是 1 表示第 i 片已经收到（第二步开始写）；
 //   - 用户的有序集合 user:{uid}:sessions：成员是没传完的会话 ID，分数是过期时间，用来数每人有几个。
 type RedisChunkStore struct {
@@ -182,5 +182,101 @@ func chunkScriptResult(result int) error {
 		return ErrChunkSessionNotFound
 	default:
 		return fmt.Errorf("上传会话脚本返回了意外的结果 %d", result)
+	}
+}
+
+// beginMergeScript 开始合并：会话还在接收分片，或者上一次合并的锁已经过期（抢到锁的进程中途崩溃了），
+// 就改成 merging，记下这次合并的令牌和锁的过期时间。检查和修改在一个脚本里完成，
+// 两个同时到达的合并请求只有一个能改成功。KEYS[1] 是会话哈希；ARGV[1] 是现在、ARGV[3] 是锁的过期时间
+// （都是 Unix 秒），ARGV[2] 是令牌。锁的过期时间一定有，读不出数字时按 0 算，也就是已经过期。
+// 返回 1 表示由调用方合并，0 表示别人正在合并（锁还没过期），2 表示已经合并好了，-1 表示会话不存在。
+var beginMergeScript = redis.NewScript(`
+local session = redis.call('HMGET', KEYS[1], 'state', 'merge_until')
+if not session[1] then
+  return -1
+end
+if session[1] == 'completed' then
+  return 2
+end
+if session[1] == 'merging' and (tonumber(session[2]) or 0) > tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'state', 'merging', 'merge_token', ARGV[2], 'merge_until', ARGV[3])
+return 1
+`)
+
+// BeginMerge 开始合并会话 id，锁到 lockUntil 为止；返回 nil 表示由调用方合并。
+// 已经合并好返回 errChunkSessionCompleted, 别人正在合并返回 ErrChunkSessionMerging, 不存在返回 ErrChunkSessionNotFound。
+func (s *RedisChunkStore) BeginMerge(ctx context.Context, id, token string, now, lockUntil time.Time) error {
+	result, err := beginMergeScript.Run(ctx, s.Client, []string{chunkSessionKey(id)}, now.Unix(), token, lockUntil.Unix()).Int()
+	if err != nil {
+		return fmt.Errorf("开始合并失败: %w", err)
+	}
+	return mergeScriptResult(result)
+}
+
+// finishMergeScript 在令牌对得上时把会话标记成 completed，并空出它在用户集合里的名额。
+// 令牌对不上，说明锁过期后被别的请求接手了，这次不算数。会话哈希和位图留到原来的过期时间：
+// 再调用一次合并，直接返回同样的结果。KEYS[1] 是会话哈希，KEYS[2] 是用户的有序集合；
+// ARGV[1] 是令牌，ARGV[2] 是会话 ID。返回值和 beginMergeScript 一样，0 表示令牌对不上。
+var finishMergeScript = redis.NewScript(`
+local session = redis.call('HMGET', KEYS[1], 'state', 'merge_token')
+if not session[1] then
+  return -1
+end
+if session[1] == 'completed' then
+  return 2
+end
+if session[1] ~= 'merging' or session[2] ~= ARGV[1] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'state', 'completed')
+redis.call('HDEL', KEYS[1], 'merge_token', 'merge_until')
+redis.call('ZREM', KEYS[2], ARGV[2])
+return 1
+`)
+
+// FinishMerge 令牌对得上时把会话标记成completed，并空出名额；令牌对不上返回ErrChunkSessionMerging,已经被别人标记成completed 返回 errChunkSessionCompleted，会话不存在返回 ErrChunkSessionNotFound。
+func (s *RedisChunkStore) FinishMerge(ctx context.Context, session ChunkSession, token string) error {
+	keys := []string{chunkSessionKey(session.ID), userChunkSessionsKey(session.UserID)}
+	result, err := finishMergeScript.Run(ctx, s.Client, keys, token, session.ID).Int()
+	if err != nil {
+		return fmt.Errorf("标记合并完成失败: %w", err)
+	}
+	return mergeScriptResult(result)
+}
+
+// releaseMergeScript 合并失败时放开锁：令牌对得上，就把会话放回 uploading；对不上（锁已经被别人接手、
+// 会话已经合并好或者没了）什么也不做。KEYS[1] 是会话哈希，ARGV[1] 是令牌。返回 1 表示放回了，0 表示什么也没做。
+var releaseMergeScript = redis.NewScript(`
+if redis.call('HGET', KEYS[1], 'merge_token') ~= ARGV[1] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'state', 'uploading')
+redis.call('HDEL', KEYS[1], 'merge_token', 'merge_until')
+return 1
+`)
+
+// ReleaseMerge 放开这次合并的锁，会话回到 uploading；令牌对不上时什么也不做。
+func (s *RedisChunkStore) ReleaseMerge(ctx context.Context, id, token string) error {
+	if err := releaseMergeScript.Run(ctx, s.Client, []string{chunkSessionKey(id)}, token).Err(); err != nil {
+		return fmt.Errorf("放开合并锁失败: %w", err)
+	}
+	return nil
+}
+
+// mergeScriptResult 把 beginMergeScript 和 finishMergeScript 的返回值翻译成错误
+func mergeScriptResult(result int) error {
+	switch result {
+	case 1:
+		return nil
+	case 0:
+		return ErrChunkSessionMerging
+	case 2:
+		return errChunkSessionCompleted
+	case -1:
+		return ErrChunkSessionNotFound
+	default:
+		return fmt.Errorf("合并脚本返回了意外的结果 %d", result)
 	}
 }

@@ -117,6 +117,39 @@ func (h *ChunkHandler) Cancel(c *gin.Context) {
 	}
 }
 
+// Complete 处理 POST /uploads/sessions/:id/complete: 把分片合并成视频，返回和普通上传一样的结果，之后照常发布
+// 已经合并好的会话再调用一次，返回同样的结果。
+func (h *ChunkHandler) Complete(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+	merged, err := h.service.Complete(c.Request.Context(), userID, c.Param("id"))
+	switch {
+	case errors.Is(err, ErrChunkSessionNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrChunksMissing), errors.Is(err, ErrChunkSessionMerging):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrMergedFileMismatch):
+		// 哪一片、差多少只写进日志；客户端能做的只有重新上传。
+		log.Printf("合并出来的文件没有通过校验: %v", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": ErrMergedFileMismatch.Error()})
+	case errors.Is(err, ErrNotMP4):
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": ErrNotMP4.Error()})
+	case err != nil:
+		// 剩下的错误来自 Redis、磁盘或 MySQL：原始错误只写进日志，会话已经放回 uploading，客户端稍后再试。
+		log.Printf("合并分片失败: %v", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
+	default:
+		c.JSON(http.StatusOK, gin.H{
+			"filename":   merged.Filename,
+			"saved_name": merged.SavedName,
+			"size":       merged.Size,
+			"play_url":   "/media/videos/" + merged.SavedName,
+		})
+	}
+}
+
 // chunkSessionJSON 是返回给客户端的会话：不带用户 ID，过期时间统一写成 UTC 的 RFC 3339。
 func chunkSessionJSON(session ChunkSession) gin.H {
 	received := session.Received

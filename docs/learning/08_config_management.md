@@ -76,7 +76,7 @@ type HTTPConfig struct {
 type StorageConfig struct {
 	VideoDir string `yaml:"video_dir"`
 	CoverDir string `yaml:"cover_dir"`
-	ChunkDir string `yaml:"chunk_dir"` // M5 第二步加入：分片上传还没合并的分片
+	ChunkDir string `yaml:"chunk_dir"` // M5 第二步加入：分片上传还没合并的分片；第三步起合并好的视频从这里改名移进 VideoDir，两者要在同一个文件系统上
 }
 
 type DatabaseConfig struct {

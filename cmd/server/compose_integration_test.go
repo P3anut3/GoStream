@@ -485,6 +485,49 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	request(apiBase, "DELETE", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 204, false)
 	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e /app/uploads/chunks/"+chunked.SessionID)
+	// A whole chunked upload merged on the real volume: the video lands in the video directory next to
+	// the plain uploads (the chunks are renamed across directories of one volume), is served and
+	// published like them, its chunks are removed and its slot in Redis is free. A file whose MD5 does
+	// not match is refused, and its upload deleted.
+	whole := make([]byte, 5<<20+1000)
+	for i := range whole {
+		whole[i] = byte(i % 251)
+	}
+	copy(whole, mp4)
+	wholeSum := md5.Sum(whole)
+	var merging chunkSession
+	if err := json.Unmarshal(jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": "compose-merge.mp4", "size": len(whole), "md5": hex.EncodeToString(wholeSum[:])}, 201, false), &merging); err != nil || merging.Chunks != 2 {
+		t.Fatal("Compose chunked upload session for merging failed")
+	}
+	for index, chunk := range [][]byte{whole[:5<<20], whole[5<<20:]} {
+		sum := md5.Sum(chunk)
+		putChunk(merging.SessionID, index, chunk, hex.EncodeToString(sum[:]), 204)
+	}
+	var merged struct {
+		SavedName string `json:"saved_name"`
+		PlayURL   string `json:"play_url"`
+	}
+	if err := json.Unmarshal(request(apiBase, "POST", "/uploads/sessions/"+merging.SessionID+"/complete", login.Token, nil, "", 200, false), &merged); err != nil || merged.SavedName != merging.SessionID+".mp4" {
+		t.Fatal("Compose merging a chunked upload failed")
+	}
+	run(true, "exec", "-T", "api", "sh", "-c", "test -f /app/uploads/videos/"+merged.SavedName+" && test ! -e /app/uploads/chunks/"+merging.SessionID)
+	if !bytes.Equal(request(apiBase, "GET", merged.PlayURL, "", nil, "", 200, false), whole) {
+		t.Fatal("the merged video must be served as it was uploaded")
+	}
+	if redis("HGET gostream:upload:v1:session:"+merging.SessionID+" state") != "completed" || redis(fmt.Sprintf("ZSCORE gostream:upload:v1:user:%d:sessions %s", author.ID, merging.SessionID)) != "" {
+		t.Fatal("the merged upload must be completed in Redis and give up its slot")
+	}
+	jsonRequest(apiBase, "POST", "/videos", login.Token, map[string]string{"title": "Compose chunked upload", "play_url": merged.PlayURL, "cover_url": "/cover.svg"}, 201, false)
+	var wrong chunkSession
+	if err := json.Unmarshal(jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": "compose-wrong.mp4", "size": 1000, "md5": strings.Repeat("0", 32)}, 201, false), &wrong); err != nil || len(wrong.SessionID) != 32 {
+		t.Fatal("Compose chunked upload session with a wrong MD5 failed")
+	}
+	headSum := md5.Sum(whole[:1000])
+	putChunk(wrong.SessionID, 0, whole[:1000], hex.EncodeToString(headSum[:]), 204)
+	request(apiBase, "POST", "/uploads/sessions/"+wrong.SessionID+"/complete", login.Token, nil, "", 400, false)
+	request(apiBase, "GET", "/uploads/sessions/"+wrong.SessionID, login.Token, nil, "", 404, false)
+	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e /app/uploads/chunks/"+wrong.SessionID+" && test ! -e /app/uploads/videos/"+wrong.SessionID+".mp4")
+	t.Log("a chunked upload merged on the uploads volume, served and published; a wrong MD5 refused and its upload deleted")
 	if !bytes.Equal(request(apiBase, "GET", upload.PlayURL, "", nil, "", 200, false), mp4) {
 		t.Fatal("media missing after container recreation")
 	}

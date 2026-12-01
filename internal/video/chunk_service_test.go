@@ -10,8 +10,10 @@ import (
 	"time"
 )
 
-// fakeChunkStore keeps sessions in a map. err, when set, is what every call returns; markErr and
-// deleteErr fail only those calls, as when the session changes between the check and the write.
+// fakeChunkStore keeps sessions in a map. err, when set, is what every call returns; markErr,
+// deleteErr, beginErr, finishErr and releaseErr fail only those calls, as when the session changes
+// between the check and the write. It is not safe for concurrent use; the concurrent merge tests use
+// the Redis store.
 type fakeChunkStore struct {
 	sessions  map[string]ChunkSession
 	nows      []time.Time // the now each Create got
@@ -22,6 +24,26 @@ type fakeChunkStore struct {
 	err       error
 	markErr   error
 	deleteErr error
+	// Merging: the lock of every session being merged, every call in order, and a hook that runs
+	// when FinishMerge is called, before it does anything.
+	tokens     map[string]string
+	lockUntil  map[string]time.Time
+	begins     []mergeCall
+	finishes   []mergeCall // the FinishMerge calls that marked a session completed
+	releases   []mergeCall
+	onFinish   func(session ChunkSession)
+	beginErr   error
+	finishErr  error
+	releaseErr error
+	// The contexts of the last ReleaseMerge and Delete: cleaning up after a failed merge must not
+	// share the merge's deadline, which may have passed.
+	releaseCtx, deleteCtx context.Context
+}
+
+// mergeCall is one call of BeginMerge, FinishMerge or ReleaseMerge.
+type mergeCall struct {
+	id, token      string
+	now, lockUntil time.Time
 }
 
 func (f *fakeChunkStore) Create(_ context.Context, session ChunkSession, now time.Time) error {
@@ -74,7 +96,8 @@ func (f *fakeChunkStore) MarkReceived(_ context.Context, id string, index int) e
 	return nil
 }
 
-func (f *fakeChunkStore) Delete(_ context.Context, session ChunkSession) error {
+func (f *fakeChunkStore) Delete(ctx context.Context, session ChunkSession) error {
+	f.deleteCtx = ctx
 	if f.err != nil {
 		return f.err
 	}
@@ -91,6 +114,83 @@ func (f *fakeChunkStore) Delete(_ context.Context, session ChunkSession) error {
 	delete(f.sessions, session.ID)
 	f.deleted = append(f.deleted, session.ID)
 	return nil
+}
+
+// BeginMerge locks a session like beginMergeScript: one that takes chunks, or whose lock has run out.
+func (f *fakeChunkStore) BeginMerge(_ context.Context, id, token string, now, lockUntil time.Time) error {
+	f.begins = append(f.begins, mergeCall{id: id, token: token, now: now, lockUntil: lockUntil})
+	if f.err != nil {
+		return f.err
+	}
+	if f.beginErr != nil {
+		return f.beginErr
+	}
+	session, ok := f.sessions[id]
+	switch {
+	case !ok:
+		return ErrChunkSessionNotFound
+	case session.State == ChunkStateCompleted:
+		return errChunkSessionCompleted
+	case session.State == ChunkStateMerging && f.lockUntil[id].After(now):
+		return ErrChunkSessionMerging
+	}
+	f.lock(id, token, lockUntil)
+	return nil
+}
+
+// FinishMerge marks a session completed like finishMergeScript, when the token still holds its lock.
+func (f *fakeChunkStore) FinishMerge(_ context.Context, session ChunkSession, token string) error {
+	if f.onFinish != nil {
+		f.onFinish(session)
+	}
+	if f.err != nil {
+		return f.err
+	}
+	if f.finishErr != nil {
+		return f.finishErr
+	}
+	stored, ok := f.sessions[session.ID]
+	switch {
+	case !ok:
+		return ErrChunkSessionNotFound
+	case stored.State == ChunkStateCompleted:
+		return errChunkSessionCompleted
+	case stored.State != ChunkStateMerging || f.tokens[session.ID] != token:
+		return ErrChunkSessionMerging
+	}
+	delete(f.tokens, session.ID)
+	delete(f.lockUntil, session.ID)
+	f.setState(session.ID, ChunkStateCompleted)
+	f.finishes = append(f.finishes, mergeCall{id: session.ID, token: token})
+	return nil
+}
+
+// ReleaseMerge puts a session back to uploading like releaseMergeScript, when the token still holds its lock.
+func (f *fakeChunkStore) ReleaseMerge(ctx context.Context, id, token string) error {
+	f.releaseCtx = ctx
+	f.releases = append(f.releases, mergeCall{id: id, token: token})
+	if f.err != nil {
+		return f.err
+	}
+	if f.releaseErr != nil {
+		return f.releaseErr
+	}
+	if token == "" || f.tokens[id] != token {
+		return nil
+	}
+	delete(f.tokens, id)
+	delete(f.lockUntil, id)
+	f.setState(id, ChunkStateUploading)
+	return nil
+}
+
+// lock marks session id as being merged under token until lockUntil, as another request would.
+func (f *fakeChunkStore) lock(id, token string, lockUntil time.Time) {
+	if f.tokens == nil {
+		f.tokens, f.lockUntil = map[string]string{}, map[string]time.Time{}
+	}
+	f.tokens[id], f.lockUntil[id] = token, lockUntil
+	f.setState(id, ChunkStateMerging)
 }
 
 func (f *fakeChunkStore) setState(id, state string) {
@@ -116,9 +216,10 @@ func smallChunk(index int) []byte {
 	return []byte("0123456789")[index*4 : min(index*4+4, 10)]
 }
 
-// newTestChunkService returns a service whose clock stands at chunkTestNow and whose chunks go to dir.
+// newTestChunkService returns a service whose clock stands at chunkTestNow, whose chunks go to dir
+// and whose merged videos go next to it, recorded by a fakeUploads.
 func newTestChunkService(store ChunkStore, dir string) *ChunkService {
-	service := NewChunkService(store, dir)
+	service := NewChunkService(store, &fakeUploads{}, dir, dir+"-videos")
 	service.now = func() time.Time { return chunkTestNow }
 	return service
 }

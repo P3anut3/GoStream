@@ -1,4 +1,6 @@
 import { test, expect, type Page, type Route } from '@playwright/test'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 
 const video = (id: number, author = 1) => ({ id, author_id: author, title: `测试作品 ${id}`, play_url: '/media/videos/a.mp4', cover_url: '/cover.svg', created_at: '2026-10-17T12:00:00+08:00', author_name: '测试作者', like_count: 0, liked: false })
 const ok = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
@@ -34,6 +36,8 @@ async function mockAPI(page: Page, override?: (route: Route, path: string, metho
     if (path === '/notifications') return ok(route, { notifications: [], next_cursor: '', has_more: false })
     // By default the server has no push, as without Redis: the page tries once and keeps polling.
     if (path === '/notifications/stream') return ok(route, { error: '404 page not found' }, 404)
+    // Nor chunked uploads, also as without Redis: the page uploads the video in one request.
+    if (path.startsWith('/uploads/sessions')) return ok(route, { error: '404 page not found' }, 404)
     await route.continue()
   })
 }
@@ -130,6 +134,109 @@ test('publish retries reuse uploaded video and cover; payload contains no author
   await page.getByRole('button', { name: '上传并发布', exact: true }).click()
   await expect(page).toHaveURL(/#\/$/)
   expect({ uploads, covers, publishes }).toEqual({ uploads: 1, covers: 1, publishes: 2 })
+})
+
+test('chunked upload: every chunk carries its MD5, the page shows the merge, and the merged upload is published', async ({ page }) => {
+  const id = 'c'.repeat(32), file = Buffer.from('0123456789abcdefghij')
+  const md5 = (data: Buffer) => createHash('md5').update(data).digest('hex')
+  const chunks: Record<string, string> = {}
+  let started: unknown, plainUploads = 0, releaseMerge!: () => void
+  const merging = new Promise<void>(resolve => { releaseMerge = resolve })
+  await mockAPI(page, async (route, path, method) => {
+    if (path === '/uploads/videos') plainUploads++
+    if (path === '/uploads/sessions' && method === 'POST') {
+      started = route.request().postDataJSON()
+      // The server picks the chunk size: 6 bytes here, so the 20-byte file goes in four chunks.
+      await ok(route, { session_id: id, filename: 'a.mp4', size: 20, chunk_size: 6, chunks: 4, md5: md5(file), received: [], state: 'uploading', expires_at: '2099-01-01T00:00:00Z' }, 201); return true
+    }
+    const chunk = path.match(/^\/uploads\/sessions\/c{32}\/chunks\/(\d+)$/)
+    if (chunk && method === 'PUT') {
+      const body = route.request().postDataBuffer()!
+      expect(route.request().headers()['x-chunk-md5']).toBe(md5(body))
+      expect(route.request().headers().authorization).toBe('Bearer test-issued-token')
+      chunks[chunk[1]] = body.toString(); await route.fulfill({ status: 204 }); return true
+    }
+    if (path === `/uploads/sessions/${id}/complete` && method === 'POST') {
+      await merging
+      await ok(route, { filename: 'a.mp4', saved_name: `${id}.mp4`, size: 20, play_url: `/media/videos/${id}.mp4` }); return true
+    }
+    if (path === '/videos' && method === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ title: '分片作品', play_url: `/media/videos/${id}.mp4`, cover_url: '/cover.svg' })
+      await ok(route, { id: 3 }, 201); return true
+    }
+    return false
+  })
+  await page.goto('/'); await login(page)
+  await page.locator('.intro a[href="#/publish"]').click()
+  await expect(page.getByText('MP4 格式 · 最大 1 GiB', { exact: true })).toBeVisible()
+  await page.locator('#video-file').setInputFiles({ name: 'a.mp4', mimeType: 'video/mp4', buffer: file })
+  await page.getByLabel('视频标题', { exact: true }).fill('分片作品')
+  await page.getByRole('button', { name: '上传并发布', exact: true }).click()
+  // While the server merges, the page says so, and the upload can no longer be cancelled.
+  await expect(page.locator('.upload-progress')).toContainText('正在合并')
+  await expect(page.getByRole('button', { name: '取消上传', exact: true })).toHaveCount(0)
+  releaseMerge()
+  await expect(page).toHaveURL(/#\/$/)
+  expect(started).toEqual({ filename: 'a.mp4', size: 20, md5: md5(file) })
+  expect(['0', '1', '2', '3'].map(index => chunks[index]).join('')).toBe(file.toString())
+  expect(plainUploads).toBe(0)
+  // Merged and published: nothing is left to resume.
+  expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('gostream:chunked-uploads')))).toEqual([])
+})
+
+test('chunked upload resumes after a reload with only the missing chunks, and cancelling deletes it', async ({ page }) => {
+  // A file on disk keeps its modification time when it is chosen again, as after a real reload.
+  const fixture = fileURLToPath(new URL('../fixtures/playable.mp4', import.meta.url))
+  const id = 'd'.repeat(32), received = new Set<number>(), puts: number[] = [], calls: string[] = []
+  let answerFrom = 2, size = 0, digest = '' // chunks from answerFrom on never get an answer
+  await mockAPI(page, async (route, path, method) => {
+    if (path === '/videos' && method === 'POST') { await ok(route, { id: 4 }, 201); return true }
+    if (!path.startsWith('/uploads/sessions')) return false
+    calls.push(`${method} ${path.replace(id, ':id')}`)
+    const session = () => ({ session_id: id, filename: 'playable.mp4', size, chunk_size: 1000, chunks: Math.ceil(size / 1000), md5: digest, received: [...received].sort(), state: 'uploading', expires_at: '2099-01-01T00:00:00Z' })
+    if (path === '/uploads/sessions' && method === 'POST') { ({ size, md5: digest } = route.request().postDataJSON()); await ok(route, session(), 201); return true }
+    if (path === `/uploads/sessions/${id}` && method === 'GET') { await ok(route, session()); return true }
+    if (path === `/uploads/sessions/${id}` && method === 'DELETE') { await route.fulfill({ status: 204 }); return true }
+    const chunk = path.match(/\/chunks\/(\d+)$/)
+    if (chunk) {
+      const index = Number(chunk[1]); puts.push(index)
+      if (index >= answerFrom) return true // hangs, like a connection that broke off
+      received.add(index); await route.fulfill({ status: 204 }); return true
+    }
+    if (path === `/uploads/sessions/${id}/complete`) { await ok(route, { filename: 'playable.mp4', saved_name: `${id}.mp4`, size, play_url: `/media/videos/${id}.mp4` }); return true }
+    return false
+  })
+  const choose = async () => {
+    await page.locator('#video-file').setInputFiles(fixture)
+    await page.getByLabel('视频标题', { exact: true }).fill('续传作品')
+    await page.getByRole('button', { name: '上传并发布', exact: true }).click()
+  }
+  await page.goto('/'); await login(page)
+  await page.locator('.intro a[href="#/publish"]').click()
+  await choose()
+  await expect.poll(() => received.size).toBe(2)
+  await expect(page.locator('.upload-progress')).toContainText('正在上传')
+  expect(await page.evaluate(() => localStorage.getItem('gostream:chunked-uploads:v1:1'))).toContain(id)
+  // The page goes away halfway; the session and its record stay.
+  page.once('dialog', dialog => dialog.accept())
+  await page.reload()
+  await expect(page.locator('#account-name')).toHaveText('alice')
+  answerFrom = Infinity; puts.length = 0
+  await choose()
+  await expect(page).toHaveURL(/#\/$/)
+  expect(puts.sort()).toEqual([2, 3])
+  expect(calls.filter(call => call === 'POST /uploads/sessions')).toHaveLength(1)
+  expect(calls).toContain('GET /uploads/sessions/:id')
+  expect(await page.evaluate(() => localStorage.getItem('gostream:chunked-uploads:v1:1'))).toBeNull()
+  // A new upload of the same file, cancelled halfway: the session is deleted and nothing is left to resume.
+  received.clear(); answerFrom = 0
+  await page.locator('.intro a[href="#/publish"]').click()
+  await choose()
+  await page.getByRole('button', { name: '取消上传', exact: true }).click()
+  await expect(page.locator('.publish-panel .form-message')).toHaveText('已取消上传')
+  expect(calls.at(-1)).toBe('DELETE /uploads/sessions/:id')
+  expect(await page.evaluate(() => localStorage.getItem('gostream:chunked-uploads:v1:1'))).toBeNull()
+  await expect(page.getByRole('button', { name: '上传并发布', exact: true })).toBeEnabled()
 })
 
 test('detail uses escaped text and supports authenticated like/comment/delete', async ({ page }) => {

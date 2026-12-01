@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
-	"time"
 )
 
 type Upload struct {
@@ -107,4 +109,20 @@ func (r *SQLUploadRepository) ListDeleting(ctx context.Context, limit int) ([]Up
 		return nil, fmt.Errorf("查询待重试记录失败: %w", err)
 	}
 	return uploads, nil
+}
+
+// AddMergedVideo 给 userID 记一条 pending 的视频上传记录，和普通上传写的一样，之后照常发布、照常清理。
+// 这条记录已经有了 (唯一键冲突 1062) 也算成功：合并做第二遍时，上一遍已经写过它。文件名由会话 ID 决定，
+// 会话只属于创建它的用户，所以撞上的只会是同一个用户的同一个文件；就算不是，发布时也会查记录属于谁
+func (r *SQLUploadRepository) AddMergedVideo(ctx context.Context, userID uint64, savedName string) error {
+	record := Upload{UserID: userID, SavedName: savedName, FileType: "video"}
+	err := r.DB.WithContext(ctx).Select("UserID", "SavedName", "FileType").Create(&record).Error
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("保存上传记录失败: %w", err)
+	}
+	return nil
 }

@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { createPinia, setActivePinia } from 'pinia'
 import { useSessionStore } from '../../src/stores/session'
 import { useLibraryStore } from '../../src/stores/library'
@@ -82,16 +83,22 @@ describe('feed and personal pagination', () => {
   })
 })
 
+// chunkSession is the server's answer to starting a chunked upload of a 10-byte file in chunks of 4 bytes.
+const chunkSession = (id: string, md5 = '') => ({ session_id: id, filename: 'a.mp4', size: 10, chunk_size: 4, chunks: 3, md5, received: [], state: 'uploading', expires_at: '2099-01-01T00:00:00Z' })
+const md5 = (text: string) => createHash('md5').update(text).digest('hex')
+const noChunkedUploads = () => json({ error: '404 page not found' }, 404)
+
 describe('publish workflow', () => {
   it('reuses successful uploads on publish retry and uses the authenticated identity', async () => {
     const session = useSessionStore(); session.setSession(login())
-    const fetch = vi.fn().mockResolvedValueOnce(json({ play_url: '/media/videos/a.mp4' })).mockResolvedValueOnce(json({ cover_url: '/media/covers/a.png' })).mockResolvedValueOnce(json({ error: '暂时失败' }, 500)).mockResolvedValueOnce(json({ id: 1 }, 201))
+    // Without chunked uploads on the server (no Redis) the video goes in one request.
+    const fetch = vi.fn().mockResolvedValueOnce(noChunkedUploads()).mockResolvedValueOnce(json({ play_url: '/media/videos/a.mp4' })).mockResolvedValueOnce(json({ cover_url: '/media/covers/a.png' })).mockResolvedValueOnce(json({ error: '暂时失败' }, 500)).mockResolvedValueOnce(json({ id: 1 }, 201))
     vi.stubGlobal('fetch', fetch)
     const draft = usePublishStore(); draft.title = '作品'; draft.choose(new File(['video'], 'a.mp4', { type: 'video/mp4' }), 'video'); draft.choose(new File(['image'], 'a.png', { type: 'image/png' }), 'cover')
     expect(await draft.publish()).toBe(false); expect(draft.uploaded?.play_url).toBe('/media/videos/a.mp4')
     expect(await draft.publish()).toBe(true)
-    expect(fetch.mock.calls.map(c => c[0])).toEqual(['/uploads/videos', '/uploads/covers', '/videos', '/videos'])
-    const body = JSON.parse(fetch.mock.calls[3][1].body)
+    expect(fetch.mock.calls.map(c => c[0])).toEqual(['/uploads/sessions', '/uploads/videos', '/uploads/covers', '/videos', '/videos'])
+    const body = JSON.parse(fetch.mock.calls[4][1].body)
     expect(body).toEqual({ title: '作品', play_url: '/media/videos/a.mp4', cover_url: '/media/covers/a.png' }); expect(body).not.toHaveProperty('author_id')
     expect(draft.file).toBeNull()
   })
@@ -100,9 +107,93 @@ describe('publish workflow', () => {
     const pending = deferred<Response>(), fetch = vi.fn().mockReturnValueOnce(pending.promise)
     vi.stubGlobal('fetch', fetch)
     const draft = usePublishStore(); draft.title = '作品'; draft.choose(new File(['v'], 'a.mp4'), 'video')
-    const first = draft.publish(); expect(await draft.publish()).toBe(false); expect(fetch).toHaveBeenCalledTimes(1)
-    session.clear(); session.setSession(login('bob')); pending.resolve(json({ play_url: '/media/videos/alice.mp4' }))
+    const first = draft.publish(); expect(await draft.publish()).toBe(false)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1)) // starting the chunked upload
+    // The answer arrives after the account changed: nothing more is sent for the old account.
+    session.clear(); session.setSession(login('bob')); pending.resolve(json(chunkSession('a'.repeat(32)), 201))
     expect(await first).toBe(false); expect(draft.uploaded).toBeNull(); expect(draft.title).toBe(''); expect(fetch).toHaveBeenCalledTimes(1)
+  })
+  it('uploads the video in chunks with their MD5 and publishes the merged upload', async () => {
+    const session = useSessionStore(); session.setSession(login())
+    const id = '0'.repeat(31) + '1', merged = deferred<Response>()
+    const chunks: Record<string, { text: string; digest: string | null }> = {}
+    const fetch = vi.fn(async (path: string, init: RequestInit) => {
+      if (path === '/uploads/sessions') return json(chunkSession(id, JSON.parse(init.body as string).md5), 201)
+      const chunk = path.match(/\/chunks\/(\d+)$/)
+      if (chunk) {
+        chunks[chunk[1]] = { text: new TextDecoder().decode(init.body as ArrayBuffer), digest: (init.headers as Headers).get('X-Chunk-MD5') }
+        return new Response(null, { status: 204 })
+      }
+      if (path === `/uploads/sessions/${id}/complete`) return merged.promise
+      if (path === '/videos') return json({ id: 9 }, 201)
+      return json({ error: 'unexpected' }, 500)
+    })
+    vi.stubGlobal('fetch', fetch)
+    const draft = usePublishStore(); draft.title = '分片作品'; draft.choose(new File(['0123456789'], 'a.mp4', { type: 'video/mp4' }), 'video')
+    const publishing = draft.publish()
+    // While the server merges, the upload can no longer be cancelled.
+    await vi.waitFor(() => expect(draft.progress?.phase).toBe('merging'))
+    expect(draft.cancellable).toBe(false)
+    merged.resolve(json({ filename: 'a.mp4', saved_name: `${id}.mp4`, size: 10, play_url: `/media/videos/${id}.mp4` }))
+    expect(await publishing).toBe(true)
+    expect(JSON.parse(fetch.mock.calls[0][1].body as string)).toEqual({ filename: 'a.mp4', size: 10, md5: md5('0123456789') })
+    expect(chunks).toEqual({ 0: { text: '0123', digest: md5('0123') }, 1: { text: '4567', digest: md5('4567') }, 2: { text: '89', digest: md5('89') } })
+    // The merged upload is published like a plain one, and every request carries the token.
+    expect(JSON.parse(fetch.mock.calls.at(-1)![1].body as string)).toEqual({ title: '分片作品', play_url: `/media/videos/${id}.mp4`, cover_url: '/cover.svg' })
+    expect(fetch.mock.calls.every(c => (c[1].headers as Headers).get('Authorization') === 'Bearer alice-credential')).toBe(true)
+    expect(draft.progress).toBeNull(); expect(draft.file).toBeNull()
+  })
+  it('cancels a chunked upload: the chunks stop, the session is deleted and the file stays chosen', async () => {
+    const session = useSessionStore(); session.setSession(login())
+    const id = '0'.repeat(31) + '2', calls: string[] = []
+    const fetch = vi.fn((path: string, init: RequestInit) => {
+      calls.push(`${init.method} ${path}`)
+      if (path === '/uploads/sessions') return Promise.resolve(json(chunkSession(id), 201))
+      if (path.includes('/chunks/')) return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)))
+      if (init.method === 'DELETE') return Promise.resolve(new Response(null, { status: 204 }))
+      return Promise.resolve(json({ error: 'unexpected' }, 500))
+    })
+    vi.stubGlobal('fetch', fetch)
+    const draft = usePublishStore(); draft.title = '作品'; draft.choose(new File(['0123456789'], 'a.mp4'), 'video')
+    expect(draft.cancellable).toBe(false)
+    const publishing = draft.publish()
+    await vi.waitFor(() => expect(calls.filter(c => c.startsWith('PUT'))).toHaveLength(3))
+    expect(draft.cancellable).toBe(true); expect(draft.progress?.phase).toBe('uploading')
+    draft.cancel()
+    expect(await publishing).toBe(false)
+    expect(calls.at(-1)).toBe(`DELETE /uploads/sessions/${id}`)
+    expect(draft.message).toBe('已取消上传'); expect(draft.file).not.toBeNull(); expect(draft.busy).toBe(false); expect(draft.progress).toBeNull()
+  })
+  it('says the upload can go on after a chunk failed, but not after the server dropped it', async () => {
+    const session = useSessionStore(); session.setSession(login())
+    const id = '0'.repeat(31) + '3'
+    for (const { failing, status, error, resumable } of [
+      { failing: '/chunks/', status: 500, error: '保存分片失败', resumable: true },
+      { failing: '/complete', status: 400, error: '合并出来的文件和创建上传时给的大小或 MD5 对不上，请重新上传', resumable: false },
+    ]) {
+      vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+        if (path === '/uploads/sessions') return json(chunkSession(id), 201)
+        if (path.includes(failing)) return json({ error }, status)
+        if (path.includes('/chunks/')) return new Response(null, { status: 204 })
+        return json({ error: 'unexpected' }, 500)
+      }))
+      const draft = usePublishStore(); draft.title = '作品'; draft.choose(new File(['0123456789'], 'a.mp4'), 'video')
+      expect(await draft.publish()).toBe(false)
+      expect(draft.message.startsWith(error)).toBe(true)
+      expect(draft.message.includes('接着传')).toBe(resumable)
+    }
+  })
+  it('falls back to one request only up to 100 MiB when the server has no chunked uploads', async () => {
+    const session = useSessionStore(); session.setSession(login())
+    const fetch = vi.fn().mockResolvedValue(noChunkedUploads())
+    vi.stubGlobal('fetch', fetch)
+    const draft = usePublishStore(); draft.title = '作品'
+    const big = new File(['0123456789'], 'big.mp4', { type: 'video/mp4' })
+    Object.defineProperty(big, 'size', { value: 100 * 1024 * 1024 + 1 })
+    draft.choose(big, 'video'); expect(draft.file).toBe(big)
+    expect(await draft.publish()).toBe(false)
+    expect(draft.message).toContain('100 MiB')
+    expect(fetch.mock.calls.map(c => c[0])).toEqual(['/uploads/sessions'])
   })
   it('validates files, Unicode title length, and local upload paths before sending', async () => {
     const fetch = vi.fn(); vi.stubGlobal('fetch', fetch)
@@ -113,7 +204,10 @@ describe('publish workflow', () => {
     expect(await draft.publish()).toBe(false); expect(fetch).not.toHaveBeenCalled()
     expect(validateFile(new File(['x'], 'wrong.txt'), 'video')).toContain('MP4')
     expect(validateFile(new File([], 'empty.mp4'), 'video')).toContain('空')
-    expect(validateFile({ name: 'a.mp4', type: 'video/mp4', size: 100 * 1024 * 1024 + 1 } as File, 'video')).toContain('100 MiB')
+    // Chunked uploads take videos up to 1 GiB.
+    expect(validateFile({ name: 'a.mp4', type: 'video/mp4', size: 100 * 1024 * 1024 + 1 } as File, 'video')).toBe('')
+    expect(validateFile({ name: 'a.mp4', type: 'video/mp4', size: 1024 * 1024 * 1024 } as File, 'video')).toBe('')
+    expect(validateFile({ name: 'a.mp4', type: 'video/mp4', size: 1024 * 1024 * 1024 + 1 } as File, 'video')).toContain('1 GiB')
     expect(validateFile({ name: 'a.png', type: 'image/png', size: 5 * 1024 * 1024 + 1 } as File, 'cover')).toContain('5 MiB')
     expect(mediaURL('javascript:alert(1)')).toBe('')
   })

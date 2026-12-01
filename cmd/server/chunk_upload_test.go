@@ -13,12 +13,13 @@ import (
 	"gostream/internal/auth"
 )
 
-// chunkRoutes are the four chunked upload routes, with a session ID in their path.
+// chunkRoutes are the five chunked upload routes, with a session ID in their path.
 var chunkRoutes = []struct{ method, path string }{
 	{http.MethodPost, "/uploads/sessions"},
 	{http.MethodGet, "/uploads/sessions/" + strings.Repeat("a", 32)},
 	{http.MethodPut, "/uploads/sessions/" + strings.Repeat("a", 32) + "/chunks/0"},
 	{http.MethodDelete, "/uploads/sessions/" + strings.Repeat("a", 32)},
+	{http.MethodPost, "/uploads/sessions/" + strings.Repeat("a", 32) + "/complete"},
 }
 
 // TestChunkUploadRoutes: chunked uploads exist only with Redis, where their sessions live; every
@@ -96,5 +97,12 @@ func TestChunkUploadRoutes(t *testing.T) {
 	}
 	if response := serve(router, http.MethodGet, path, other, ""); response.Code != http.StatusNotFound {
 		t.Fatalf("another user must not see the session, got %d", response.Code)
+	}
+	// Someone else's upload cannot be completed, and the owner's only once every chunk is in.
+	if response := serve(router, http.MethodPost, path+"/complete", other, ""); response.Code != http.StatusNotFound {
+		t.Fatalf("another user must not complete the upload, got %d", response.Code)
+	}
+	if response := serve(router, http.MethodPost, path+"/complete", owner, ""); response.Code != http.StatusConflict {
+		t.Fatalf("an upload without its chunks cannot be completed, got %d %s", response.Code, response.Body.String())
 	}
 }

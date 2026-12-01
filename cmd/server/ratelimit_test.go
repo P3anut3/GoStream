@@ -106,6 +106,9 @@ func TestRouterRateLimits(t *testing.T) {
 				if response := do(http.MethodDelete, session, userA); response.Code != http.StatusTooManyRequests {
 					t.Fatalf("cancelling an upload shares the write allowance, got %d", response.Code)
 				}
+				if response := do(http.MethodPost, session+"/complete", userA); response.Code != http.StatusTooManyRequests {
+					t.Fatalf("completing an upload shares the write allowance, got %d", response.Code)
+				}
 				expectLimit("chunk", 300, http.MethodPut, session+"/chunks/0", userB, http.StatusNotFound, 60)
 			}
 			// Reads are not limited in this step.
