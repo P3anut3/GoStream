@@ -112,15 +112,10 @@ go test ./...
 go vet ./...
 ```
 
-显式开启本地 MySQL 测试：
+运行 MySQL 集成测试（M6 第一步起：在一次性 MySQL 上每个测试建自己的临时库，不再读 `.env` 里的项目库，原来的 `GOSTREAM_INTEGRATION_TEST` 开关已取消）：
 
-```powershell
-$env:GOSTREAM_INTEGRATION_TEST = '1'
-try {
-    go test ./... -count=1
-} finally {
-    Remove-Item Env:GOSTREAM_INTEGRATION_TEST
-}
+```bash
+scripts/integration-test.sh
 ```
 
 测试会创建并清理独立账号、视频及上传记录，自增计数会变化。清理命令端到端测试额外创建临时数据库，需要 CREATE/DROP DATABASE 权限；它只删除临时目录的文件。

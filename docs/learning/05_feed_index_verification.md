@@ -6,7 +6,7 @@
 
 测试文件：internal/feed/index_integration_test.go。
 
-命令：设置 GOSTREAM_INTEGRATION_TEST=1 后运行 go test ./internal/feed -run '^TestFeedIndexMigrationIntegration$' -count=1 -v。
+命令（M6 第一步起）：bash 里运行 scripts/integration-test.sh -run '^TestFeedIndexMigrationIntegration$' -v ./internal/feed/，测试在一次性 MySQL 上自己的临时库里跑；原来读 .env 的 GOSTREAM_INTEGRATION_TEST 开关已取消。M6 第一步的运行结果和下面一致：迁移前两条查询都是全表扫描加 filesort，迁移后用上 idx_videos_created_at_id（Backward index scan），翻页结果不变。
 测试数据为 2000 条视频，每秒多个视频。未执行耗时基准测试。
 
 | 场景 | type | key | rows（估计） | Extra |

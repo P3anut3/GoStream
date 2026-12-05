@@ -2,8 +2,6 @@ package video
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -19,34 +17,17 @@ import (
 	"gostream/internal/user"
 
 	"github.com/gin-gonic/gin"
-	"github.com/joho/godotenv"
 	ut "gostream/internal/testutil"
+	"gostream/internal/testutil/mysqltest"
 )
 
-// TestDeleteIntegration uses the configured MySQL database only when explicitly enabled.
-// Requests run in process without starting a listener. All fixtures are cleaned up.
+// TestDeleteIntegration runs in a database of its own on the disposable MySQL server
+// (GOSTREAM_TEST_MYSQL_DSN), which is dropped when the test ends. Requests run in process without
+// starting a listener.
 func TestDeleteIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1 to run against local MySQL")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read project .env")
-	}
-	db, err := database.OpenDB(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("cannot connect to configured MySQL")
-	}
-	t.Cleanup(func() { db.Close() })
-	secret := []byte(config["JWT_SECRET"])
-	if len(secret) < 32 {
-		t.Fatal("JWT_SECRET must contain at least 32 bytes")
-	}
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal("cannot generate fixture identifier")
-	}
-	prefix := "deltest_" + hex.EncodeToString(random[:])
+	db := mysqltest.New(t).DB
+	secret := []byte("delete-integration-test-jwt-secret-32b")
+	prefix := "deltest_"
 	h := gin.New()
 	userDB := database.WrapSQL(db)
 	users := &user.UserHandler{JWTSecret: secret, Service: user.NewUserService(&user.GORMRepository{DB: userDB}), Sessions: auth.NewMemorySessionStore()}
@@ -94,28 +75,6 @@ func TestDeleteIntegration(t *testing.T) {
 		if status != http.StatusCreated {
 			t.Fatalf("fixture registration: expected 201, got %d", status)
 		}
-		// Cleanup matches this run's exact unique username; videos go first for the FK.
-		t.Cleanup(func() {
-			if _, err := db.Exec("DELETE FROM videos WHERE author_id IN (SELECT id FROM users WHERE username = ?)", name); err != nil {
-				t.Error("failed to clean fixture videos")
-			}
-			if _, err := db.Exec("DELETE FROM uploads WHERE user_id IN (SELECT id FROM users WHERE username = ?)", name); err != nil {
-				t.Error("failed to clean fixture upload records")
-			}
-			if _, err := db.Exec("DELETE FROM video_likes WHERE user_id IN (SELECT id FROM users WHERE username = ?)", name); err != nil {
-				t.Error("failed to clean fixture likes")
-			}
-			if _, err := db.Exec("DELETE FROM video_comments WHERE user_id IN (SELECT id FROM users WHERE username = ?)", name); err != nil {
-				t.Error("failed to clean fixture comments")
-			}
-			if _, err := db.Exec("DELETE FROM users WHERE username = ?", name); err != nil {
-				t.Error("failed to clean fixture account")
-			}
-			var count int
-			if err := db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ?", name).Scan(&count); err != nil || count != 0 {
-				t.Error("fixture cleanup verification failed")
-			}
-		})
 		var account struct {
 			ID uint64 `json:"id"`
 		}
@@ -458,6 +417,18 @@ func TestDeleteIntegration(t *testing.T) {
 			var count int
 			if err := db.QueryRow("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ?", uid, published.ID).Scan(&count); err != nil || count != 1 {
 				t.Error("each user must have exactly one like for the video")
+			}
+		}
+	})
+	t.Run("status_counts_both_likes", func(t *testing.T) {
+		for _, token := range []string{ownerToken, otherToken} {
+			status, body := request(http.MethodGet, path+"/like", token, nil)
+			var result struct {
+				Count uint64 `json:"like_count"`
+				Liked bool   `json:"liked"`
+			}
+			if status != 200 || json.Unmarshal(body, &result) != nil || result.Count != 2 || !result.Liked {
+				t.Fatalf("after both users liked, each must see count 2 and its own like, got %d %s", status, body)
 			}
 		}
 	})

@@ -2,36 +2,20 @@ package video
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"os"
 	"testing"
 	"time"
 
-	"github.com/joho/godotenv"
 	"gostream/internal/database"
+	"gostream/internal/testutil/mysqltest"
 )
 
+// TestClaimExpiredIntegration runs in a database of its own on the disposable MySQL server
+// (GOSTREAM_TEST_MYSQL_DSN), which is dropped when the test ends.
 func TestClaimExpiredIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1 for local MySQL")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read local config")
-	}
-	db, err := database.OpenDB(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("cannot connect to configured database")
-	}
-	defer db.Close()
+	db := mysqltest.New(t).DB
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal(err)
-	}
-	prefix := "claim_" + hex.EncodeToString(random[:])
+	prefix := "claim_"
 	r, err := db.ExecContext(ctx, "INSERT INTO users(username,password_hash) VALUES (?,?)", prefix, "test fixture, not a login account")
 	if err != nil {
 		t.Fatal(err)
@@ -40,13 +24,6 @@ func TestClaimExpiredIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		for _, query := range []string{"DELETE FROM videos WHERE author_id=?", "DELETE FROM uploads WHERE user_id=?", "DELETE FROM users WHERE id=?"} {
-			if _, err := db.Exec(query, uid); err != nil {
-				t.Error(err)
-			}
-		}
-	}()
 	repo := &SQLUploadRepository{DB: database.WrapSQL(db)}
 	before := time.Now().Truncate(time.Second).Add(-24 * time.Hour)
 	create := func(t *testing.T, name, kind, status string, at time.Time) uint64 {

@@ -192,6 +192,8 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 - 选 Feed 命中/未命中场景测延迟、错误率、数据库查询次数；报告环境、数据量、并发和测量方法。
 - 故障演练：Redis/MQ 中断、Worker 重启、请求取消、SSE 断开；留下真实结果和限制。
 - 整理启动说明、架构图、演示流程和 Git 提交；只用已实现、已验证的事实写项目经历。
+- 计划（2026-12-05）：拆成六步——测试分层与 CI；请求 ID 与结构化日志；指标与 pprof；Feed 缓存命中/未命中的性能测量；故障演练；交付材料。
+- 进度（2026-12-05）：第一步完成。测试分四层（单元、一次性服务的集成测试、容器级验收、前端），README 的“测试与验证范围”写清每层依赖什么、靠哪个变量打开、本机和 CI 在哪里跑。10 个读 .env（指向已停用的 Windows MySQL）、一直被跳过的测试：8 个改用一次性 MySQL 上的临时库（新的 internal/testutil/mysqltest：随机库名、导入 schema.sql 的全部表、测完删除），迁移后全部通过，其中 TestFeedHTTPMySQLIntegration 改为经 API 注册登录拿到带会话的 token；2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）删除，删之前逐条核对了覆盖，并给 TestDeleteIntegration 补了“两人都点赞时总数为 2”。新增 scripts/integration-test.sh（本机起一次性 MySQL 和 RabbitMQ 跑测试、跑完删除）。CI 新增 integration 任务（MySQL、RabbitMQ 服务容器，全部 Go 测试 -race -p 1）和 compose 任务（只在 main 和手动触发：构建镜像，跑容器测试和整套 Compose 加真实浏览器）。没有业务代码改动。下一步：请求 ID 与结构化日志。
 
 ## 7. 技术栈对齐清单
 
@@ -206,7 +208,7 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 | amqp091-go / RabbitMQ / Worker | cmd/worker 投递员用 amqp091-go 发布点赞、评论事件（M4 第二步），消费者把它们写成通知（第三步） | M4 | 可靠异步通知与后续事件处理 |
 | SSE | GET /notifications/stream 已实现（M4 第五步）：fetch 带 Authorization 读流、Redis 发布订阅传提示、进程内 Hub、25 秒心跳复查会话、退避重连和退回轮询 | M4 | 通知即时提示与重连补读 |
 | 分片上传 / spark-md5 | 服务端上传会话（M5 第一步：创建、查询进度）、上传分片与取消（第二步）、合并（第三步：带令牌和过期时间的 Lua 锁、先记录再放文件最后标完成）已实现；发布页用 spark-md5 3.0.2 算摘要，3 片并发、续传、取消（第三步）；会话已经结束的分片目录由清理命令删除（第四步） | M5 | 上传恢复与前端分片能力 |
-| CI / health / pprof | 健康检查已回归；基础 CI 已在 GitHub Actions 运行通过；pprof 待实现 | M1/M6 | 可运行、可回归、可定位 |
+| CI / health / pprof | 健康检查已回归；GitHub Actions 有四个任务：Go 检查、前端检查、一次性 MySQL 和 RabbitMQ 上的集成测试（M6 第一步）、main 上的容器和 Compose 验收（M6 第一步）；pprof 待实现 | M1/M6 | 可运行、可回归、可定位 |
 
 对齐的是技术的有效使用与故障处理，不强制复制依赖补丁版本、全部接口或私聊/推荐模型。
 参考依赖依据 backend/go.mod、frontend/package.json 和根目录 docker-compose.yml、.github/workflows/ci.yml。

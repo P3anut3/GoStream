@@ -47,7 +47,7 @@ cmd/server/health_integration_test.go 的 TestHealthRoutesMySQLIntegration 显�
 
 边界：探测超时和主动取消使用驱动替身验证；TestHealthRoutesMySQLIntegration 验证真实连接与测试池关闭后的行为。后续 TestContainerAPIIntegration 已补独立 MySQL 容器停机/恢复验证：同一个 API 进程中 /readyz 从 200 变 503 再变 200，/healthz 持续可用；没有停止本机 MySQL，也没有进行真实网络超时演练。详见 10_container_basics.md。
 
-go test ./...、go vet ./... 和显式 TestHealthRoutesMySQLIntegration 均通过，退出码为 0。复现真实连接测试：在项目根目录 PowerShell 中，设置本次进程的 GOSTREAM_INTEGRATION_TEST=1，再执行 go test ./cmd/server -run '^TestHealthRoutesMySQLIntegration$' -count=1 -v。
+go test ./...、go vet ./... 和显式 TestHealthRoutesMySQLIntegration 均通过，退出码为 0。复现真实连接测试（M6 第一步起）：在 bash 里运行 scripts/integration-test.sh -run '^TestHealthRoutesMySQLIntegration$' -v ./cmd/server/，测试在一次性 MySQL 上自己的临时库里跑，不再读 .env。
 
 ## 下一阶段：Compose
 

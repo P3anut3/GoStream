@@ -2,81 +2,23 @@ package feed
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
-	"github.com/joho/godotenv"
 	"gostream/internal/database"
+	"gostream/internal/testutil/mysqltest"
 )
 
+// TestFeedIndexMigrationIntegration runs in a database of its own on the disposable MySQL server
+// (GOSTREAM_TEST_MYSQL_DSN), created from the real current schema and dropped when the test ends.
 func TestFeedIndexMigrationIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1; requires CREATE DATABASE permission")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read local database configuration")
-	}
-	cfg, err := mysql.ParseDSN(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("invalid local database configuration")
-	}
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal(err)
-	}
-	// The only database ever created or dropped is this generated test name.
-	name := "gostream_feed_index_test_" + hex.EncodeToString(random[:])
-	adminConfig := cfg.Clone()
-	adminConfig.DBName = ""
-	admin, err := sql.Open("mysql", adminConfig.FormatDSN())
-	if err != nil {
-		t.Fatal("cannot initialize test admin connection")
-	}
-	defer admin.Close()
+	pool := mysqltest.New(t).DB
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	if _, err := admin.ExecContext(ctx, "CREATE DATABASE `"+name+"` CHARACTER SET utf8mb4"); err != nil {
-		t.Fatal("cannot create isolated test database; check MySQL and CREATE permission")
-	}
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		if _, err := admin.ExecContext(cleanup, "DROP DATABASE `"+name+"`"); err != nil {
-			t.Errorf("cannot remove isolated database %s", name)
-		}
-	}()
-	testConfig := cfg.Clone()
-	testConfig.DBName = name
-	pool, err := sql.Open("mysql", testConfig.FormatDSN())
-	if err != nil {
-		t.Fatal("cannot initialize isolated database connection")
-	}
-	defer pool.Close()
-	schema, err := os.ReadFile("../../scripts/schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	createTables := func(text string) {
-		t.Helper()
-		for _, statement := range strings.Split(text, ";") {
-			statement = strings.TrimSpace(statement)
-			// Never execute the production CREATE DATABASE or USE statements.
-			if strings.HasPrefix(statement, "CREATE TABLE ") {
-				if _, err := pool.ExecContext(ctx, statement); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-	}
 	checkIndex := func(want bool) {
 		t.Helper()
 		rows, err := pool.QueryContext(ctx, `SELECT SEQ_IN_INDEX,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='videos' AND INDEX_NAME='idx_videos_created_at_id' ORDER BY SEQ_IN_INDEX`)
@@ -106,8 +48,7 @@ func TestFeedIndexMigrationIntegration(t *testing.T) {
 			t.Fatal("old schema unexpectedly contains Feed index")
 		}
 	}
-	// Verify a clean install from the real current schema first.
-	createTables(string(schema))
+	// A clean install from the real current schema has the index.
 	checkIndex(true)
 	if _, err := pool.ExecContext(ctx, "ALTER TABLE videos DROP INDEX idx_videos_created_at_id"); err != nil {
 		t.Fatal(err)

@@ -1,98 +1,87 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"reflect"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/joho/godotenv"
-	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
-	"gostream/internal/auth"
 	"gostream/internal/database"
 	"gostream/internal/feed"
+	"gostream/internal/testutil/mysqltest"
 )
 
+// TestFeedHTTPMySQLIntegration reads the public feed through the real router and MySQL, in a
+// database of its own on the disposable MySQL server (GOSTREAM_TEST_MYSQL_DSN) that is dropped when
+// the test ends. The two viewers register and log in through the API, so their tokens carry
+// sessions the router knows; the publisher is a row of its own and never logs in.
 func TestFeedHTTPMySQLIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1 for local MySQL")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read local database config")
-	}
-	pool, err := database.OpenDB(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("cannot connect to configured MySQL")
-	}
-	defer pool.Close()
+	pool := mysqltest.New(t).DB
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	conn, err := pool.Conn(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	for _, ddl := range []string{
-		"CREATE TEMPORARY TABLE users(id BIGINT UNSIGNED PRIMARY KEY, username VARCHAR(32), password_hash VARCHAR(255))",
-		"CREATE TEMPORARY TABLE video_likes(user_id BIGINT UNSIGNED, video_id BIGINT UNSIGNED, PRIMARY KEY(user_id,video_id))",
-	} {
-		if _, err := conn.ExecContext(ctx, ddl); err != nil {
-			t.Fatal(err)
-		}
-	}
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stop()
-		for _, table := range []string{"video_likes", "users"} {
-			if _, err := conn.ExecContext(cleanup, "DROP TEMPORARY TABLE IF EXISTS "+table); err != nil {
-				t.Error(err)
-			}
-		}
-	}()
-	if _, err := conn.ExecContext(ctx, "INSERT INTO users VALUES (1,'发布者','private-hash'),(7,'A','private-hash'),(8,'B','private-hash')"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.ExecContext(ctx, "INSERT INTO video_likes VALUES (7,304),(8,304),(7,303)"); err != nil {
-		t.Fatal(err)
-	}
-	// Temporary table is private to this connection; real videos stay untouched.
-	_, err = conn.ExecContext(ctx, `CREATE TEMPORARY TABLE videos (
-		id BIGINT UNSIGNED PRIMARY KEY, author_id BIGINT UNSIGNED NOT NULL,
-		title VARCHAR(100) NOT NULL, play_url VARCHAR(1024) NOT NULL,
-		cover_url VARCHAR(1024) NOT NULL, created_at TIMESTAMP NOT NULL
-	)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cleanupCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stop()
-		if _, err := conn.ExecContext(cleanupCtx, "DROP TEMPORARY TABLE IF EXISTS videos"); err != nil {
-			t.Error(err)
-		}
-	}()
-	db, err := gorm.Open(mysql.New(mysql.Config{Conn: conn, SkipInitializeWithVersion: true}), &gorm.Config{
-		DisableAutomaticPing: true, SkipDefaultTransaction: true, Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := database.WrapSQL(pool)
 	var queryCount atomic.Int64
 	db.Callback().Query().After("gorm:query").Register("test:count-query", func(*gorm.DB) { queryCount.Add(1) })
 	db.Callback().Row().After("gorm:row").Register("test:count-row", func(*gorm.DB) { queryCount.Add(1) })
+	secret := []byte("test-only-jwt-secret-at-least-32-bytes")
+	server := httptest.NewServer(newRouter(db, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil))
+	defer server.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	post := func(path string, payload any, want int) []byte {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Post(server.URL+path, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var data bytes.Buffer
+		if _, err := data.ReadFrom(response.Body); err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != want {
+			t.Fatalf("POST %s expected %d, got %d", path, want, response.StatusCode)
+		}
+		return data.Bytes()
+	}
+	login := func(username string) (uint64, string) {
+		t.Helper()
+		credentials := map[string]string{"username": username, "password": "feed-integration-password"}
+		post("/users", credentials, http.StatusCreated)
+		var account struct {
+			ID    uint64 `json:"id"`
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(post("/login", credentials, http.StatusOK), &account); err != nil || account.ID == 0 || account.Token == "" {
+			t.Fatal("login did not return an ID and a token")
+		}
+		return account.ID, account.Token
+	}
+	result, err := pool.ExecContext(ctx, "INSERT INTO users(username,password_hash) VALUES ('发布者','not-a-login-password')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisherID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerA, tokenA := login("feed_viewer_a")
+	viewerB, tokenB := login("feed_viewer_b")
 	stamp := time.Date(2026, 10, 20, 10, 0, 0, 0, time.UTC)
 	insert := func(id int, at time.Time) {
 		t.Helper()
-		_, err := conn.ExecContext(ctx, `INSERT INTO videos VALUES (?,1,?,?,?,?)`, id, "HTTP feed fixture", "/media/videos/fixture.mp4", "/cover.svg", at)
+		_, err := pool.ExecContext(ctx, `INSERT INTO videos(id,author_id,title,play_url,cover_url,created_at) VALUES (?,?,?,?,?,?)`, id, publisherID, "HTTP feed fixture", "/media/videos/fixture.mp4", "/cover.svg", at)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,22 +90,21 @@ func TestFeedHTTPMySQLIntegration(t *testing.T) {
 		insert(id, stamp)
 	}
 	insert(304, stamp.Add(time.Minute))
-	secret := []byte("test-only-jwt-secret-at-least-32-bytes")
-	server := httptest.NewServer(newRouter(db, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil))
-	defer server.Close()
-	client := &http.Client{Timeout: 5 * time.Second}
-	get := func(query string, ids []uint64, more bool, viewer uint64) feed.ListResponse {
+	for _, like := range [][2]uint64{{viewerA, 304}, {viewerB, 304}, {viewerA, 303}} {
+		if _, err := pool.ExecContext(ctx, "INSERT INTO video_likes(user_id,video_id) VALUES (?,?)", like[0], like[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// get reads one page as viewer (0 for a guest) and checks its videos, their like counts, the
+	// viewer's own likes, and that the page takes a fixed number of batch reads (no N+1).
+	get := func(query string, ids []uint64, more bool, token string, viewer uint64) feed.ListResponse {
 		t.Helper()
 		beforeQueries := queryCount.Load()
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/feed?"+query, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if viewer > 0 {
-			token, err := auth.GenerateToken(viewer, "", secret)
-			if err != nil {
-				t.Fatal(err)
-			}
+		if token != "" {
 			request.Header.Set("Authorization", "Bearer "+token)
 		}
 		response, err := client.Do(request)
@@ -142,11 +130,11 @@ func TestFeedHTTPMySQLIntegration(t *testing.T) {
 			wantLiked := false
 			if item.ID == 304 {
 				wantCount = 2
-				wantLiked = viewer == 7 || viewer == 8
+				wantLiked = viewer == viewerA || viewer == viewerB
 			}
 			if item.ID == 303 {
 				wantCount = 1
-				wantLiked = viewer == 7
+				wantLiked = viewer == viewerA
 			}
 			if item.AuthorName != "发布者" || item.LikeCount != wantCount || item.Liked != wantLiked {
 				t.Fatalf("incorrect viewer %d metadata: %+v", viewer, item)
@@ -164,16 +152,17 @@ func TestFeedHTTPMySQLIntegration(t *testing.T) {
 		}
 		return body
 	}
-	first := get("limit=2&userID=7", []uint64{304, 303}, true, 0)
-	get("limit=2&userID=8", []uint64{304, 303}, true, 7)
-	get("limit=2", []uint64{304, 303}, true, 8)
+	// A userID in the query string is ignored: only the token says who is looking.
+	first := get("limit=2&userID="+strconv.FormatUint(viewerA, 10), []uint64{304, 303}, true, "", 0)
+	get("limit=2&userID="+strconv.FormatUint(viewerB, 10), []uint64{304, 303}, true, tokenA, viewerA)
+	get("limit=2", []uint64{304, 303}, true, tokenB, viewerB)
 	insert(305, stamp.Add(2*time.Minute))
-	get("limit=2&cursor="+url.QueryEscape(first.NextCursor), []uint64{302, 301}, false, 0)
-	get("limit=2", []uint64{305, 304}, true, 0)
-	get("limit=50", []uint64{305, 304, 303, 302, 301}, false, 7)
+	get("limit=2&cursor="+url.QueryEscape(first.NextCursor), []uint64{302, 301}, false, "", 0)
+	get("limit=2", []uint64{305, 304}, true, "", 0)
+	get("limit=50", []uint64{305, 304, 303, 302, 301}, false, tokenA, viewerA)
 	older, err := newTestFeedCursor(t).Encode(feed.KindLatest, feed.Position{CreatedAt: stamp.Add(-time.Minute), ID: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	get("limit=10&cursor="+url.QueryEscape(older), []uint64{}, false, 0)
+	get("limit=10&cursor="+url.QueryEscape(older), []uint64{}, false, "", 0)
 }

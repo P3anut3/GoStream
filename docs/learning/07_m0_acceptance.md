@@ -82,12 +82,6 @@ go test ./... 通过（不启用外部服务测试的普通入口）；另显式
 Feed/发布/点赞/评论的 Node 模拟回归分别 11/7/8/8 组通过，均退出码 0。
 M0-4 的核心用户流程与多批加载验收完成，以上保留了测试方式和覆盖边界；M0-5 文档已整理，2026-11-02 随阶段提交 cdf4a69 入库。
 
-复现手工浏览器环境（项目根目录 PowerShell）：
-
-```powershell
-$env:GOSTREAM_BROWSER_ACCEPTANCE = '1'
-$env:GOSTREAM_BROWSER_VIDEO = '你的可播放 MP4 的绝对路径'
-go test ./cmd/server -run '^TestBrowserAcceptanceEnvironment$' -v -count=1
-```
+更新（2026-12-05，M6 第一步）：当时用来手工验收的浏览器环境 `TestBrowserAcceptanceEnvironment`（读 `.env` 里的 MySQL 建临时库、服务 `web/dist`，等人点完再结束）已删除；它没有自动断言，现在手工验收用 Compose 开发环境（19080），自动的真实浏览器验收见 [Compose 学习说明](12_compose_environment.md)。上面提到的 `GOSTREAM_INTEGRATION_TEST` 开关也已取消，那两个 HTTP 集成测试改在一次性 MySQL 上运行（`scripts/integration-test.sh`）。以下保留当时的说明。
 
 终端打印临时 URL 和复制后的 MP4 路径；通过页面完成测试后，另一个 PowerShell 对打印出的 URL 执行 `Invoke-WebRequest -Method Post 'http://127.0.0.1:实际端口/__acceptance/finish'`。环境最多保留 8 分钟；正常结束和超时都尝试清理测试库，不应强行结束进程。此专用环境要求数据库账号有创建和删除测试库的权限。

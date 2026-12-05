@@ -10,6 +10,8 @@
 
 更新（2026-11-14，M4 第五步）：worker 新增 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD`，并等 Redis 健康后启动（写好通知后经 Redis 发布订阅提示 API）；API 新增推送连接 `GET /notifications/stream`。服务数不变，没有数据库迁移。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，不带凭证访问 `/notifications/stream` 返回 401，Redis 频道 `gostream:notifications:v1` 有 1 个订阅者（API），通知队列和死信队列都是 0。
 
+更新（2026-12-05，M6 第一步）：CI 新增 compose 任务，在 push 到 main 和手动触发时运行：构建 `gostream-api:dev`，拉取 MySQL、Redis、RabbitMQ 镜像，安装 Playwright 的 Chromium，然后跑 `TestContainerAPIIntegration` 和带真实浏览器的 `TestComposeEnvironmentIntegration`，和本机提交前的验收是同一组测试。compose.yaml 没有改。
+
 更新（2026-12-05，M5 第四步）：镜像里多了清理命令 `/app/gostream-cleanup-uploads`（和 API、worker 同一个镜像），用 `docker compose --env-file .env.compose exec api /app/gostream-cleanup-uploads` 在 api 容器里运行：环境变量和卷都和 API 一样，默认只预览，加 `--execute` 才删除。它删除过期、未发布的上传，以及会话已经结束的分片目录（`uploads_data` 卷里的 `chunks/<会话ID>/`）。服务数不变，compose.yaml 没有改，没有数据库迁移；gostream-dev 同样只重建 api 和 worker，在里面只运行了预览。
 
 更新（2026-12-01，M5 第三步）：API 新增 `POST /uploads/sessions/:id/complete`，把分片在 `uploads_data` 卷的 `chunks/<会话ID>/` 里拼成临时文件，再改名移进同一个卷的 `videos/`（改名要求两个目录在同一个文件系统上，Compose 里正好是同一个卷）。服务数不变，没有数据库迁移，compose.yaml 没有改；镜像里的前端构建多装了 spark-md5。gostream-dev 同样只重建 api 和 worker（镜像 54a65f79aa68 → 6ff624a5c9f5）；`/healthz`、`/readyz` 返回 200，五条分片路由不带凭证返回 401，API 提供的发布页已经是分片上传的新版本，`/app/uploads` 和 `/app/uploads/videos` 在同一个设备上；Redis 里没有上传相关的键，Redis 频道仍有 1 个订阅者，通知队列和死信队列都是 0。

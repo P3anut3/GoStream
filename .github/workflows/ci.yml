@@ -31,6 +31,81 @@ jobs:
       - run: go test -race ./...
       - run: go build ./cmd/server ./cmd/cleanup-uploads ./cmd/worker
 
+  # The same tests with a disposable MySQL and RabbitMQ, so the integration tests run too (each
+  # MySQL test makes a database of its own). scripts/integration-test.sh does this locally.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4.9
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        # Over TCP, so that the temporary server MySQL runs while it initialises does not count.
+        options: >-
+          --health-cmd "mysqladmin ping --protocol=tcp -h 127.0.0.1 -uroot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      rabbitmq:
+        image: rabbitmq:4.2-management
+        env:
+          RABBITMQ_DEFAULT_USER: test
+          RABBITMQ_DEFAULT_PASS: test
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 30
+    env:
+      GOSTREAM_TEST_MYSQL_DSN: "root@tcp(127.0.0.1:3306)/?parseTime=true"
+      GOSTREAM_TEST_AMQP_URL: "amqp://test:test@127.0.0.1:5672/"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # One package at a time: the RabbitMQ tests share queue names.
+      - run: go test -race -count=1 -p 1 ./...
+
+  # The image, a container against MySQL and a whole Compose stack with the real browser. It builds
+  # an image and starts several containers, so it runs on main and on demand only.
+  compose:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install the real-browser test
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Build the API image
+        run: docker build -t gostream-api:dev .
+      - name: Pull the service images
+        run: for image in mysql:8.4.9 redis:8-alpine rabbitmq:4.2-management; do docker pull "$image"; done
+      - name: Container and Compose acceptance
+        env:
+          GOSTREAM_DOCKER_TEST: "1"
+          GOSTREAM_COMPOSE_TEST: "1"
+          GOSTREAM_COMPOSE_BROWSER_TEST: "1"
+        run: go test -count=1 -timeout 25m -v -run '^(TestContainerAPIIntegration|TestComposeEnvironmentIntegration)$' ./cmd/server/
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

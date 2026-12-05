@@ -248,7 +248,7 @@ try {
 
 容器停机恢复专项：设置 GOSTREAM_DOCKER_TEST=1，执行 `go test ./cmd/server -run '^TestContainerAPIIntegration$' -count=1 -v -timeout=10m`，随后清除开关。
 
-普通测试默认跳过外部依赖。MySQL 集成测试另由 GOSTREAM_INTEGRATION_TEST=1 显式启用，部分读取根 .env；不要不检查连接目标就运行写入测试。Compose/容器测试使用随机临时项目、凭证、端口/网络和数据，不读本机业务凭证。
+普通测试默认跳过外部依赖。MySQL、RabbitMQ 集成测试由 GOSTREAM_TEST_MYSQL_DSN、GOSTREAM_TEST_AMQP_URL 打开，只连一次性服务：`scripts/integration-test.sh` 起容器跑完删掉，每个 MySQL 测试用 `internal/testutil/mysqltest` 建自己的临时库（全部表，测完删除），不读 .env、不碰项目库。M6 第一步起 CI 的 integration 任务每次 push 都在服务容器上跑全部 Go 测试（-race、-p 1），compose 任务在 main 和手动触发时构建镜像、跑容器和 Compose 验收（带真实浏览器）。Compose/容器测试使用随机临时项目、凭证、端口/网络和数据，不读本机业务凭证。
 
 默认前端 Playwright 使用响应夹具，不证明真实 MySQL 成功。真实 live.spec.ts 由 Compose 测试传入临时地址和隔离标志，不应手工指向开发库跑造数。
 

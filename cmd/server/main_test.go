@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -15,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/joho/godotenv"
 	"gostream/internal/auth"
 	"gostream/internal/database"
+	"gostream/internal/testutil/mysqltest"
 )
 
 func TestRouterStaticFilesAndAuthentication(t *testing.T) {
@@ -103,42 +101,14 @@ func TestRouterStaticFilesAndAuthentication(t *testing.T) {
 	})
 }
 
-// Exercises the actual production Gin router over HTTP using GORM and MySQL.
-// Only exact generated user fixtures and temporary media directories are used.
+// Exercises the actual production Gin router over HTTP using GORM and MySQL, in a database of its
+// own on the disposable MySQL server (GOSTREAM_TEST_MYSQL_DSN) that is dropped when the test ends,
+// with temporary media directories.
 func TestGinGORMHTTPIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1 for local MySQL")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read local config")
-	}
-	db, err := database.OpenDB(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("cannot connect to configured database")
-	}
-	defer db.Close()
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal(err)
-	}
-	name := "gin_" + hex.EncodeToString(random[:])
-	otherName := name + "_b"
-	defer func() {
-		for _, fixtureName := range []string{otherName, name} {
-			for _, query := range []string{
-				"DELETE FROM videos WHERE author_id IN (SELECT id FROM users WHERE username=?)",
-				"DELETE FROM uploads WHERE user_id IN (SELECT id FROM users WHERE username=?)",
-				"DELETE FROM video_likes WHERE user_id IN (SELECT id FROM users WHERE username=?)",
-				"DELETE FROM video_comments WHERE user_id IN (SELECT id FROM users WHERE username=?)",
-				"DELETE FROM users WHERE username=?",
-			} {
-				if _, err := db.Exec(query, fixtureName); err != nil {
-					t.Error(err)
-				}
-			}
-		}
-	}()
+	db := mysqltest.New(t).DB
+	secret := []byte("gin-gorm-integration-test-jwt-secret-32b")
+	name := "gin_a"
+	otherName := "gin_b"
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "web/dist"), 0700); err != nil {
 		t.Fatal(err)
@@ -148,7 +118,7 @@ func TestGinGORMHTTPIntegration(t *testing.T) {
 	}
 	t.Chdir(root)
 	storage := newTestStorage(t)
-	server := httptest.NewServer(newRouter(database.WrapSQL(db), []byte(config["JWT_SECRET"]), newTestFeedCursor(t), storage, nil, false, nil))
+	server := httptest.NewServer(newRouter(database.WrapSQL(db), secret, newTestFeedCursor(t), storage, nil, false, nil))
 	defer server.Close()
 	client := server.Client()
 	request := func(t *testing.T, method, path, token string, payload any) (int, []byte) {
@@ -200,7 +170,7 @@ func TestGinGORMHTTPIntegration(t *testing.T) {
 	if status, data := request(t, "GET", "/me", login.Token, nil); status != 200 || !strings.Contains(string(data), name) {
 		t.Fatal("authenticated user lookup failed")
 	}
-	if _, _, err := auth.ParseToken(login.Token, []byte(config["JWT_SECRET"])); err != nil {
+	if _, _, err := auth.ParseToken(login.Token, secret); err != nil {
 		t.Fatal("issued token invalid")
 	}
 	otherCredentials := map[string]string{"username": otherName, "password": "integration-test-password"}

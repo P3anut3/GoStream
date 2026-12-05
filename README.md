@@ -73,17 +73,12 @@ docker compose --env-file .env.compose exec api /app/gostream-cleanup-uploads --
 
 单条失败会继续处理其他记录，输出成功、跳过、失败数量及错误；正常结束退出码为 0，运行失败（含部分失败）为 1，参数错误为 2。Ctrl+C 或超时停止后续处理，已经完成的文件删除和事务提交不会撤销。当前没有自动定时任务；已发布文件及删除视频后的文件回收不属于此命令的范围。
 
-命令分支和失败行为通过 `go test ./cmd/cleanup-uploads` 使用替身测试；文件删除测试使用临时目录。MySQL 查询及行锁测试按原有 `GOSTREAM_INTEGRATION_TEST=1` 开关显式执行，不运行真实上传目录的批量删除。
+命令分支和失败行为通过 `go test ./cmd/cleanup-uploads` 使用替身测试；文件删除测试使用临时目录。MySQL 查询及行锁测试（`TestListExpiredPendingIntegration`、`TestClaimExpiredIntegration`）和下面的端到端测试都是集成测试，用 `scripts/integration-test.sh` 运行（见“测试与验证范围”），不运行真实上传目录的批量删除。
 
-端到端验收测试编译真实命令，分别覆盖 YAML 自定义相对目录（无 `.env`）、环境变量覆盖 YAML/`.env` 的绝对目录、默认目录三种场景。每种场景新建独立的临时 MySQL 数据库和媒体目录，运行预览、`--execute` 和重复执行，验证过期视频及封面被清理，未过期、已发布和被引用的文件保留，`deleting` 任务可恢复（包括文件已不存在），旧目录及被覆盖目录的同名文件不变。后两种场景还给命令一个带密码的 Redis（miniredis，里面有真实格式的上传会话）：合并好的和会话已经不存在的分片目录被删掉，还在上传的、刚改动的和名字不是会话 ID 的目录保留，被覆盖的分片目录里的同名目录不变；第一种场景没配 Redis，分片目录一个都不动。设置了 `GOSTREAM_TEST_MYSQL_DSN`（指向一次性的 MySQL，和其他 MySQL 集成测试一样）时它会自动运行；也可以用下面的开关改用 `.env` 里的 MySQL，此时数据库账号要有创建、删除测试数据库的权限。结束后删除本次生成的测试数据库，不对 `.env` 指向的项目数据库运行清理命令。
+端到端验收测试编译真实命令，分别覆盖 YAML 自定义相对目录（无 `.env`）、环境变量覆盖 YAML/`.env` 的绝对目录、默认目录三种场景。每种场景新建独立的临时 MySQL 数据库和媒体目录，运行预览、`--execute` 和重复执行，验证过期视频及封面被清理，未过期、已发布和被引用的文件保留，`deleting` 任务可恢复（包括文件已不存在），旧目录及被覆盖目录的同名文件不变。后两种场景还给命令一个带密码的 Redis（miniredis，里面有真实格式的上传会话）：合并好的和会话已经不存在的分片目录被删掉，还在上传的、刚改动的和名字不是会话 ID 的目录保留，被覆盖的分片目录里的同名目录不变；第一种场景没配 Redis，分片目录一个都不动。它和其他 MySQL 集成测试一样，设置了 `GOSTREAM_TEST_MYSQL_DSN`（一次性 MySQL）才运行，每个场景在自己的临时库里跑、结束时删掉，不读 `.env`，也不碰项目数据库：
 
-```powershell
-$env:GOSTREAM_INTEGRATION_TEST = '1'
-try {
-    go test ./cmd/cleanup-uploads -run '^TestCleanupCommandE2E$' -count=1 -v
-} finally {
-    Remove-Item Env:GOSTREAM_INTEGRATION_TEST
-}
+```bash
+scripts/integration-test.sh -run '^TestCleanupCommandE2E$' -v ./cmd/cleanup-uploads/
 ```
 
 当前版本每轮按 ID 查询前 `limit` 条重试任务，持续失败的记录可能占满该批次；尚未实现重试退避、游标推进和失败任务隔离，也未启用定时调度。
@@ -283,54 +278,42 @@ Feed 每条视频新增 `author_name`、`like_count`、`liked`，分别表示作
 
 ## 测试与验证范围
 
+测试分四层。需要外部服务的测试要设了对应的环境变量才运行，没设时自动跳过：
+
+| 层 | 依赖 | 怎么打开 | 本机 | CI（`.github/workflows/ci.yml`） |
+| --- | --- | --- | --- | --- |
+| 单元测试 | 无：假的依赖、miniredis、临时目录、假 SQL 驱动 | 默认 | `go test ./...` | backend 任务，每次 push |
+| 集成测试 | 一次性 MySQL、RabbitMQ | `GOSTREAM_TEST_MYSQL_DSN`、`GOSTREAM_TEST_AMQP_URL` | `scripts/integration-test.sh` | integration 任务（服务容器），每次 push |
+| 容器级验收 | Docker 和本地镜像 | `GOSTREAM_DOCKER_TEST=1`；`GOSTREAM_COMPOSE_TEST=1`，加 `GOSTREAM_COMPOSE_BROWSER_TEST=1` 跑真实浏览器 | 提交前手动运行 | compose 任务，push 到 main 和手动触发时 |
+| 前端 | Node | 默认 | 在 `frontend` 里 `npm test`、`npm run test:e2e` | frontend 任务，每次 push |
+
 ```powershell
 go test -v ./...
 ```
 
-默认自动测试覆盖：正确/错误密码、正确/错误 JWT 密钥、过期 token、无 token 时拦截后续处理、有效 token 时放行并传递用户 ID。默认跳过数据库集成测试，不启动监听端口，不需要 `.env` 或 MySQL。
+集成测试不碰项目数据库，也不读 `.env`：每个 MySQL 测试用 `internal/testutil/mysqltest` 在一次性服务器上建一个随机名字的库，导入 `scripts/schema.sql` 的全部表，测完删掉；RabbitMQ 的测试共用同一组队列，所以测试包要用 `-p 1` 依次运行。`scripts/integration-test.sh`（bash，Windows 上用 Git Bash）先起一次性的 MySQL 8.4.9 和 RabbitMQ 4.2 容器（不挂卷、随机端口、只监听 127.0.0.1），跑完无论成败都删掉；参数原样交给 `go test`：
+
+```bash
+scripts/integration-test.sh
+```
+
+```bash
+scripts/integration-test.sh -run Feed -v ./cmd/server/
+```
+
+也可以自己起这两个服务、设好两个变量再运行 `go test -count=1 -p 1 ./...`。`GOSTREAM_TEST_MYSQL_DSN` 不带库名，例如 `root@tcp(127.0.0.1:3306)/?parseTime=true`；RabbitMQ 镜像自带的 guest 账号只能在容器内部用，要另设账号。`-race` 需要 cgo，Windows 上一般用不了，CI 在 Linux 上带着它跑。
+
+容器级验收要先构建 `gostream-api:dev`，并在本地准备好 `mysql:8.4.9`、`redis:8-alpine`、`rabbitmq:4.2-management`：`TestContainerAPIIntegration` 把 API 镜像连到一个一次性 MySQL 容器，检查镜像内容、上传发布、数据库停掉又恢复和优雅退出；`TestComposeEnvironmentIntegration` 用随机项目名起整套 Compose，加上浏览器开关时还会用 Playwright 跑真实页面，见 [Compose 学习说明](docs/learning/12_compose_environment.md)。
+
+默认自动测试覆盖：正确/错误密码、正确/错误 JWT 密钥、过期 token、无 token 时拦截后续处理、有效 token 时放行并传递用户 ID。默认跳过需要外部服务的测试，不启动监听端口，不需要 `.env` 或 MySQL。
 
 上传与保存测试使用自动清理的临时目录，覆盖 14 个上传场景、落盘字节一致性、随机命名、公开 GET/HEAD、Range 及不存在文件。识别测试使用最小 MP4 文件头样本，不等同于视频解码测试。可单独运行 `go test -v ./internal/video -run '^(TestUpload|TestSaveVideo)$'`。
 
 注册、重复注册、登录、`/me` 及视频发布、详情、列表已通过本地 Postman 手动验证；未穷尽 HTTP 参数和 token 的全部边界情况。
 
-删除权限集成测试需要 `.env` 和已建表的 MySQL，在 PowerShell 中显式开启：
+删除权限集成测试 `TestDeleteIntegration` 在进程内构造 HTTP 请求，连接一次性 MySQL 上它自己的库，创建两个临时账号和测试视频。联调场景覆盖评论删除及评论作者/视频作者区分、评论分页、空数组及视频隔离、发表评论、字符边界、身份防伪和评论级联清理、取消点赞及双账号、双视频隔离、点赞及联合主键去重、删除视频级联清理点赞、双账号个人列表隔离、公共列表、封面上传及类型记录、默认及本人封面发布、封面归属和地址校验、发布权限、本站路径校验、文件类型限制，以及缺少/无效 token、非法/零 ID、他人不能删除、越权尝试后记录保留、作者删除、删除后查询和重复删除。本人上传及发布也在准备测试数据时验证；数据库查询失败通过独立测试模拟。
 
-```powershell
-$env:GOSTREAM_INTEGRATION_TEST = '1'
-try {
-    go test -v ./internal/video -run '^TestDeleteIntegration$' -count=1
-} finally {
-    Remove-Item Env:GOSTREAM_INTEGRATION_TEST -ErrorAction SilentlyContinue
-}
-```
-
-测试在进程内构造 HTTP 请求，连接真实 MySQL，创建两个临时账号和测试视频，结束时按本次生成的唯一用户名清理。它会改变自增计数，不是完全只读的测试。联调场景覆盖评论删除及评论作者/视频作者区分、评论分页、空数组及视频隔离、发表评论、字符边界、身份防伪和评论级联清理、取消点赞及双账号、双视频隔离、点赞及联合主键去重、删除视频级联清理点赞、双账号个人列表隔离、公共列表、封面上传及类型记录、默认及本人封面发布、封面归属和地址校验、发布权限、本站路径校验、文件类型限制，以及缺少/无效 token、非法/零 ID、他人不能删除、越权尝试后记录保留、作者删除、删除后查询和重复删除。本人上传及发布也在准备测试数据时验证；数据库查询失败通过独立测试模拟。
-
-关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知的 MySQL 测试不读取 `.env`（缓存测试使用进程内的 miniredis，不需要真实 Redis），只连接 `GOSTREAM_TEST_MYSQL_DSN` 指向的一次性 MySQL，在自建的随机库中运行并在结束时删除该库。例如先用 Docker 启动临时库，等待约 10～20 秒就绪后执行：
-
-```powershell
-docker run -d --rm --name gostream-test-mysql -p 127.0.0.1:13399:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.4.9
-$env:GOSTREAM_TEST_MYSQL_DSN = 'root@tcp(127.0.0.1:13399)/'
-try {
-    go test -v ./internal/follow ./internal/feed ./internal/video ./internal/notification ./cmd/server -run '^(TestGORMRepositoryMySQLIntegration|TestFollowHTTPMySQLIntegration|TestListFollowingMySQLIntegration|TestFollowingFeedHTTPMySQLIntegration|TestVideoDetailCacheHTTPIntegration|TestLatestFeedTimelineHTTPIntegration|TestAuthSessionHTTPIntegration|TestOutboxMySQLIntegration|TestNotificationMySQLIntegration|TestNotificationListMySQLIntegration|TestNotificationHTTPMySQLIntegration)$' -count=1
-} finally {
-    Remove-Item Env:GOSTREAM_TEST_MYSQL_DSN -ErrorAction SilentlyContinue
-    docker rm -f gostream-test-mysql
-}
-```
-
-投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL` 指向一次性 RabbitMQ（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 同时要上面的 `GOSTREAM_TEST_MYSQL_DSN`）。RabbitMQ 镜像自带的 guest 账号只能从容器内部连接，所以要另设账号；这些测试共用同一组队列，要用 `-p 1` 让测试包依次运行：
-
-```powershell
-docker run -d --rm --name gostream-test-rabbit -p 127.0.0.1:15699:5672 -e RABBITMQ_DEFAULT_USER=test -e RABBITMQ_DEFAULT_PASS=test rabbitmq:4.2-management
-$env:GOSTREAM_TEST_AMQP_URL = 'amqp://test:test@127.0.0.1:15699/'
-try {
-    go test -v -p 1 ./internal/outbox ./internal/mq ./cmd/worker -count=1
-} finally {
-    Remove-Item Env:GOSTREAM_TEST_AMQP_URL -ErrorAction SilentlyContinue
-    docker rm -f gostream-test-rabbit
-}
-```
+关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查和整条 Gin + GORM 链路的 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
 
 当前环境可能打印 Sonic 不支持该 Go 版本并回退到 `encoding/json` 的警告；已观察到现有测试可通过，不表示已完成依赖兼容性验证。
 
@@ -365,14 +348,16 @@ try {
 | `frontend/` | Vue/TS 源码、状态、路由、Vite 构建和前端测试；分片上传在 `src/lib/chunked-upload.ts` |
 | `web/dist/` | 可重建的前端产物，Git 忽略；旧 web 文件仅作迁移对照 |
 | `internal/httpx/web.go` | 只提供构建产物，未知 API 保持 404 |
-| `.github/workflows/ci.yml` | Go 检查/race、前端检查/构建和浏览器夹具回归 |
+| `.github/workflows/ci.yml` | 四个任务：backend（格式、vet、race、编译）、frontend（检查、构建、浏览器夹具回归）、integration（一次性 MySQL 和 RabbitMQ 服务容器上的全部 Go 测试）、compose（镜像、容器和整套 Compose 加真实浏览器，只在 main 和手动触发时） |
 | `scripts/schema.sql` | 数据库初始建表脚本 |
+| `scripts/integration-test.sh` | 本机起一次性 MySQL 和 RabbitMQ 跑集成测试，跑完删掉容器 |
+| `internal/testutil/` | 测试辅助：进程内 HTTP 请求（`http.go`），给每个 MySQL 集成测试建一个带全部表、测完删除的临时库（`mysqltest/`） |
 
 目录按业务和职责分包，HTTP 服务仍是一个进程，另有后台进程 `cmd/worker`（投递员和通知消费者）和独立的手动清理命令。启动入口依赖 `database`、`auth`、`user`、`video`、`feed`、`follow`、`notification`，`user` 依赖 `auth`；鉴权包不依赖用户业务包。`internal` 限制这些包供本项目内部使用。评论、点赞和上传清理使用 service/repository 分层；用户注册、登录和当前用户查询、关注关系、通知也已完成 Handler → Service → Repository 分层；视频元数据与发布等部分 GORM 数据访问仍在 Handler 中。
 
 ## 下一阶段
 
-M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。下一阶段是 M6 工程交付与面试证据；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
+M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），之后是请求 ID 与结构化日志、指标与 pprof、性能测量、故障演练和交付材料；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
 
 ### 上传表迁移
 
@@ -406,7 +391,7 @@ Vue 迁移已完成 Chromium 响应夹具回归和隔离 Compose 中的真实双
 
 `GET /videos/:id/like` 查询而不修改点赞：返回 `like_count`（这条视频的总点赞数）和 `liked`（当前登录用户是否点赞）。两个账号的总数相同，个人状态可以不同。视频不存在返回 404，非法或零 ID 返回 400，无有效 token 返回 401，数据库异常返回 500。GET 必须绑定 `GetLikeStatus`，不要绑定会写入记录的 `Like`。
 
-已启动本地后端后，可在 PowerShell 设置 `$env:GOSTREAM_HTTP_INTEGRATION_TEST = '1'`，执行 `go test -v ./internal/video -run '^TestLikeHTTPIntegration$' -count=1`，最后移除该环境变量。该测试读取 `.env`，针对 `http://127.0.0.1:8080` 发出真实 HTTP 请求，创建两个临时账号及视频并生成测试 token，不走登录流程，结束时清理；会改变自增计数。9 个场景验证查询无副作用、两个账号的总数与个人状态、重复点赞、取消及重复取消、鉴权和非法/不存在 ID。默认 `go test ./...` 跳过此测试。
+原来要先手动启动后端、再对 `http://127.0.0.1:8080` 发请求的 `TestLikeHTTPIntegration` 已在 M6 第一步删除：它读 `.env`、直接签发不带会话的 token，现在的服务端会拒绝。它的 9 个场景都有别的测试覆盖：鉴权和非法 ID 在 `like_test.go`，查询无副作用、两个账号的总数与个人状态（包括两人都点赞时总数为 2）、重复点赞、取消及重复取消、不存在的视频在 `TestDeleteIntegration`，经过真实路由的点赞在 `TestGinGORMHTTPIntegration`。
 
 ### 前端点赞交互
 

@@ -2,33 +2,21 @@ package feed
 
 import (
 	"context"
-	"os"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/joho/godotenv"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
-	"gostream/internal/database"
+	"gostream/internal/testutil/mysqltest"
 )
 
-// A session-local temporary table shadows videos on one dedicated connection.
-// No application video or user record is inserted, modified, or deleted.
+// TestListLatestMySQLIntegration runs in a database of its own on the disposable MySQL server
+// (GOSTREAM_TEST_MYSQL_DSN), dropped when the test ends. A session-local temporary table shadows
+// videos on one dedicated connection, so the test alone decides which rows the repository sees.
 func TestListLatestMySQLIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1 for local MySQL")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read local database config")
-	}
-	pool, err := database.OpenDB(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("cannot connect to configured MySQL")
-	}
-	defer pool.Close()
+	pool := mysqltest.New(t).DB
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	conn, err := pool.Conn(ctx)

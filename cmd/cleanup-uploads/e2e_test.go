@@ -15,34 +15,18 @@ import (
 	"testing"
 	"time"
 
+	"gostream/internal/testutil/mysqltest"
 	"gostream/internal/video"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-sql-driver/mysql"
-	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 )
 
-// This test runs the actual command binary against a new disposable database
-// and a temporary project directory. It never executes cleanup against .env's DB.
-// GOSTREAM_TEST_MYSQL_DSN points it at a disposable MySQL server; without it,
-// GOSTREAM_INTEGRATION_TEST=1 uses the server in .env (only to create a database).
+// This test runs the actual command binary, each scenario against a database of its own on the
+// disposable MySQL server (GOSTREAM_TEST_MYSQL_DSN) and a temporary project directory. The
+// project's database and .env are never used.
 func TestCleanupCommandE2E(t *testing.T) {
-	dsn := os.Getenv("GOSTREAM_TEST_MYSQL_DSN")
-	if dsn == "" {
-		if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-			t.Skip("set GOSTREAM_TEST_MYSQL_DSN, or GOSTREAM_INTEGRATION_TEST=1 to use .env's server; requires permission to create a temporary MySQL database")
-		}
-		config, err := godotenv.Read("../../.env")
-		if err != nil {
-			t.Fatal("cannot read local database configuration")
-		}
-		dsn = config["GOSTREAM_DSN"]
-	}
-	cfg, err := mysql.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal("invalid local database configuration")
-	}
+	mysqltest.ServerDSN(t) // skips without a disposable server, before building the binary
 	root := t.TempDir()
 	binary := filepath.Join(root, "cleanup-uploads")
 	if runtime.GOOS == "windows" {
@@ -60,7 +44,7 @@ func TestCleanupCommandE2E(t *testing.T) {
 		{name: "default_directories_with_dotenv", defaultDirectories: true, dotenv: true, redis: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			runCleanupConfigScenario(t, ctx, binary, cfg, scenario)
+			runCleanupConfigScenario(t, ctx, binary, scenario)
 		})
 	}
 }
@@ -72,57 +56,15 @@ type cleanupConfigScenario struct {
 	environmentOverride, defaultDirectories, dotenv, redis bool
 }
 
-func runCleanupConfigScenario(t *testing.T, ctx context.Context, binary string, cfg *mysql.Config, scenario cleanupConfigScenario) {
+func runCleanupConfigScenario(t *testing.T, ctx context.Context, binary string, scenario cleanupConfigScenario) {
 	t.Helper()
 	root := t.TempDir()
-
+	// A database of its own with the current schema, dropped when the scenario ends.
+	testDatabase := mysqltest.New(t)
+	db := testDatabase.DB
 	var random [8]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		t.Fatal(err)
-	}
-	// Only this generated name is ever passed to CREATE/DROP DATABASE.
-	databaseName := "gostream_cleanup_test_" + hex.EncodeToString(random[:])
-	adminConfig := cfg.Clone()
-	adminConfig.DBName = ""
-	admin, err := sql.Open("mysql", adminConfig.FormatDSN())
-	if err != nil {
-		t.Fatal("cannot initialize database admin connection")
-	}
-	t.Cleanup(func() { admin.Close() })
-	if _, err := admin.ExecContext(ctx, "CREATE DATABASE `"+databaseName+"` CHARACTER SET utf8mb4"); err != nil {
-		t.Fatal("cannot create isolated E2E database; CREATE DATABASE permission is required")
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.ExecContext(cleanupCtx, "DROP DATABASE `"+databaseName+"`"); err != nil {
-			t.Errorf("failed to drop isolated E2E database %s", databaseName)
-		}
-	})
-	testConfig := cfg.Clone()
-	testConfig.DBName = databaseName
-	db, err := sql.Open("mysql", testConfig.FormatDSN())
-	if err != nil {
-		t.Fatal("cannot initialize isolated database")
-	}
-	t.Cleanup(func() { db.Close() })
-	schema, err := os.ReadFile("../../scripts/schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tables := 0
-	for _, statement := range strings.Split(string(schema), ";") {
-		statement = strings.TrimSpace(statement)
-		if !strings.HasPrefix(statement, "CREATE TABLE ") {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, statement); err != nil {
-			t.Fatalf("create isolated tables: %v", err)
-		}
-		tables++
-	}
-	if want := strings.Count(string(schema), "CREATE TABLE "); tables != want || tables < 5 {
-		t.Fatalf("expected every table of the current schema (%d), created %d", want, tables)
 	}
 	if scenario.dotenv {
 		// These fallback values must not override the explicit child environment.
@@ -307,7 +249,7 @@ func runCleanupConfigScenario(t *testing.T, ctx context.Context, binary string, 
 			}
 			cmd.Env = append(cmd.Env, entry)
 		}
-		cmd.Env = append(cmd.Env, "GOSTREAM_DSN="+testConfig.FormatDSN(), "JWT_SECRET="+strings.Repeat("j", 32), "GOSTREAM_FEED_CURSOR_SECRET="+strings.Repeat("f", 32), "GOSTREAM_HTTP_ADDR=127.0.0.1:19080")
+		cmd.Env = append(cmd.Env, "GOSTREAM_DSN="+testDatabase.DSN, "JWT_SECRET="+strings.Repeat("j", 32), "GOSTREAM_FEED_CURSOR_SECRET="+strings.Repeat("f", 32), "GOSTREAM_HTTP_ADDR=127.0.0.1:19080")
 		if scenario.environmentOverride {
 			cmd.Env = append(cmd.Env, "GOSTREAM_VIDEO_DIR="+videoDir, "GOSTREAM_COVER_DIR="+coverDir, "GOSTREAM_CHUNK_DIR="+chunkDir)
 		}

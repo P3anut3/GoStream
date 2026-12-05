@@ -36,7 +36,7 @@
 | Vue 3 / TS / Pinia / Router / Vite | 页面组件、类型约束、状态与路由、前端构建；参考 vite 指向 rolldown-vite 别名 | 已迁移，采用原生 Rolldown 的 Vite 8；构建及浏览器验收通过 | M1 已完成此项；不为复制旧别名降级 |
 | spark-md5 / 分片上传 | 浏览器文件摘要、Redis 会话、上传进度与分片合并 | Redis 上传会话（M5 第一步：绑定用户、每人 3 个没传完的、Lua 原子检查上限、进度查询）、上传分片与取消（第二步：每片校验长度和 MD5、临时文件改名、位图记录、取消释放名额）和合并（第三步：带令牌、会过期的 Lua 锁，同时到达的合并只做一次，校验文件头、片长和整个文件的 MD5，先记录再放文件最后标完成）已实现；发布页用 spark-md5 算摘要，3 片并发，刷新后续传，可以取消（第三步）；清理命令删除会话已经结束的分片目录（第四步） | M5 已完成；不做秒传（摘要不是凭证） |
 | Docker Compose | MySQL/Redis/RabbitMQ/API/Worker/前端、网络、卷和健康依赖 | 五服务已验收（M4 第二步加入 worker，复用 API 镜像）；Vue 构建产物由 API 镜像提供 | M1 环境就绪，worker 在 M4 第二步加入 |
-| CI / miniredis / pprof | 自动 Go 检查与前端构建、Redis 测试替身、性能诊断 | 基础 CI 已在 GitHub Actions 运行通过；miniredis 已用于缓存测试；无 pprof | 诊断与性能在 M6 |
+| CI / miniredis / pprof | 自动 Go 检查与前端构建、Redis 测试替身、性能诊断 | GitHub Actions 跑 Go 检查、前端检查，以及一次性 MySQL 和 RabbitMQ 上的集成测试；main 上还跑容器和 Compose 验收（M6 第一步）；miniredis 已用于缓存测试；无 pprof | 诊断与性能在 M6 |
 
 核对来源：[后端依赖](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/backend/go.mod)、[前端依赖](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/frontend/package.json)、[Feed 实现](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/backend/internal/feed/service.go)、[路由和装配](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/backend/internal/http/router.go)、[Compose](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/docker-compose.yml)、[CI](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/.github/workflows/ci.yml)。
 

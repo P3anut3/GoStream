@@ -2,15 +2,12 @@ package video
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
-	"os"
 	"testing"
 	"time"
 
-	"github.com/joho/godotenv"
 	"gostream/internal/database"
+	"gostream/internal/testutil/mysqltest"
 )
 
 func TestListExpiredPendingInvalidLimit(t *testing.T) {
@@ -31,32 +28,18 @@ func TestListExpiredPendingDatabaseFailure(t *testing.T) {
 	}
 }
 
+// TestListExpiredPendingIntegration runs in a database of its own on the disposable MySQL server
+// (GOSTREAM_TEST_MYSQL_DSN), which is dropped when the test ends; no file is created or deleted.
 func TestListExpiredPendingIntegration(t *testing.T) {
-	if os.Getenv("GOSTREAM_INTEGRATION_TEST") != "1" {
-		t.Skip("set GOSTREAM_INTEGRATION_TEST=1 for local MySQL")
-	}
-	config, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("cannot read local database config")
-	}
-	db, err := database.OpenDB(config["GOSTREAM_DSN"])
-	if err != nil {
-		t.Fatal("cannot connect to configured database")
-	}
-	defer db.Close()
+	db := mysqltest.New(t).DB
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	// Prepare isolated records atomically; no file is created or deleted.
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatal(err)
-	}
-	prefix := "expiry_" + hex.EncodeToString(random[:])
+	prefix := "expiry_"
 	result, err := tx.ExecContext(ctx, "INSERT INTO users(username, password_hash) VALUES (?, ?)", prefix, "test fixture, not a login account")
 	if err != nil {
 		t.Fatal(err)
@@ -65,20 +48,6 @@ func TestListExpiredPendingIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		// Release fixture locks even if setup failed before Commit.
-		tx.Rollback()
-		// Exact fixture owner only; this does not touch existing user data.
-		if _, err := db.Exec("DELETE FROM videos WHERE author_id=?", uid); err != nil {
-			t.Error(err)
-		}
-		if _, err := db.Exec("DELETE FROM uploads WHERE user_id=?", uid); err != nil {
-			t.Error(err)
-		}
-		if _, err := db.Exec("DELETE FROM users WHERE id=?", uid); err != nil {
-			t.Error(err)
-		}
-	}()
 	before := time.Date(2001, 1, 1, 0, 0, 0, 0, time.Local)
 	old := before.Add(-time.Hour)
 	type fixture struct {
