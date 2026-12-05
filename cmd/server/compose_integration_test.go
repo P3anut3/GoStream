@@ -315,6 +315,42 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 			}
 		}
 	}
+	// Every request gets an ID, sent back in X-Request-ID, and the API logs the request as one JSON
+	// line with it. The Compose health check polls /readyz every few seconds; healthy probes are not
+	// logged.
+	requestID := "compose-" + randomHex()[:16]
+	idRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/videos?page=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idRequest.Header.Set("X-Request-ID", requestID)
+	idResponse, err := client.Do(idRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idResponse.Body.Close()
+	if idResponse.StatusCode != 200 || idResponse.Header.Get("X-Request-ID") != requestID {
+		t.Fatalf("the API must answer with the request's own ID, got %d %q", idResponse.StatusCode, idResponse.Header.Get("X-Request-ID"))
+	}
+	var accessLine string
+	waitFor("the request's access line reaches the API's log", func() bool {
+		for _, line := range strings.Split(run(true, "logs", "--no-log-prefix", "api"), "\n") {
+			if strings.Contains(line, requestID) {
+				accessLine = line
+				return true
+			}
+		}
+		return false
+	})
+	var access map[string]any
+	if err := json.Unmarshal([]byte(accessLine), &access); err != nil || access["msg"] != "request" || access["route"] != "/videos" ||
+		access["status"] != float64(200) || access["request_id"] != requestID || access["level"] != "INFO" {
+		t.Fatalf("the access line must be JSON with the request's fields, got %q", accessLine)
+	}
+	if strings.Contains(run(true, "logs", "--no-log-prefix", "api"), `"path":"/readyz"`) {
+		t.Fatal("healthy probes must not be logged")
+	}
+	t.Log("the request's ID came back in X-Request-ID and its access line is JSON in the API's log; healthy probes are not logged")
 	// Every outbox event is sent and every queued message handled, the browser test's included,
 	// and none of them ends up in the dead-letter queue.
 	waitFor("the fan's like becomes a notification", func() bool { return notified("like.created") == "1" })

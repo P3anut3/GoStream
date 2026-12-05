@@ -2,7 +2,7 @@ package follow
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -30,7 +30,7 @@ func (h *Handler) Follow(c *gin.Context) {
 	case errors.Is(err, ErrUserNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": ErrUserNotFound.Error()})
 	case err != nil:
-		log.Printf("关注失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "关注失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "关注失败"})
 	default:
 		c.Status(http.StatusNoContent)
@@ -44,7 +44,7 @@ func (h *Handler) Unfollow(c *gin.Context) {
 		return
 	}
 	if err := h.service.Unfollow(c.Request.Context(), followerID, followeeID); err != nil {
-		log.Printf("取消关注失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "取消关注失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "取消关注失败"})
 		return
 	}
@@ -66,7 +66,7 @@ func (h *Handler) GetStatus(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("查询关注状态失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询关注状态失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询关注状态失败"})
 		return
 	}

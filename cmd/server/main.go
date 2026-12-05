@@ -6,6 +6,7 @@ import (
 	"gostream/internal/config"
 	"gostream/internal/health"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,7 @@ import (
 	"gostream/internal/follow"
 	"gostream/internal/httpx"
 	"gostream/internal/notification"
+	"gostream/internal/observe"
 	"gostream/internal/ratelimit"
 	"gostream/internal/user"
 	"gostream/internal/video"
@@ -33,6 +35,12 @@ func main() {
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Fatal("加载 .env 失败")
 	}
+	// 日志写成 JSON（一行一条），级别来自 GOSTREAM_LOG_LEVEL；设成默认以后，log.Printf 写的也会变成 JSON。
+	logger, err := observe.NewJSONLogger(os.Stdout, os.Getenv("GOSTREAM_LOG_LEVEL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	slog.SetDefault(logger)
 	// 使用 目前实际保存的 YAML路径
 	cfg, err := config.Load("internal/config/config.yaml")
 	if err != nil {
@@ -133,7 +141,11 @@ func newRedisClient(addr, password string) *redis.Client {
 
 // newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询。
 func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub) *gin.Engine {
-	router := gin.Default()
+	router := gin.New()
+	// 顺序要紧：请求 ID 最先，后面每一层（包括日志）才拿得到；访问日志在 panic 恢复外面，
+	// panic 变成的 500 也会被记下来。日志用 slog 的默认 logger，main 里已经设成 JSON。
+	logger := slog.Default()
+	router.Use(observe.RequestID(), observe.AccessLog(logger), observe.Recovery(logger))
 	router.SetTrustedProxies(nil)
 	router.MaxMultipartMemory = 8 * 1024 * 1024
 	router.Use(httpx.BodyLimit(101 * 1024 * 1024))

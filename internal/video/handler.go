@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -66,7 +66,7 @@ func (h *Handler) GetByID(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("查询视频失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询视频失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "视频查询失败",
 		})
@@ -107,7 +107,7 @@ func (h *Handler) List(c *gin.Context) {
 	videos := make([]Video, 0)
 	err = h.DB.WithContext(ctx).Order("id DESC").Limit(pageSize).Offset(offset).Find(&videos).Error
 	if err != nil {
-		log.Printf("视频列表查询失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "视频列表查询失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "视频列表查询失败"})
 		return
 	}
@@ -151,7 +151,7 @@ func (h *Handler) ListMine(c *gin.Context) {
 	videos := make([]Video, 0)
 	err = h.DB.WithContext(ctx).Where("author_id = ?", userID).Order("id DESC").Limit(pageSize).Offset(offset).Find(&videos).Error
 	if err != nil {
-		log.Printf("视频列表查询失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "视频列表查询失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "视频列表查询失败"})
 		return
 	}
@@ -193,7 +193,7 @@ func (h *Handler) Delete(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("删除视频失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "删除视频失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "删除视频失败"})
 		return
 	}
@@ -254,7 +254,7 @@ func (h *Handler) Publish(c *gin.Context) {
 	// coordinate with ClaimExpired, which locks these same upload rows.
 	tx := h.DB.WithContext(ctx).Begin()
 	if tx.Error != nil {
-		log.Printf("开启发布事务失败: %v", tx.Error)
+		slog.ErrorContext(c.Request.Context(), "开启发布事务失败", "error", tx.Error)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "发布视频失败"})
 		return
 	}
@@ -266,7 +266,7 @@ func (h *Handler) Publish(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("查询上传文件归属失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询上传文件归属失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "检查上传文件归属失败"})
 		return
 	}
@@ -287,7 +287,7 @@ func (h *Handler) Publish(c *gin.Context) {
 			return
 		}
 		if err != nil {
-			log.Printf("查询封面归属失败: %v", err)
+			slog.ErrorContext(c.Request.Context(), "查询封面归属失败", "error", err)
 			c.JSON(http.StatusInternalServerError, map[string]string{"error": "检查封面归属失败"})
 			return
 		}
@@ -298,7 +298,7 @@ func (h *Handler) Publish(c *gin.Context) {
 	}
 	item := Video{AuthorID: authorID, Title: req.Title, PlayURL: req.PlayURL, CoverURL: req.CoverURL}
 	if err := tx.Create(&item).Error; err != nil {
-		log.Printf("保存视频失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "保存视频失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存视频失败"})
 		return
 	}
@@ -308,13 +308,13 @@ func (h *Handler) Publish(c *gin.Context) {
 	}
 	for _, id := range ids {
 		if err := tx.Model(&Upload{}).Where("id = ?", id).Update("status", "published").Error; err != nil {
-			log.Printf("更新上传状态失败: %v", err)
+			slog.ErrorContext(c.Request.Context(), "更新上传状态失败", "error", err)
 			c.JSON(http.StatusInternalServerError, map[string]string{"error": "发布视频失败"})
 			return
 		}
 	}
 	if err := tx.Commit().Error; err != nil {
-		log.Printf("提交发布事务失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "提交发布事务失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "发布视频失败"})
 		return
 	}
@@ -376,7 +376,7 @@ func (h *Handler) Upload(c *gin.Context) {
 	// 打开上传内容, 读取文件头
 	src, err := file.Open()
 	if err != nil {
-		log.Printf("上传打开文件失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "上传打开文件失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "上传读取文件失败",
 		})
@@ -386,7 +386,7 @@ func (h *Handler) Upload(c *gin.Context) {
 	header := make([]byte, 512)
 	n, err := io.ReadFull(src, header) //尝试读取 512 字节
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		log.Printf("读取文件头失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "读取文件头失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "读取上传文件失败",
 		})
@@ -403,7 +403,7 @@ func (h *Handler) Upload(c *gin.Context) {
 
 	// 文件头检查已经读取了一部分内容，保存前回到开头
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
-		log.Printf("重置文件读取位置失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "重置文件读取位置失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "读取上传文件失败",
 		})
@@ -411,7 +411,7 @@ func (h *Handler) Upload(c *gin.Context) {
 	}
 	savedName, err := saveVideo(src, h.UploadDir)
 	if err != nil {
-		log.Printf("保存上传文件失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "保存上传文件失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "保存上传文件失败",
 		})
@@ -421,11 +421,11 @@ func (h *Handler) Upload(c *gin.Context) {
 	record := Upload{UserID: userID, SavedName: savedName, FileType: "video"}
 	err = h.DB.WithContext(ctx).Select("UserID", "SavedName", "FileType").Create(&record).Error
 	if err != nil {
-		log.Printf("保存上传记录失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "保存上传记录失败", "error", err)
 		//数据库写入失败，尝试清除本次刚保存的视频
 		path := filepath.Join(h.UploadDir, savedName)
 		if removeErr := os.Remove(path); removeErr != nil {
-			log.Printf("清理上传视频失败: %v", removeErr)
+			slog.ErrorContext(c.Request.Context(), "清理上传视频失败", "error", removeErr)
 		}
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "视频上传记录 保存失败",

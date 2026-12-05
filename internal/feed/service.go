@@ -2,7 +2,7 @@ package feed
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -77,7 +77,7 @@ func (s *Service) latestFromTimeline(ctx context.Context, position *Position, si
 		}
 	}
 	if err != nil {
-		log.Printf("读取最新流时间线失败，改为查询数据库: %v", err)
+		slog.WarnContext(ctx, "读取最新流时间线失败，改为查询数据库", "error", err)
 		return nil, false
 	}
 	// 超出窗口（PageBeyond）或重建后仍不完整，都回 MySQL。
@@ -111,7 +111,7 @@ func (s *Service) InvalidateLatest(ctx context.Context) {
 		return
 	}
 	if err := s.timeline.Invalidate(ctx); err != nil {
-		log.Printf("删除最新流时间线失败，旧时间线会在过期后消失: %v", err)
+		slog.WarnContext(ctx, "删除最新流时间线失败，旧时间线会在过期后消失", "error", err)
 	}
 }
 

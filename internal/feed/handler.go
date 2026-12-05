@@ -2,7 +2,7 @@ package feed
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -96,7 +96,7 @@ func writeListError(c *gin.Context, err error) bool {
 			"error": "视频流游标无效，请刷新列表",
 		})
 	default:
-		log.Printf("查询视频流失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询视频流失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":  "INTERNAL_ERROR",
 			"error": "视频流查询失败",

@@ -123,6 +123,8 @@ GOSTREAM_FEED_CURSOR_SECRET=REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_B
 
 可选：`GOSTREAM_SECURE_COOKIE` 决定 refresh token 的 Cookie 是否带 `Secure`（只通过 HTTPS 发送），只能是 `true`、`false` 或不设置（等同 `false`），其他值启动时报错。本机通过 http 访问时保持默认；部署到 HTTPS 时必须设为 `true`。
 
+可选：`GOSTREAM_LOG_LEVEL` 设日志级别，可以是 `debug`、`info`、`warn`、`error`（大小写都行），不设置等同 `info`，写错时启动报错。API 和 worker 都读它；Compose 没有传这个变量，用默认的 `info`。日志格式见“请求 ID 与结构化日志（M6 第二步）”。
+
 将数据库密码和 JWT 密钥占位符替换成自己的配置。JWT 密钥应使用密码学随机源生成，例如在 PowerShell 中执行以下命令，将输出粘贴到 `JWT_SECRET`：
 
 ```powershell
@@ -321,13 +323,14 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 | 文件 | 用途 |
 | --- | --- |
-| `cmd/server/main.go` | 加载配置、装配数据库和 handler、注册路由、启动 Gin |
+| `cmd/server/main.go` | 加载配置、设置 JSON 日志、装配数据库和 handler、注册中间件和路由、启动 Gin |
 | `internal/user/handler.go` | 用户接口参数解析、HTTP 响应、登录凭证签发、刷新与退出（refresh Cookie） |
 | `internal/user/service.go`、`repository.go`、`errors.go` | 用户业务规则、GORM 存储及可识别错误 |
 | `internal/user/model.go` | 用户模型 |
 | `internal/user/password.go` | bcrypt 哈希生成和校验 |
 | `internal/database/mysql.go`、`gorm.go` | 创建 MySQL 连接池、检查连接并初始化 GORM |
 | `internal/httpx/http.go` | 完整请求体限制、multipart 临时文件清理和公开媒体访问 |
+| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`）、访问日志（`accesslog.go`）和 panic 恢复（`recovery.go`），这四个文件由用户编写；JSON 日志器和日志级别（`logger.go`） |
 | `internal/auth/jwt.go` | access token（JWT）签发和验证：带会话 ID，15 分钟有效 |
 | `internal/auth/session.go` | 登录会话：Redis 与进程内存两种存储，refresh token 轮换、重复使用检测和删除 |
 | `internal/auth/middleware.go` | Bearer token 鉴权中间件：验证签名后确认会话仍在，把用户 ID、会话 ID 和 token 过期时间放进上下文 |
@@ -353,11 +356,11 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `scripts/integration-test.sh` | 本机起一次性 MySQL 和 RabbitMQ 跑集成测试，跑完删掉容器 |
 | `internal/testutil/` | 测试辅助：进程内 HTTP 请求（`http.go`），给每个 MySQL 集成测试建一个带全部表、测完删除的临时库（`mysqltest/`） |
 
-目录按业务和职责分包，HTTP 服务仍是一个进程，另有后台进程 `cmd/worker`（投递员和通知消费者）和独立的手动清理命令。启动入口依赖 `database`、`auth`、`user`、`video`、`feed`、`follow`、`notification`，`user` 依赖 `auth`；鉴权包不依赖用户业务包。`internal` 限制这些包供本项目内部使用。评论、点赞和上传清理使用 service/repository 分层；用户注册、登录和当前用户查询、关注关系、通知也已完成 Handler → Service → Repository 分层；视频元数据与发布等部分 GORM 数据访问仍在 Handler 中。
+目录按业务和职责分包，HTTP 服务仍是一个进程，另有后台进程 `cmd/worker`（投递员和通知消费者）和独立的手动清理命令。启动入口依赖 `database`、`auth`、`user`、`video`、`feed`、`follow`、`notification`、`observe`，`user` 依赖 `auth`；鉴权包不依赖用户业务包。`internal` 限制这些包供本项目内部使用。评论、点赞和上传清理使用 service/repository 分层；用户注册、登录和当前用户查询、关注关系、通知也已完成 Handler → Service → Repository 分层；视频元数据与发布等部分 GORM 数据访问仍在 Handler 中。
 
 ## 下一阶段
 
-M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），之后是请求 ID 与结构化日志、指标与 pprof、性能测量、故障演练和交付材料；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
+M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），之后是指标与 pprof、性能测量、故障演练和交付材料；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
 
 ### 上传表迁移
 
@@ -748,3 +751,27 @@ data: {}
 已知限制：还活着的会话目录里，进程崩溃留下的临时文件（`*.tmp`、`merge-*.tmp`）要等会话结束才随目录一起删；清理要和 API 连同一个 Redis，连错的话还活着的会话会被当成已经结束，所以先看预览；没有定时任务，要手动运行；Windows 上分片目录的位置如果是个普通文件，读目录时报“找不到路径”，会被当成目录还没建（Linux 上报错）。
 
 默认测试覆盖（临时目录、假的会话读取和 miniredis）：只有会话不存在或已经合并好的目录算残留（还在上传、正在合并和不认识的状态都不算），找残留时不删东西；整个目录连同里面的分片和临时文件一起删掉，再跑一次没有事做；宽限期的边界（正好 10 分钟算、差 1 秒不算、修改时间在将来不算），宽限期内的目录不查 Redis；名字不对的目录、大写的会话 ID、31 和 33 个字符、文件和指向别处的符号链接都不碰（符号链接只在 Linux 上测）；查会话出错时停下、之后的目录不判断、之前找到的照删；`limit` 的范围和凑够就停；一个目录删不掉时其他的照删、下一轮补删；分片目录不存在；超时或 Ctrl+C（context 结束）以后不再查也不删；真实的 `RedisChunkStore`（取消、合并好、从没有过会话的目录算残留，还在上传的不算，过期以后都算，Redis 停了一个都不删）。命令测试检查预览的列表、Redis 出错时预览失败、没配 Redis 的提示、执行时先上传记录后分片目录、两者用同一个时间、各自的失败都进 stderr 并以 1 退出。端到端测试编译真实命令，连一次性 MySQL 和带密码的 miniredis（见上文“手动清理过期上传”）。Compose 测试在 api 容器里运行清理命令：一个合并好但目录又被建出来的上传、一个会话被删掉（模拟过期）的上传，两个目录在预览里列出、执行后被删掉；还在上传的、刚改动的和名字不是会话 ID 的目录保留，那个上传还能接着传。变异测试：清理代码改错 29 处、命令改错 11 处，全部被单元测试和命令测试抓住；只有 Linux 能抓住的 2 处（`Lstat` 换成 `Stat`、读不出分片目录时不报错）和只有端到端测试能抓住的 4 处（不连 Redis、不传 Redis 密码、分片目录用错），也全部被抓住。参考实现和合并进来的代码都跑过这 46 处。
+
+### 请求 ID 与结构化日志（M6 第二步）
+
+出了问题要能查到是哪个请求、走到哪一步、为什么失败。这一步给每个 HTTP 请求一个请求 ID；API 和 worker 的日志改用标准库 `log/slog`，每条日志是一行 JSON，写到标准输出。同一个请求打出的日志都带同一个 `request_id`，拿响应头里的 ID 就能在日志里找到这个请求的全部记录。没有数据库迁移，接口的响应体和页面都不变。
+
+- 请求 ID：请求头里带了合法的 `X-Request-ID`（1～64 个字符，只有字母、数字和 `-`、`_`、`.`）就沿用，方便和前面的网关或调用方对上同一个 ID；没带或不合法（空格、换行、引号、中文、超长）就用 16 字节随机数生成 32 个十六进制字符。不合法的不原样写进日志，防止有人塞换行伪造日志行（日志注入）。ID 写回响应头 `X-Request-ID`，并放进请求的 context；key 是不导出的空结构体类型，别的包造不出同一个 key，不会互相覆盖。
+- 日志自动带 ID：`ContextHandler` 包在 slog 的 JSON Handler 外面，写日志时 context 里有请求 ID 就加一个 `request_id` 字段。业务代码写 `slog.ErrorContext(ctx, "消息", "error", err)` 就行，不用每处手动传 ID。`WithAttrs`、`WithGroup` 返回的 Handler 也要包回 `ContextHandler`，否则 `logger.With(...)` 之后的日志会丢掉 ID。
+- 访问日志：每个请求结束时写一行 `"msg":"request"`，字段有 `method`、`route`（路由模板，比如 `/videos/:id`，按接口统计时用它；没有匹配的路由时为空）、`path`（实际路径，不带查询串）、`status`、`bytes`（响应体字节数，没有响应体时是 0）、`duration_ms`、`client_ip`、登录用户的 `user_id` 和 `request_id`。5xx 记 ERROR，其余记 INFO（4xx 是调用方的问题）。不记请求头、查询串和请求体：里面可能有 token、Cookie 和密码。成功的 `/healthz`、`/readyz` 不记，因为 Compose 每隔几秒探测一次，全记下来会把别的日志淹没；失败的照记，就绪探测返回 503 时是一行 ERROR。
+- panic：`Recovery` 接住 handler 里的 panic，记一条 ERROR（`"msg":"panic"`，带 panic 的值、调用栈和请求 ID），返回 500 和 `{"error":"服务器内部错误"}`，进程不会因为一个请求崩掉；响应已经开始发送时状态码改不了，只停止后面的处理。`http.ErrAbortHandler` 是故意中止响应的信号，原样抛给 `net/http`。`recover` 只能接住同一个 goroutine 里的 panic，handler 自己另开的 goroutine 要自己处理。
+- 中间件顺序：`RequestID` → `AccessLog` → `Recovery` → 请求体限制 → 各个路由。ID 要最先有，后面每一层的日志才能带上它；`Recovery` 在 `AccessLog` 里面，panic 变成的 500 也会被访问日志记下。路由改用 `gin.New()`，不再用 `gin.Default()` 自带的文本访问日志和恢复中间件。
+- 请求路径上原来的 65 处 `log.Printf` 改成带 context 的 `slog.ErrorContext`、`WarnContext`、`InfoContext`，错误放进 `error` 字段（handler 用 `c.Request.Context()`，service 用传进来的 ctx）：返回 500 的记 ERROR；降级后还能继续的记 WARN（缓存读写失败、限流用的 Redis 不可用、删会话或删分片目录失败、refresh token 被重复使用）；合并出来的文件没有通过校验（文件本身的问题）记 INFO。
+- 后台的日志（启动信息、worker 的投递员和消费者、Redis 订阅等，共 19 处）仍用 `log.Printf`：`slog.SetDefault` 以后，标准库 `log` 的输出也交给同一个 JSON Handler，所以它们也是一行 JSON，但级别都是 INFO、消息是一整句、没有请求 ID。清理命令的输出不变，还是给人看的文本。
+- 级别由 `GOSTREAM_LOG_LEVEL` 决定（见“配置本地环境”）。API 和 worker 启动时用 `observe.NewJSONLogger` 创建日志器，再用 `slog.SetDefault` 设成默认。
+- 代码：`internal/observe` 的 `requestid.go`、`handler.go`、`accesslog.go`、`recovery.go` 由用户编写，逻辑与参考实现一致，审查后把类型名 `requestIDkey` 改成 `requestIDKey`，并修正了几处注释和标点；`logger.go`、测试、`main.go` 和 worker 的装配、65 处日志替换由我完成。
+
+在 Compose 里查一个请求的日志（把引号里的内容换成响应头 `X-Request-ID` 的值）：
+
+```powershell
+docker compose --env-file .env.compose logs --no-log-prefix api | Select-String '响应头里的 ID'
+```
+
+已知限制：请求 ID 只在一个进程里传递，worker 处理事件时的日志不带发起请求的 ID；要跨进程、跨服务追踪，得用 OpenTelemetry 这类方案的 trace ID（W3C `traceparent` 头），这里没有做。外面传来的 ID 只检查格式，不保证唯一；伪造别人的 ID 只会让日志混在一起，不影响权限。日志只写到标准输出，没有收集、检索和保留策略（生产上一般交给 Loki、ELK 这类系统）。SSE 推送连接断开时才记一行，`duration_ms` 是连接持续的时间。后台日志里的错误也是 INFO 级别。Compose 里访问日志的 `client_ip` 是 Docker 网络网关的地址（gostream-dev 里实测是 172.18.0.1），原因和“限流”一节一样：路由器不信任代理头，端口转发进来的请求都来自网关，看不到浏览器的真实地址。
+
+默认测试覆盖（`httptest` 和写进内存的日志）：请求 ID——没带时生成 32 位十六进制、两次请求不同、handler 拿到的和响应头一致；合法的（1 个字符、64 个字符、UUID 等）原样沿用；空串、65 个字符、空格、换行、引号、中文、分号、制表符、斜杠和冒号都被换成生成的；context 里后放的其他值不影响取 ID。日志 Handler——带请求 context 的日志有 `request_id`、没有的不加这个字段、`With` 和 `WithGroup` 之后照样带、写哪些级别由里面那层决定。访问日志——一行带全部字段、查询串和请求头里的 token 与 Cookie 不进日志、5xx 是 ERROR、404 是 INFO 且 `route` 为空、204 的 `bytes` 是 0 不是 -1、游客没有 `user_id`、成功的探测不记、失败的就绪探测记 ERROR、耗时包括整个 handler。Recovery——panic 变成 500，先记 panic 的值、调用栈和请求 ID，再由访问日志记下这个 500；响应已经开始写时状态码和内容不变，panic 照样记；`http.ErrAbortHandler` 原样抛出且不记 panic；正常请求只有访问日志。日志器——各个级别（大小写都行）、写错的级别报错并说出变量名、输出 JSON 并带请求 ID。路由测试 `TestRouterLogsEachRequestWithItsID` 用真实的 `newRouter`：前三个全局中间件依次是 `RequestID`、`AccessLog`、`Recovery`；数据库连接池关闭时，视频列表、Feed 和登录（三个包的 handler）都返回 500，每个请求的错误日志和访问日志带同一个请求 ID；成功的 `/healthz` 没有日志；不带 ID 的 `/me` 返回 401，日志和响应头里是同一个生成的 ID。Compose 测试带着已知的 `X-Request-ID` 请求 `/videos`，响应头原样返回，api 容器的日志里有这个请求的一行 JSON（`msg`、`route`、`status`、`level`、`request_id` 都对），并且没有 `/readyz` 的记录。变异测试：改错 38 处（请求 ID 8 处、日志 Handler 4 处、访问日志 11 处、Recovery 6 处、日志器 3 处、中间件装配和三处日志调用 6 处），全部被单元测试和路由测试抓住；参考实现、用户代码和合并后的代码各跑过一遍。

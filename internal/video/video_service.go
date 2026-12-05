@@ -3,7 +3,7 @@ package video
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -43,7 +43,7 @@ func (s *VideoService) GetVideo(ctx context.Context, id uint64) (Video, error) {
 	if s.cache != nil {
 		video, hit, err := s.cache.Get(ctx, id)
 		if err != nil {
-			log.Printf("读取视频缓存失败，改为查询数据库: %v", err)
+			slog.WarnContext(ctx, "读取视频缓存失败，改为查询数据库", "error", err)
 		} else if hit {
 			if video == nil {
 				return Video{}, ErrVideoNotFound // 命中"不存在"标记，不再查库
@@ -76,11 +76,11 @@ func (s *VideoService) load(ctx context.Context, id uint64) (Video, error) {
 		case err == nil:
 			// 回写失败不影响本次返回，下次请求会再回源。
 			if err := s.cache.Set(ctx, video); err != nil {
-				log.Printf("写入视频缓存失败: %v", err)
+				slog.WarnContext(ctx, "写入视频缓存失败", "error", err)
 			}
 		case errors.Is(err, ErrVideoNotFound):
 			if err := s.cache.SetMissing(ctx, id); err != nil {
-				log.Printf("写入不存在标记失败: %v", err)
+				slog.WarnContext(ctx, "写入不存在标记失败", "error", err)
 			}
 		}
 	}
@@ -94,7 +94,7 @@ func (s *VideoService) DeleteVideo(ctx context.Context, id, authorID uint64) err
 	}
 	if s.cache != nil {
 		if err := s.cache.Delete(ctx, id); err != nil {
-			log.Printf("删除视频缓存失败，旧缓存会在过期后消失: %v", err)
+			slog.WarnContext(ctx, "删除视频缓存失败，旧缓存会在过期后消失", "error", err)
 		}
 	}
 	return nil
@@ -106,6 +106,6 @@ func (s *VideoService) Forget(ctx context.Context, id uint64) {
 		return
 	}
 	if err := s.cache.Delete(ctx, id); err != nil {
-		log.Printf("清除视频缓存失败，过期后会自动恢复: %v", err)
+		slog.WarnContext(ctx, "清除视频缓存失败，过期后会自动恢复", "error", err)
 	}
 }

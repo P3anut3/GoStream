@@ -3,7 +3,7 @@ package ratelimit
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -103,6 +103,6 @@ func (l *FailoverLimiter) Allow(ctx context.Context, rule Rule, key string) (Dec
 	if err == nil {
 		return decision, nil
 	}
-	log.Printf("Redis 限流不可用，改用单机计数: %v", err)
+	slog.WarnContext(ctx, "Redis 限流不可用，改用单机计数", "error", err)
 	return l.Fallback.Allow(ctx, rule, key)
 }

@@ -194,6 +194,7 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 - 整理启动说明、架构图、演示流程和 Git 提交；只用已实现、已验证的事实写项目经历。
 - 计划（2026-12-05）：拆成六步——测试分层与 CI；请求 ID 与结构化日志；指标与 pprof；Feed 缓存命中/未命中的性能测量；故障演练；交付材料。
 - 进度（2026-12-05）：第一步完成。测试分四层（单元、一次性服务的集成测试、容器级验收、前端），README 的“测试与验证范围”写清每层依赖什么、靠哪个变量打开、本机和 CI 在哪里跑。10 个读 .env（指向已停用的 Windows MySQL）、一直被跳过的测试：8 个改用一次性 MySQL 上的临时库（新的 internal/testutil/mysqltest：随机库名、导入 schema.sql 的全部表、测完删除），迁移后全部通过，其中 TestFeedHTTPMySQLIntegration 改为经 API 注册登录拿到带会话的 token；2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）删除，删之前逐条核对了覆盖，并给 TestDeleteIntegration 补了“两人都点赞时总数为 2”。新增 scripts/integration-test.sh（本机起一次性 MySQL 和 RabbitMQ 跑测试、跑完删除）。CI 新增 integration 任务（MySQL、RabbitMQ 服务容器，全部 Go 测试 -race -p 1）和 compose 任务（只在 main 和手动触发：构建镜像，跑容器测试和整套 Compose 加真实浏览器）。没有业务代码改动。下一步：请求 ID 与结构化日志。
+- 进度（2026-12-05）：第二步完成。新包 internal/observe：RequestID 中间件（沿用 1～64 个字母、数字、-_. 的 X-Request-ID，否则用 16 字节随机数生成 32 位十六进制；写回响应头，放进 context，key 是不导出的类型）、ContextHandler（slog Handler 装饰器，从 ctx 取出 ID 加 request_id 字段，WithAttrs/WithGroup 也包回去）、AccessLog（每个请求一行 msg=request：method、route、path、status、bytes、duration_ms、client_ip、user_id；5xx 为 ERROR，其余为 INFO；成功的 /healthz、/readyz 不记；不记请求头、查询串和请求体）、Recovery（panic 记 ERROR 带调用栈，返回 500；http.ErrAbortHandler 原样抛出）。这四个文件由用户编写，逻辑与参考实现一致，审查后把类型名改成 requestIDKey，修正了注释和标点。我写的部分：NewJSONLogger（GOSTREAM_LOG_LEVEL）；路由改用 gin.New()，中间件顺序 RequestID → AccessLog → Recovery → BodyLimit；API 和 worker 启动时 slog.SetDefault，剩下 19 处后台 log.Printf 也输出 JSON（INFO、没有请求 ID）；请求路径上 65 处 log.Printf 改成 slog.ErrorContext/WarnContext/InfoContext（返回 500 的记 ERROR，降级后还能继续的记 WARN）。没有数据库迁移，compose.yaml 不变。验证：Windows 全量（一次性 MySQL 和 RabbitMQ）362 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）364 个通过、2 个跳过、没有数据竞争；38 处变异在参考实现、用户代码和合并后的代码上全部被抓住；镜像 98998ed15d12；隔离 Compose 真实浏览器验收通过，新加的检查是带已知 X-Request-ID 的请求在 api 日志里有一行 JSON，且没有 /readyz 的记录；gostream-dev 只重建 api 和 worker：ID 原样带回、不合法的被替换、日志全是 JSON、成功的探测不记、client_ip 是 Docker 网关 172.18.0.1。下一步：指标与 pprof。
 
 ## 7. 技术栈对齐清单
 
@@ -208,6 +209,7 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 | amqp091-go / RabbitMQ / Worker | cmd/worker 投递员用 amqp091-go 发布点赞、评论事件（M4 第二步），消费者把它们写成通知（第三步） | M4 | 可靠异步通知与后续事件处理 |
 | SSE | GET /notifications/stream 已实现（M4 第五步）：fetch 带 Authorization 读流、Redis 发布订阅传提示、进程内 Hub、25 秒心跳复查会话、退避重连和退回轮询 | M4 | 通知即时提示与重连补读 |
 | 分片上传 / spark-md5 | 服务端上传会话（M5 第一步：创建、查询进度）、上传分片与取消（第二步）、合并（第三步：带令牌和过期时间的 Lua 锁、先记录再放文件最后标完成）已实现；发布页用 spark-md5 3.0.2 算摘要，3 片并发、续传、取消（第三步）；会话已经结束的分片目录由清理命令删除（第四步） | M5 | 上传恢复与前端分片能力 |
+| log/slog / 请求 ID | API 和 worker 输出一行一条的 JSON 日志；每个请求一个 ID（`X-Request-ID`），请求路径上的日志和访问日志带同一个 `request_id`；panic 变 500 并记调用栈（M6 第二步）；没有跨进程追踪 | M6 | 按请求追查问题 |
 | CI / health / pprof | 健康检查已回归；GitHub Actions 有四个任务：Go 检查、前端检查、一次性 MySQL 和 RabbitMQ 上的集成测试（M6 第一步）、main 上的容器和 Compose 验收（M6 第一步）；pprof 待实现 | M1/M6 | 可运行、可回归、可定位 |
 
 对齐的是技术的有效使用与故障处理，不强制复制依赖补丁版本、全部接口或私聊/推荐模型。

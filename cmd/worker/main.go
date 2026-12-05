@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"gostream/internal/database"
 	"gostream/internal/mq"
 	"gostream/internal/notification"
+	"gostream/internal/observe"
 	"gostream/internal/outbox"
 )
 
@@ -27,6 +29,12 @@ func main() {
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Fatal("加载 .env 失败")
 	}
+	// 日志和 API 一样写成 JSON（一行一条）；这里用的 log.Printf 也会经过它。
+	logger, err := observe.NewJSONLogger(os.Stdout, os.Getenv("GOSTREAM_LOG_LEVEL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	slog.SetDefault(logger)
 	cfg, err := config.LoadWorker()
 	if err != nil {
 		log.Fatal(err)

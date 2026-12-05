@@ -2,7 +2,7 @@ package video
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -43,7 +43,7 @@ func (h *Handler) Like(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("点赞失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "点赞失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "点赞失败",
 		})
@@ -80,7 +80,7 @@ func (h *Handler) UnLike(c *gin.Context) {
 	}
 	err = h.LikeService.UnLikeVideo(ctx, userID, videoID)
 	if err != nil {
-		log.Printf("取消点赞失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "取消点赞失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "取消点赞失败",
 		})
@@ -123,7 +123,7 @@ func (h *Handler) GetLikeStatus(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("查询点赞状态失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询点赞状态失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "查询点赞状态失败",
 		})

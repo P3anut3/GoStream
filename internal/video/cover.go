@@ -6,7 +6,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,7 +55,7 @@ func (h *Handler) UploadCover(c *gin.Context) {
 	}
 	src, err := file.Open()
 	if err != nil {
-		log.Printf("打开封面文件失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "打开封面文件失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "读取封面失败"})
 		return
 	}
@@ -67,22 +67,22 @@ func (h *Handler) UploadCover(c *gin.Context) {
 		return
 	}
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
-		log.Printf("重置封面读取位置失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "重置封面读取位置失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "读取封面失败"})
 		return
 	}
 	savedName, err := saveMedia(src, h.CoverDir, extension)
 	if err != nil {
-		log.Printf("保存封面失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "保存封面失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存封面失败"})
 		return
 	}
 	record := Upload{UserID: userID, SavedName: savedName, FileType: "cover"}
 	err = h.DB.WithContext(ctx).Select("UserID", "SavedName", "FileType").Create(&record).Error
 	if err != nil {
-		log.Printf("保存封面上传记录失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "保存封面上传记录失败", "error", err)
 		if removeErr := os.Remove(filepath.Join(h.CoverDir, savedName)); removeErr != nil {
-			log.Printf("清理封面失败: %v", removeErr)
+			slog.ErrorContext(c.Request.Context(), "清理封面失败", "error", removeErr)
 		}
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存封面上传记录失败"})
 		return

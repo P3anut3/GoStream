@@ -2,7 +2,7 @@ package auth
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -61,7 +61,7 @@ func JWTAuth(secret []byte, sessions SessionChecker) gin.HandlerFunc {
 			switch {
 			case err != nil:
 				// 查不了会话（Redis 故障）：只按签名放行。最坏情况是已退出的 token 还能用，但最多 15 分钟。
-				log.Printf("检查登录会话失败，本次只按签名放行: %v", err)
+				slog.WarnContext(c.Request.Context(), "检查登录会话失败，本次只按签名放行", "error", err)
 			case !exists:
 				// 会话已删除（退出登录或检测到 refresh token 被盗用）：这个 token 立刻失效。
 				c.AbortWithStatusJSON(http.StatusUnauthorized, map[string]string{"error": "登录已失效，请重新登录"})

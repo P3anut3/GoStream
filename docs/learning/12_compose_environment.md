@@ -10,6 +10,8 @@
 
 更新（2026-11-14，M4 第五步）：worker 新增 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD`，并等 Redis 健康后启动（写好通知后经 Redis 发布订阅提示 API）；API 新增推送连接 `GET /notifications/stream`。服务数不变，没有数据库迁移。gostream-dev 同样只重建 api 和 worker；`/healthz`、`/readyz` 返回 200，不带凭证访问 `/notifications/stream` 返回 401，Redis 频道 `gostream:notifications:v1` 有 1 个订阅者（API），通知队列和死信队列都是 0。
 
+更新（2026-12-05，M6 第二步）：api 和 worker 的日志改成一行一条的 JSON（`log/slog`），还是写到标准输出，用 `docker compose --env-file .env.compose logs --no-log-prefix api` 查看；`--no-log-prefix` 去掉每行前面的容器名，剩下的每一行都能直接当 JSON 解析。每个响应都带 `X-Request-ID`，api 的日志里这个请求的访问日志和错误日志带同一个 `request_id`，用 `Select-String` 按 ID 过滤就能找到它们。健康检查每隔几秒请求一次 `/readyz`，成功的探测不记，日志不会被它刷屏。级别默认 info，compose.yaml 没有改，也没有传 `GOSTREAM_LOG_LEVEL`。`TestComposeEnvironmentIntegration` 多了一项检查：带着已知的 `X-Request-ID` 请求 `/videos`，响应头原样返回，`docker compose logs --no-log-prefix api` 里有这个请求的一行 JSON 访问日志，并且没有 `/readyz` 的记录。
+
 更新（2026-12-05，M6 第一步）：CI 新增 compose 任务，在 push 到 main 和手动触发时运行：构建 `gostream-api:dev`，拉取 MySQL、Redis、RabbitMQ 镜像，安装 Playwright 的 Chromium，然后跑 `TestContainerAPIIntegration` 和带真实浏览器的 `TestComposeEnvironmentIntegration`，和本机提交前的验收是同一组测试。compose.yaml 没有改。
 
 更新（2026-12-05，M5 第四步）：镜像里多了清理命令 `/app/gostream-cleanup-uploads`（和 API、worker 同一个镜像），用 `docker compose --env-file .env.compose exec api /app/gostream-cleanup-uploads` 在 api 容器里运行：环境变量和卷都和 API 一样，默认只预览，加 `--execute` 才删除。它删除过期、未发布的上传，以及会话已经结束的分片目录（`uploads_data` 卷里的 `chunks/<会话ID>/`）。服务数不变，compose.yaml 没有改，没有数据库迁移；gostream-dev 同样只重建 api 和 worker，在里面只运行了预览。

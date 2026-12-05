@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,7 +145,7 @@ func (s *ChunkService) Cancel(ctx context.Context, userID uint64, id string) err
 	}
 	// 会话删掉了，名额也空出来了，取消已经生效；目录删不掉只记日志，留给第四步的清理。
 	if err := os.RemoveAll(s.sessionDir(id)); err != nil {
-		log.Printf("删除分片目录失败: %v", err)
+		slog.WarnContext(ctx, "删除分片目录失败", "error", err)
 	}
 	return nil
 }
@@ -182,19 +182,19 @@ func (s *ChunkService) Complete(ctx context.Context, userID uint64, id string) (
 		cleanup := context.WithoutCancel(ctx)
 		// 放开锁：令牌对得上才放回 uploading；锁已经被别人接手时什么也不做
 		if releaseErr := s.store.ReleaseMerge(cleanup, id, token); releaseErr != nil {
-			log.Printf("放开合并锁失败，它会在 %v 后自动过期：%v", ChunkMergeLock, releaseErr)
+			slog.WarnContext(cleanup, "放开合并锁失败，它会自动过期", "expires_in", ChunkMergeLock.String(), "error", releaseErr)
 		}
 		if errors.Is(err, ErrMergedFileMismatch) || errors.Is(err, ErrNotMP4) {
 			//文件本身有问题，再合并一次结果也一样：像取消一样删掉会话和分片，空出名额
 			if cancelErr := s.Cancel(cleanup, userID, id); cancelErr != nil {
-				log.Printf("删除没有通过校验的上传失败:%v", cancelErr)
+				slog.WarnContext(cleanup, "删除没有通过校验的上传失败", "error", cancelErr)
 			}
 		}
 		return MergedVideo{}, err
 	}
 	// 分片已经用不着了，删不掉只记录日志，留给第四步的清理。
 	if err := os.RemoveAll(s.sessionDir(id)); err != nil {
-		log.Printf("删除分片目录失败: %v", err)
+		slog.WarnContext(ctx, "删除分片目录失败", "error", err)
 	}
 	return merged, nil
 }

@@ -2,7 +2,7 @@ package ratelimit
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -46,7 +46,7 @@ func Middleware(limiter Limiter, rule Rule, keyOf KeyFunc) gin.HandlerFunc {
 		decision, err := limiter.Allow(c.Request.Context(), rule, key)
 		if err != nil {
 			// 连单机计数都失败了（正常不会发生）：放行，限流不能把整个网站拖垮。
-			log.Printf("限流失败，本次放行: %v", err)
+			slog.WarnContext(c.Request.Context(), "限流失败，本次放行", "error", err)
 			c.Next()
 			return
 		}

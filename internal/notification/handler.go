@@ -2,7 +2,7 @@ package notification
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -37,7 +37,7 @@ func (h *Handler) List(c *gin.Context) {
 	case errors.Is(err, ErrInvalidLimit), errors.Is(err, ErrInvalidCursor):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case err != nil:
-		log.Printf("查询通知失败：%v", err)
+		slog.ErrorContext(c.Request.Context(), "查询通知失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询通知失败"})
 	default:
 		c.JSON(http.StatusOK, page)
@@ -53,7 +53,7 @@ func (h *Handler) UnreadCount(c *gin.Context) {
 	noStore(c)
 	count, err := h.service.UnreadCount(c.Request.Context(), userID)
 	if err != nil {
-		log.Printf("查询未读数失败：%v", err)
+		slog.ErrorContext(c.Request.Context(), "查询未读数失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询未读数失败"})
 		return
 	}
@@ -76,7 +76,7 @@ func (h *Handler) MarkRead(c *gin.Context) {
 	case errors.Is(err, ErrNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": ErrNotFound.Error()})
 	case err != nil:
-		log.Printf("标记已读失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "标记已读失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "标记已读失败"})
 	default:
 		c.Status(http.StatusNoContent)
@@ -95,7 +95,7 @@ func (h *Handler) MarkAllRead(c *gin.Context) {
 		return
 	}
 	if err := h.service.MarkAllRead(c.Request.Context(), userID, upTo); err != nil {
-		log.Printf("全部标记已读失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "全部标记已读失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "标记已读失败"})
 		return
 	}

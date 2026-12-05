@@ -68,6 +68,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 | 限流 | 登录、注册按客户端 IP，写操作按登录用户，固定窗口计数；超限返回 429 + Retry-After；Redis 故障或未配置时改用单机计数 | `internal/ratelimit`；登录每分钟 10 次、注册每小时 10 个、发布/上传/评论/点赞/关注/删除共用每分钟 60 次；读接口未限流，没有按账号限流 |
 | 上传清理 | pending/published/deleting 生命周期；24 小时未发布上传的手工预览/执行清理；会话已经结束的分片目录（M5 第四步） | `cmd/cleanup-uploads`、`upload_cleanup*`、`chunk_cleanup.go`；行锁协调发布与清理、失败重试；分片目录以 Redis 里的会话为准（不存在或 completed 才删，10 分钟宽限期，没配 Redis 或 Redis 出错时不删）；镜像里有 `/app/gostream-cleanup-uploads`，Compose 里 exec 进 api 容器运行；无自动定时调度 |
 | 配置与健康 | YAML+env 覆盖与校验；healthz/readyz；SIGINT/SIGTERM 退出 | `internal/config`、`internal/health`；readyz 对 DB Ping 最长 1 秒 |
+| 请求 ID 与日志 | 每个请求一个 ID（沿用合法的 `X-Request-ID` 或生成，写回响应头、放进 context）；API 和 worker 用 `log/slog` 输出一行一条的 JSON，请求路径上的 65 处日志带 `request_id`；每个请求一行访问日志（5xx 为 ERROR，成功的健康探测不记，不记请求头和查询串）；panic 变成 500 并记调用栈（M6 第二步） | `internal/observe`（`requestid.go`、`handler.go`、`accesslog.go`、`recovery.go` 由用户编写，`logger.go` 是 JSON 日志器）；`GOSTREAM_LOG_LEVEL`；后台的 `log.Printf` 也输出 JSON，但都是 INFO、没有请求 ID；没有跨进程追踪 |
 | 前端 | Vue/TS/Pinia/Router/Vite；注册登录、发布播放、Feed、我的作品、点赞评论、作者删除 | `frontend/src`；迁移及真实浏览器验收已完成 |
 | 容器 | 多阶段前后端构建、非 root、五服务 Compose（api、worker、mysql、redis、rabbitmq）、命名卷、健康依赖 | `Dockerfile`、`compose.yaml`；镜像里有 `gostream` 和 `gostream-worker` 两个程序，worker 服务用自己的 entrypoint；环境和持久化已验收 |
 | CI | Go 格式/vet/race/构建，前端测试/类型检查/构建/Chromium 夹具测试 | `.github/workflows/ci.yml`；2026-11-02 GitHub Actions 首次运行（#1，cdf4a69）通过 |
@@ -105,6 +106,7 @@ GoStream/
 │   ├── mq/                     # RabbitMQ 拓扑、带确认的发布器、消费者
 │   ├── notification/           # 事件转成通知；通知列表、未读数、已读接口
 │   ├── health/                 # Live、Ready
+│   ├── observe/                # 请求 ID、JSON 日志、访问日志、panic 恢复
 │   └── httpx/                  # 请求体限制、媒体、Vue 产物路由
 ├── frontend/                   # 当前 Vue 源码、锁文件和测试
 ├── web/dist/                   # Vite 生成产物，Git 忽略
@@ -115,7 +117,7 @@ GoStream/
 └── .github/workflows/ci.yml
 ```
 
-`main()` 读取可选 `.env` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec 和 GORM → `newRouter` 装配 → HTTP Server → 捕获 os.Interrupt/syscall.SIGTERM。
+`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec 和 GORM → `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Recovery`、`BodyLimit`）→ HTTP Server → 捕获 os.Interrupt/syscall.SIGTERM。worker 启动时同样设置 JSON 日志器。
 
 用户、Feed、点赞、评论通过具体 Repository 实现接口注入 Service，再注入 Handler。视频发布等仍有 Handler 使用 DB 的代码。后续按业务演进提取，不要再开启一轮全项目统一分层。
 
@@ -142,6 +144,8 @@ Feed 的 `Service.ListLatestForViewer` 调 Repository 查询 limit+1 条，裁�
 | GET | /healthz、/readyz | 公开 |
 
 JSON 错误通常为 `{ "error": "安全提示" }`；Feed 另有 code，如 INVALID_CURSOR。存储内部错误进服务端日志，不原样返回浏览器。204 没有 JSON 响应体。
+
+每个响应都带 `X-Request-ID`：请求带了合法的 `X-Request-ID`（1～64 个字母、数字、`-`、`_`、`.`）就沿用，否则生成 32 位十六进制。服务端日志是一行一条的 JSON，请求路径上的日志和这个请求的访问日志带同一个 `request_id`；panic 返回 500 和 `{"error":"服务器内部错误"}`。
 
 Feed 响应含 videos、next_cursor、has_more；前端原样回传 cursor。游标内部含版本、kind=latest、created_at、id，以独立密钥 HMAC 签名；它不代表用户身份或观看进度。刷新清空游标，退出页面不自动保存观看进度。
 
@@ -203,7 +207,7 @@ go run ./cmd/server
 
 默认本机页面/API 为 http://127.0.0.1:8080/，实际取决于本机配置。开发热更新在 frontend 执行 npm run dev，访问 5173；默认代理 API 到 19080。本机 API 为 8080 时，执行 dev 前设置 `GOSTREAM_DEV_PROXY=http://127.0.0.1:8080`。
 
-配置非敏感默认项在 internal/config/config.yaml；GOSTREAM_DSN、JWT_SECRET、GOSTREAM_FEED_CURSOR_SECRET 来自环境；HTTP/媒体目录也可由环境覆盖。Redis 可选：YAML `redis.addr` 默认为空，`GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 来自环境，Compose 中 API 使用 `redis:6379`。JWT 与游标签名使用不同密钥。清理命令目前共用完整配置校验，也要求这两项密钥，虽清理本身不用 JWT。
+配置非敏感默认项在 internal/config/config.yaml；GOSTREAM_DSN、JWT_SECRET、GOSTREAM_FEED_CURSOR_SECRET 来自环境；HTTP/媒体目录也可由环境覆盖。Redis 可选：YAML `redis.addr` 默认为空，`GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 来自环境，Compose 中 API 使用 `redis:6379`。JWT 与游标签名使用不同密钥。清理命令目前共用完整配置校验，也要求这两项密钥，虽清理本身不用 JWT。日志级别 `GOSTREAM_LOG_LEVEL` 可选（debug/info/warn/error，默认 info，写错启动失败），API 和 worker 都读；Compose 没有传它。
 
 ## 9. 已验证结果及复现
 
@@ -248,7 +252,7 @@ try {
 
 容器停机恢复专项：设置 GOSTREAM_DOCKER_TEST=1，执行 `go test ./cmd/server -run '^TestContainerAPIIntegration$' -count=1 -v -timeout=10m`，随后清除开关。
 
-普通测试默认跳过外部依赖。MySQL、RabbitMQ 集成测试由 GOSTREAM_TEST_MYSQL_DSN、GOSTREAM_TEST_AMQP_URL 打开，只连一次性服务：`scripts/integration-test.sh` 起容器跑完删掉，每个 MySQL 测试用 `internal/testutil/mysqltest` 建自己的临时库（全部表，测完删除），不读 .env、不碰项目库。M6 第一步起 CI 的 integration 任务每次 push 都在服务容器上跑全部 Go 测试（-race、-p 1），compose 任务在 main 和手动触发时构建镜像、跑容器和 Compose 验收（带真实浏览器）。Compose/容器测试使用随机临时项目、凭证、端口/网络和数据，不读本机业务凭证。
+普通测试默认跳过外部依赖。MySQL、RabbitMQ 集成测试由 GOSTREAM_TEST_MYSQL_DSN、GOSTREAM_TEST_AMQP_URL 打开，只连一次性服务：`scripts/integration-test.sh` 起容器跑完删掉，每个 MySQL 测试用 `internal/testutil/mysqltest` 建自己的临时库（全部表，测完删除），不读 .env、不碰项目库。M6 第一步起 CI 的 integration 任务每次 push 都在服务容器上跑全部 Go 测试（-race、-p 1），compose 任务在 main 和手动触发时构建镜像、跑容器和 Compose 验收（带真实浏览器）。M6 第二步（请求 ID 与结构化日志）合并后：Windows 全量 362 个通过、4 个跳过，Linux 模拟 CI（-race）364 个通过、2 个跳过，38 处变异全部被抓住，隔离 Compose 真实浏览器验收通过（新增日志检查），gostream-dev 只重建了 api 和 worker。Compose/容器测试使用随机临时项目、凭证、端口/网络和数据，不读本机业务凭证。
 
 默认前端 Playwright 使用响应夹具，不证明真实 MySQL 成功。真实 live.spec.ts 由 Compose 测试传入临时地址和隔离标志，不应手工指向开发库跑造数。
 

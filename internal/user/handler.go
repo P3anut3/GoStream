@@ -3,7 +3,7 @@ package user
 import (
 	"errors"
 	"gostream/internal/auth"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -66,7 +66,7 @@ func (h *UserHandler) CreateUser(c *gin.Context) {
 		})
 		return
 	case err != nil:
-		log.Printf("注册失败：%v", err)
+		slog.ErrorContext(c.Request.Context(), "注册失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "注册失败",
 		})
@@ -109,7 +109,7 @@ func (h *UserHandler) Login(c *gin.Context) {
 		return
 
 	case err != nil:
-		log.Printf("登录失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "登录失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "查询用户失败",
 		})
@@ -118,7 +118,7 @@ func (h *UserHandler) Login(c *gin.Context) {
 	// Service 确认身份后，新建一个登录会话：access token 带上会话 ID，refresh token 放进 HttpOnly Cookie
 	sessionID, refreshToken, err := h.Sessions.Create(c.Request.Context(), user.ID)
 	if err != nil {
-		log.Printf("创建登录会话失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "创建登录会话失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": "登录服务暂时不可用，请稍后再试",
 		})
@@ -155,7 +155,7 @@ func (h *UserHandler) Refresh(c *gin.Context) {
 	switch {
 	case errors.Is(err, auth.ErrRefreshTokenReused):
 		// 旧 token 被用了第二次：可能被偷了。会话已经删掉，这个账号的这次登录全部下线。
-		log.Printf("用户的 refresh token 被重复使用，已注销该会话")
+		slog.WarnContext(c.Request.Context(), "用户的 refresh token 被重复使用，已注销该会话")
 		h.clearRefreshCookie(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "登录已过期，请重新登录"})
 		return
@@ -165,7 +165,7 @@ func (h *UserHandler) Refresh(c *gin.Context) {
 		return
 	case err != nil:
 		// 会话存储暂时不可用：不清 Cookie，恢复后还能继续刷新。
-		log.Printf("刷新登录会话失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "刷新登录会话失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "登录服务暂时不可用，请稍后再试"})
 		return
 	}
@@ -174,14 +174,14 @@ func (h *UserHandler) Refresh(c *gin.Context) {
 	user, err := h.Service.GetCurrentUser(ctx, userID)
 	if errors.Is(err, ErrUserNotFound) {
 		if err := h.Sessions.Delete(ctx, sessionID); err != nil {
-			log.Printf("删除已注销用户的会话失败: %v", err)
+			slog.WarnContext(c.Request.Context(), "删除已注销用户的会话失败", "error", err)
 		}
 		h.clearRefreshCookie(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "当前用户已经不存在"})
 		return
 	}
 	if err != nil {
-		log.Printf("刷新时查询用户失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "刷新时查询用户失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询用户失败"})
 		return
 	}
@@ -207,7 +207,7 @@ func (h *UserHandler) Logout(c *gin.Context) {
 	if refreshToken, err := c.Cookie(RefreshCookieName); err == nil {
 		if sessionID, ok := auth.SessionIDFromRefreshToken(refreshToken); ok {
 			if err := h.Sessions.Delete(c.Request.Context(), sessionID); err != nil {
-				log.Printf("退出时删除登录会话失败: %v", err)
+				slog.WarnContext(c.Request.Context(), "退出时删除登录会话失败", "error", err)
 			}
 		}
 	}
@@ -257,7 +257,7 @@ func (h *UserHandler) Me(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("查询当前用户失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询当前用户失败", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "查询用户失败",
 		})

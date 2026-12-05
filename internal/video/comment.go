@@ -2,7 +2,7 @@ package video
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -56,7 +56,7 @@ func (h *Handler) CreateComment(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("发表评论失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "发表评论失败", "error", err)
 		message := "保存评论失败"
 		var storageErr *commentStorageError
 		if errors.As(err, &storageErr) {
@@ -120,7 +120,7 @@ func (h *Handler) ListComments(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("查询评论列表失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询评论列表失败", "error", err)
 		message := "评论列表查询失败"
 		var storageErr *commentStorageError
 		if errors.As(err, &storageErr) {
@@ -176,7 +176,7 @@ func (h *Handler) DeleteComment(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		log.Printf("删除评论失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "删除评论失败", "error", err)
 		message := "删除评论失败"
 		var storageErr *commentStorageError
 		if errors.As(err, &storageErr) {

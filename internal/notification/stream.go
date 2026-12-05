@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -114,7 +114,7 @@ func (h *StreamHandler) sessionEnded(ctx context.Context, sessionID string) bool
 	}
 	exists, err := h.sessions.Exists(ctx, sessionID)
 	if err != nil {
-		log.Printf("复查登录会话失败，推送连接继续: %v", err)
+		slog.WarnContext(ctx, "复查登录会话失败，推送连接继续", "error", err)
 		return false
 	}
 	return !exists

@@ -2,7 +2,7 @@ package video
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -42,7 +42,7 @@ func (h *ChunkHandler) Start(c *gin.Context) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 	case err != nil:
 		// 剩下的错误来自 Redis（连不上、超时）：不把内部错误告诉客户端，让它稍后再试。
-		log.Printf("创建上传会话失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "创建上传会话失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
 	default:
 		c.JSON(http.StatusCreated, chunkSessionJSON(session))
@@ -61,7 +61,7 @@ func (h *ChunkHandler) Status(c *gin.Context) {
 	case errors.Is(err, ErrChunkSessionNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case err != nil:
-		log.Printf("查询上传会话失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "查询上传会话失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
 	default:
 		c.JSON(http.StatusOK, chunkSessionJSON(session))
@@ -90,7 +90,7 @@ func (h *ChunkHandler) UploadChunk(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case err != nil:
 		// 剩下的错误来自 Redis 或磁盘：原始错误只写进日志，客户端稍后重传这一片。
-		log.Printf("保存分片失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "保存分片失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
 	default:
 		c.Status(http.StatusNoContent)
@@ -110,7 +110,7 @@ func (h *ChunkHandler) Cancel(c *gin.Context) {
 	case errors.Is(err, ErrChunkSessionNotUploading):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case err != nil:
-		log.Printf("取消上传失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "取消上传失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
 	default:
 		c.Status(http.StatusNoContent)
@@ -132,13 +132,13 @@ func (h *ChunkHandler) Complete(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrMergedFileMismatch):
 		// 哪一片、差多少只写进日志；客户端能做的只有重新上传。
-		log.Printf("合并出来的文件没有通过校验: %v", err)
+		slog.InfoContext(c.Request.Context(), "合并出来的文件没有通过校验", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": ErrMergedFileMismatch.Error()})
 	case errors.Is(err, ErrNotMP4):
 		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": ErrNotMP4.Error()})
 	case err != nil:
 		// 剩下的错误来自 Redis、磁盘或 MySQL：原始错误只写进日志，会话已经放回 uploading，客户端稍后再试。
-		log.Printf("合并分片失败: %v", err)
+		slog.ErrorContext(c.Request.Context(), "合并分片失败", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "上传服务暂时不可用，请稍后再试"})
 	default:
 		c.JSON(http.StatusOK, gin.H{
