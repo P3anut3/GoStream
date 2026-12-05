@@ -379,7 +379,10 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if err := json.Unmarshal(startChunkUpload("compose-2.mp4", 201), &second); err != nil || len(second.SessionID) != 32 {
 		t.Fatal("Compose second chunked upload session failed")
 	}
-	startChunkUpload("compose-3.mp4", 201)
+	var third chunkSession
+	if err := json.Unmarshal(startChunkUpload("compose-3.mp4", 201), &third); err != nil || len(third.SessionID) != 32 {
+		t.Fatal("Compose third chunked upload session failed")
+	}
 	startChunkUpload("compose-4.mp4", 429)
 	var progress chunkSession
 	if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false), &progress); err != nil ||
@@ -528,6 +531,49 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	request(apiBase, "GET", "/uploads/sessions/"+wrong.SessionID, login.Token, nil, "", 404, false)
 	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e /app/uploads/chunks/"+wrong.SessionID+" && test ! -e /app/uploads/videos/"+wrong.SessionID+".mp4")
 	t.Log("a chunked upload merged on the uploads volume, served and published; a wrong MD5 refused and its upload deleted")
+	// Leftover chunk directories are removed by the cleanup command, run in the API container with
+	// the API's configuration and volume. Older than the grace period: a live upload's directory
+	// (the third upload gets a chunk), a merged upload's whose removal failed (made again here) and
+	// an expired upload's (its keys deleted, as Redis does when they expire). Not counted: a
+	// directory without a session that changed just now, and one that is not a session's.
+	putChunk(third.SessionID, 2, lastChunk, hex.EncodeToString(lastSum[:]), 204)
+	var expired chunkSession
+	if err := json.Unmarshal(startChunkUpload("compose-expired.mp4", 201), &expired); err != nil || len(expired.SessionID) != 32 {
+		t.Fatal("Compose chunked upload session to expire failed")
+	}
+	putChunk(expired.SessionID, 2, lastChunk, hex.EncodeToString(lastSum[:]), 204)
+	if redis("DEL gostream:upload:v1:session:"+expired.SessionID+" gostream:upload:v1:session:"+expired.SessionID+":chunks") != "2" {
+		t.Fatal("the upload to expire must have a session and a bitmap in Redis")
+	}
+	chunkRoot, fresh := "/app/uploads/chunks/", randomHex()[:32]
+	run(true, "exec", "-T", "api", "sh", "-c", "mkdir "+chunkRoot+merging.SessionID+" "+chunkRoot+fresh+" "+chunkRoot+"notes"+
+		" && touch "+chunkRoot+merging.SessionID+"/0.part "+chunkRoot+fresh+"/0.part "+chunkRoot+"notes/0.part"+
+		" && touch -d '1 hour ago' "+chunkRoot+third.SessionID+" "+chunkRoot+merging.SessionID+" "+chunkRoot+expired.SessionID+" "+chunkRoot+"notes")
+	cleanupCommand := func(args ...string) string {
+		t.Helper()
+		return run(true, append([]string{"exec", "-T", "api", "/app/gostream-cleanup-uploads"}, args...)...)
+	}
+	preview := cleanupCommand()
+	for _, want := range []string{"预览模式", "残留分片目录（10 分钟内有改动的不算）：2 个", "会话=" + merging.SessionID + " 原因=已经合并好", "会话=" + expired.SessionID + " 原因=过期或已取消"} {
+		if !strings.Contains(preview, want) {
+			t.Fatalf("the cleanup preview must show %q:\n%s", want, preview)
+		}
+	}
+	if strings.Contains(preview, third.SessionID) || strings.Contains(preview, fresh) {
+		t.Fatalf("a live upload and a directory changed just now are not leftovers:\n%s", preview)
+	}
+	run(true, "exec", "-T", "api", "sh", "-c", "test -d "+chunkRoot+merging.SessionID+" && test -d "+chunkRoot+expired.SessionID)
+	if executed := cleanupCommand("--execute"); !strings.Contains(executed, "分片目录：删除=2 失败=0") {
+		t.Fatalf("the cleanup must remove the two leftovers:\n%s", executed)
+	}
+	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e "+chunkRoot+merging.SessionID+" && test ! -e "+chunkRoot+expired.SessionID+
+		" && test -f "+chunkRoot+third.SessionID+"/2.part && test -f "+chunkRoot+fresh+"/0.part && test -f "+chunkRoot+"notes/0.part")
+	var thirdProgress chunkSession
+	if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+third.SessionID, login.Token, nil, "", 200, false), &thirdProgress); err != nil ||
+		len(thirdProgress.Received) != 1 || thirdProgress.Received[0] != 2 {
+		t.Fatal("the live upload must go on where it stopped after the cleanup")
+	}
+	t.Log("the cleanup command in the API container removed a merged and an expired upload's chunks, and kept a live upload's, a fresh directory and a foreign one")
 	if !bytes.Equal(request(apiBase, "GET", upload.PlayURL, "", nil, "", 200, false), mp4) {
 		t.Fatal("media missing after container recreation")
 	}

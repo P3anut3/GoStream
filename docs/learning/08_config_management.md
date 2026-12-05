@@ -49,7 +49,9 @@ API 与 cleanup-uploads 是两个独立进程，分别创建数据库连接和�
 实际故障例子：API 根据配置保存到 D:/gostream-data/videos，清理命令仍拼接 uploads/videos。uploads 表只记录 saved_name 和 file_type，不保存每条记录的绝对目录，因此清理必须用正确目录拼接文件名。
 现有 storage.go 的 removeUploadedFile 把文件不存在视为已清理，以便重试；upload_cleanup_service.go 的 finishCleanup 随后删除上传记录。因此路径配错时，可能表现为命令成功、记录删除，但真正的文件还留在新目录，无法靠原上传记录再次定位。这是复用目录配置的具体用途。
 
-同样，两个入口必须指向预期的同一个业务数据库，否则清理依据的记录也会不同。使用同一份 YAML 和相同的相关环境变量，能让装配规则一致；不同进程若注入不同覆盖值，仍会得到不同配置，不能把复用 Load 当作自动同步。修改配置后各进程需重新启动或重新运行；当前没有热加载。
+同样，两个入口必须指向预期的同一个业务数据库，否则清理依据的记录也会不同。使用同一份 YAML 和相同的相关环境变量，能让装配规则一致；不同进程若注入不同覆盖值，仍会得到不同配置，不能把复用 Load 当作自动同步。
+
+M5 第四步起，清理命令还读 `storage.chunk_dir` 和 Redis 配置（`GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD`），用来删除会话已经结束的分片目录。分片目录必须是 API 写分片的那一个；Redis 也必须是 API 存上传会话的那一个。连到别的 Redis 时所有会话都查不到，还在进行的上传会被当成已经结束，所以 Compose 里直接在 api 容器里运行清理命令，环境变量和 API 完全一样。没配 Redis 时，命令跳过分片目录，不会把“查不到”当成“已经结束”。修改配置后各进程需重新启动或重新运行；当前没有热加载。
 
 本轮练习先让 openRuntime 调用现有 config.Load，再用 cfg.Database.DSN 连接数据库、对 cfg.Storage.VideoDir/CoverDir 求绝对路径。两个入口都从项目根目录运行，保证相对目录基准一致。更换目录不会迁移历史文件。
 
@@ -76,7 +78,7 @@ type HTTPConfig struct {
 type StorageConfig struct {
 	VideoDir string `yaml:"video_dir"`
 	CoverDir string `yaml:"cover_dir"`
-	ChunkDir string `yaml:"chunk_dir"` // M5 第二步加入：分片上传还没合并的分片；第三步起合并好的视频从这里改名移进 VideoDir，两者要在同一个文件系统上
+	ChunkDir string `yaml:"chunk_dir"` // M5 第二步加入：分片上传还没合并的分片；第三步起合并好的视频从这里改名移进 VideoDir，两者要在同一个文件系统上；第四步起清理命令也读它
 }
 
 type DatabaseConfig struct {

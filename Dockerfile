@@ -14,7 +14,8 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/gostream ./cmd/server \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/gostream-worker ./cmd/worker
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/gostream-worker ./cmd/worker \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/gostream-cleanup-uploads ./cmd/cleanup-uploads
 
 # Optional Linux verification target; the final runtime does not depend on it.
 FROM builder AS checks
@@ -30,6 +31,9 @@ WORKDIR /app
 COPY --from=builder /out/gostream ./gostream
 # The worker shares this image; Compose starts it with its own entrypoint.
 COPY --from=builder /out/gostream-worker ./gostream-worker
+# The upload cleanup runs on demand in the API container (docker compose exec api
+# /app/gostream-cleanup-uploads), with the API's configuration and volume.
+COPY --from=builder /out/gostream-cleanup-uploads ./gostream-cleanup-uploads
 COPY --from=frontend /web/dist/ ./web/dist/
 COPY internal/config/config.yaml ./internal/config/config.yaml
 

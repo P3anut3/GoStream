@@ -59,7 +59,7 @@ func TestOpenRuntimeRejectsInvalidConfiguration(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected configuration error %s, got %v", tc.want, err)
 			}
-			if runtime.repository != nil || runtime.runner != nil || runtime.close != nil {
+			if runtime.repository != nil || runtime.runner != nil || runtime.chunks != nil || runtime.close != nil {
 				t.Fatal("invalid configuration must not expose a partial runtime")
 			}
 		})

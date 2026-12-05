@@ -16,6 +16,7 @@ import (
 	"gostream/internal/video"
 
 	"github.com/joho/godotenv"
+	"github.com/redis/go-redis/v9"
 )
 
 type previewRepository interface {
@@ -27,11 +28,21 @@ type cleanupRunner interface {
 	RunOnce(context.Context, time.Time, int) (video.CleanupReport, error)
 }
 
+// chunkCleaner 找出并删除已经结束的分片上传留下的目录；video.ChunkCleanupService 实现它。
+type chunkCleaner interface {
+	FindLeftovers(ctx context.Context, now time.Time, limit int) ([]video.ChunkLeftover, error)
+	RunOnce(ctx context.Context, now time.Time, limit int) (video.CleanupReport, error)
+}
+
 type cleanupRuntime struct {
 	repository previewRepository
 	runner     cleanupRunner
-	close      func()
+	// chunks 为 nil 表示没配 Redis：不知道哪些分片上传还在进行，就不碰分片目录。
+	chunks chunkCleaner
+	close  func()
 }
+
+const noRedisMessage = "\n未配置 Redis：不知道哪些分片上传还在进行，跳过残留的分片目录。"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -46,7 +57,7 @@ func run(parent context.Context, args []string, out, errOut io.Writer, open func
 	flags := flag.NewFlagSet("cleanup-uploads", flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	execute := flags.Bool("execute", false, "实际执行一轮清理；默认仅预览")
-	limit := flags.Int("limit", 100, "每类记录上限（1～1000），一轮最多处理两倍此数量")
+	limit := flags.Int("limit", 100, "每类上限（1～1000），一轮最多处理三倍此数量")
 	timeout := flags.Duration("timeout", 30*time.Second, "本轮查询和清理的超时时间，例如 30s、2m")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -70,15 +81,30 @@ func run(parent context.Context, args []string, out, errOut io.Writer, open func
 		return 1
 	}
 	defer runtime.close()
-	before := time.Now().Add(-24 * time.Hour)
+	now := time.Now()
+	before := now.Add(-24 * time.Hour)
 	fmt.Fprintf(out, "过期截止时间：%s；每类上限：%d\n", before.Format(time.RFC3339), *limit)
 
 	if *execute {
-		fmt.Fprintln(out, "执行模式：先重试 deleting，再清理过期 pending。")
+		fmt.Fprintln(out, "执行模式：先重试 deleting，再清理过期 pending，最后删除残留的分片目录。")
 		report, err := runtime.runner.RunOnce(ctx, before, *limit)
 		fmt.Fprintf(out, "清理结果：成功=%d 跳过=%d 失败=%d\n", report.Succeeded, report.Skipped, report.Failed)
+		failed := err != nil
 		if err != nil {
 			fmt.Fprintln(errOut, err)
+		}
+		// 分片目录和上传记录互不依赖：上传记录没清理成功，分片目录照样清理。
+		if runtime.chunks == nil {
+			fmt.Fprintln(out, noRedisMessage)
+		} else {
+			chunkReport, err := runtime.chunks.RunOnce(ctx, now, *limit)
+			fmt.Fprintf(out, "分片目录：删除=%d 失败=%d\n", chunkReport.Succeeded, chunkReport.Failed)
+			if err != nil {
+				fmt.Fprintln(errOut, err)
+				failed = true
+			}
+		}
+		if failed {
 			return 1
 		}
 		return 0
@@ -97,6 +123,16 @@ func run(parent context.Context, args []string, out, errOut io.Writer, open func
 	}
 	printUploads(out, "待重试记录", retries)
 	printUploads(out, "过期上传候选", candidates)
+	if runtime.chunks == nil {
+		fmt.Fprintln(out, noRedisMessage)
+		return 0
+	}
+	leftovers, err := runtime.chunks.FindLeftovers(ctx, now, *limit)
+	printChunkLeftovers(out, leftovers)
+	if err != nil {
+		fmt.Fprintf(errOut, "查找残留分片目录失败: %v\n", err)
+		return 1
+	}
 	return 0
 }
 
@@ -105,6 +141,13 @@ func printUploads(out io.Writer, title string, uploads []video.Upload) {
 	for _, upload := range uploads {
 		fmt.Fprintf(out, "ID=%d 类型=%s 状态=%s 文件=%s 上传时间=%s\n", upload.ID,
 			upload.FileType, upload.Status, upload.SavedName, upload.CreatedAt.Format(time.RFC3339))
+	}
+}
+
+func printChunkLeftovers(out io.Writer, leftovers []video.ChunkLeftover) {
+	fmt.Fprintf(out, "\n残留分片目录（%d 分钟内有改动的不算）：%d 个\n", int(video.ChunkCleanupGrace/time.Minute), len(leftovers))
+	for _, leftover := range leftovers {
+		fmt.Fprintf(out, "会话=%s 原因=%s 最后改动=%s\n", leftover.ID, leftover.Reason, leftover.ModTime.Format(time.RFC3339))
 	}
 }
 
@@ -131,6 +174,11 @@ func openRuntime() (cleanupRuntime, error) {
 		return cleanupRuntime{}, errors.New("无法解析封面上传目录")
 	}
 
+	chunkDir, err := filepath.Abs(cfg.Storage.ChunkDir)
+	if err != nil {
+		return cleanupRuntime{}, errors.New("无法解析分片目录")
+	}
+
 	db, err := database.OpenGORM(cfg.Database.DSN)
 	if err != nil {
 		return cleanupRuntime{}, errors.New(
@@ -139,15 +187,40 @@ func openRuntime() (cleanupRuntime, error) {
 	}
 
 	repository := &video.SQLUploadRepository{DB: db}
-
-	return cleanupRuntime{
+	runtime := cleanupRuntime{
 		repository: repository,
 		runner: video.NewUploadCleanupService(
 			repository, videoDir, coverDir,
 		),
-		close: func() {
-			pool, _ := db.DB()
-			pool.Close()
-		},
-	}, nil
+	}
+	// 分片上传的会话在 API 用的 Redis 里。创建客户端时还不连接；Redis 连不上时，
+	// 查第一个会话就会失败，一个分片目录都不删。
+	var redisClient *redis.Client
+	if cfg.Redis.Addr != "" {
+		redisClient = newRedisClient(cfg.Redis)
+		runtime.chunks = video.NewChunkCleanupService(&video.RedisChunkStore{Client: redisClient}, chunkDir)
+	}
+	runtime.close = func() {
+		if redisClient != nil {
+			redisClient.Close()
+		}
+		pool, _ := db.DB()
+		pool.Close()
+	}
+	return runtime, nil
+}
+
+// newRedisClient 连接 API 用的同一个 Redis，只用来读上传会话：超时短、失败不重试，
+// Redis 出问题时这一轮尽快放弃分片目录。
+func newRedisClient(cfg config.RedisConfig) *redis.Client {
+	return redis.NewClient(&redis.Options{
+		Addr:         cfg.Addr,
+		Password:     cfg.Password,
+		DialTimeout:  time.Second,
+		ReadTimeout:  time.Second,
+		WriteTimeout: time.Second,
+		MaxRetries:   -1, // 命令失败不重试
+		// 建连失败也只试一次；这个字段 <= 0 都按默认 5 次处理，所以要明确写 1。
+		DialerRetries: 1,
+	})
 }

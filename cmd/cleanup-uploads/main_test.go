@@ -195,3 +195,172 @@ func TestConfigurationFailure(t *testing.T) {
 		t.Fatal("configuration errors must fail the command")
 	}
 }
+
+// commandChunks is a fake chunk cleaner.
+type commandChunks struct {
+	find func(context.Context, time.Time, int) ([]video.ChunkLeftover, error)
+	run  func(context.Context, time.Time, int) (video.CleanupReport, error)
+}
+
+func (c commandChunks) FindLeftovers(ctx context.Context, now time.Time, limit int) ([]video.ChunkLeftover, error) {
+	return c.find(ctx, now, limit)
+}
+func (c commandChunks) RunOnce(ctx context.Context, now time.Time, limit int) (video.CleanupReport, error) {
+	return c.run(ctx, now, limit)
+}
+
+// emptyRepository finds no upload records to retry or clean.
+func emptyRepository() commandRepository {
+	return commandRepository{
+		deleting: func(context.Context, int) ([]video.Upload, error) { return nil, nil },
+		expired:  func(context.Context, time.Time, int) ([]video.Upload, error) { return nil, nil },
+	}
+}
+
+func TestPreviewListsChunkLeftovers(t *testing.T) {
+	modified := time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)
+	for _, fail := range []bool{false, true} {
+		name := "listed"
+		if fail {
+			name = "sessions_unreadable"
+		}
+		t.Run(name, func(t *testing.T) {
+			var seen time.Time
+			factory := func() (cleanupRuntime, error) {
+				return cleanupRuntime{
+					repository: emptyRepository(),
+					runner: commandRunner(func(context.Context, time.Time, int) (video.CleanupReport, error) {
+						t.Fatal("preview must not clean uploads")
+						return video.CleanupReport{}, nil
+					}),
+					chunks: commandChunks{
+						find: func(ctx context.Context, now time.Time, limit int) ([]video.ChunkLeftover, error) {
+							seen = now
+							if limit != 20 {
+								t.Error("incorrect chunk directory limit")
+							}
+							if _, ok := ctx.Deadline(); !ok {
+								t.Error("command needs timeout")
+							}
+							if fail {
+								return []video.ChunkLeftover{{ID: strings.Repeat("a", 32), Reason: video.ChunkLeftoverGone, ModTime: modified}}, errors.New("redis is down")
+							}
+							return []video.ChunkLeftover{
+								{ID: strings.Repeat("a", 32), Reason: video.ChunkLeftoverGone, ModTime: modified},
+								{ID: strings.Repeat("b", 32), Reason: video.ChunkLeftoverCompleted, ModTime: modified},
+							}, nil
+						},
+						run: func(context.Context, time.Time, int) (video.CleanupReport, error) {
+							t.Fatal("preview must not remove chunk directories")
+							return video.CleanupReport{}, nil
+						},
+					},
+					close: func() {},
+				}, nil
+			}
+			var out, errOut bytes.Buffer
+			code := run(context.Background(), []string{"--limit=20"}, &out, &errOut, factory)
+			if age := time.Since(seen); age < 0 || age > time.Minute {
+				t.Fatal("the grace period must be judged from the current time")
+			}
+			want := []string{"残留分片目录（10 分钟内有改动的不算）：2 个", "会话=" + strings.Repeat("a", 32) + " 原因=过期或已取消 最后改动=2026-12-03T08:00:00Z", "会话=" + strings.Repeat("b", 32) + " 原因=已经合并好"}
+			if fail {
+				want = []string{"残留分片目录（10 分钟内有改动的不算）：1 个", "会话=" + strings.Repeat("a", 32)}
+				if code != 1 || !strings.Contains(errOut.String(), "查找残留分片目录失败: redis is down") {
+					t.Fatalf("an unreadable session must fail the preview, code=%d err=%s", code, &errOut)
+				}
+			} else if code != 0 {
+				t.Fatalf("code=%d err=%s", code, &errOut)
+			}
+			for _, text := range append(want, "过期上传候选：0 条") {
+				if !strings.Contains(out.String(), text) {
+					t.Fatalf("preview must show %q:\n%s", text, &out)
+				}
+			}
+		})
+	}
+}
+
+func TestWithoutRedisChunkDirectoriesAreLeftAlone(t *testing.T) {
+	for _, args := range [][]string{nil, {"--execute"}} {
+		t.Run(strings.Join(append([]string{"preview"}, args...), " "), func(t *testing.T) {
+			factory := func() (cleanupRuntime, error) {
+				return cleanupRuntime{
+					repository: emptyRepository(),
+					runner:     commandRunner(func(context.Context, time.Time, int) (video.CleanupReport, error) { return video.CleanupReport{}, nil }),
+					close:      func() {},
+				}, nil
+			}
+			var out, errOut bytes.Buffer
+			if code := run(context.Background(), args, &out, &errOut, factory); code != 0 {
+				t.Fatalf("code=%d err=%s", code, &errOut)
+			}
+			if !strings.Contains(out.String(), "未配置 Redis：不知道哪些分片上传还在进行，跳过残留的分片目录。") || strings.Contains(out.String(), "分片目录：") {
+				t.Fatalf("without Redis the command must say it skipped the chunk directories:\n%s", &out)
+			}
+		})
+	}
+}
+
+func TestExecuteRemovesChunkDirectoriesAfterUploads(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		uploadsFail, chunksFail bool
+		wantCode                int
+	}{
+		{name: "success", wantCode: 0},
+		{name: "uploads_fail", uploadsFail: true, wantCode: 1},
+		{name: "chunks_fail", chunksFail: true, wantCode: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			var cutoff, chunkNow time.Time
+			factory := func() (cleanupRuntime, error) {
+				return cleanupRuntime{
+					runner: commandRunner(func(_ context.Context, before time.Time, _ int) (video.CleanupReport, error) {
+						calls, cutoff = append(calls, "uploads"), before
+						if tc.uploadsFail {
+							return video.CleanupReport{Failed: 1}, errors.New("upload cleanup failed")
+						}
+						return video.CleanupReport{Succeeded: 1}, nil
+					}),
+					chunks: commandChunks{
+						find: func(context.Context, time.Time, int) ([]video.ChunkLeftover, error) {
+							t.Fatal("execute removes through RunOnce")
+							return nil, nil
+						},
+						run: func(ctx context.Context, now time.Time, limit int) (video.CleanupReport, error) {
+							calls, chunkNow = append(calls, "chunks"), now
+							if limit != 7 {
+								t.Error("incorrect chunk directory limit")
+							}
+							if _, ok := ctx.Deadline(); !ok {
+								t.Error("missing timeout")
+							}
+							report := video.CleanupReport{Succeeded: 2, Failed: 1}
+							if tc.chunksFail {
+								return report, errors.New("chunk cleanup failed")
+							}
+							return report, nil
+						},
+					},
+					close: func() {},
+				}, nil
+			}
+			var out, errOut bytes.Buffer
+			code := run(context.Background(), []string{"--execute", "--limit=7"}, &out, &errOut, factory)
+			if code != tc.wantCode || strings.Join(calls, ",") != "uploads,chunks" {
+				t.Fatalf("code=%d calls=%v; the chunk directories must be cleaned after the uploads, whatever happened to them", code, calls)
+			}
+			if !cutoff.Add(24 * time.Hour).Equal(chunkNow) {
+				t.Fatal("both cleanups must use the same reading of the clock")
+			}
+			if !strings.Contains(out.String(), "分片目录：删除=2 失败=1") || !strings.Contains(out.String(), "最后删除残留的分片目录") {
+				t.Fatalf("execute must report the chunk directories:\n%s", &out)
+			}
+			if tc.uploadsFail != strings.Contains(errOut.String(), "upload cleanup failed") || tc.chunksFail != strings.Contains(errOut.String(), "chunk cleanup failed") {
+				t.Fatalf("each failure, and only a failure, must reach stderr: %s", &errOut)
+			}
+		})
+	}
+}

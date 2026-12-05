@@ -52,7 +52,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 | 模块 | 当前能力 | 源码及边界 |
 | --- | --- | --- |
 | 用户与认证 | 注册、登录、当前用户、bcrypt、HS256 JWT、Bearer 中间件、refresh token 刷新与退出 | `internal/user`、`internal/auth`；用户模块已分层；access token 15 分钟并带会话 ID；refresh token 在 HttpOnly Cookie 里，7 天滑动过期，每次刷新都轮换，重复使用会注销会话；中间件每个请求确认会话还在 |
-| 上传 | MP4 最大 100 MiB；JPEG/PNG 封面最大 5 MiB；校验、随机名、本地保存与上传记录；分片上传（M5 第一至三步：`POST /uploads/sessions` 创建、`GET /uploads/sessions/:id` 查进度、`PUT /uploads/sessions/:id/chunks/:index` 上传一片、`DELETE /uploads/sessions/:id` 取消、`POST /uploads/sessions/:id/complete` 合并；发布页用 spark-md5 分片上传，可续传、可取消） | `internal/video/handler.go`、`cover.go`、`storage.go`；`chunk*.go`：会话存在 Redis（5 MiB 分片、最大 1 GiB、固定 24 小时、每人 3 个没传完的，Lua 脚本原子地检查上限再创建，别人的会话 404）；分片存在 `storage.chunk_dir`（Compose 里是 uploads 卷的 `chunks/`），先写临时文件、校验长度和 MD5 后改名，先写文件后记位图，取消先删 Redis 再删目录，分片每人每分钟 300 片；合并用带令牌、2 分钟过期的 Lua 锁（uploading → merging → completed），在会话目录里拼接并校验文件头、片长和整个文件的 MD5，先写 uploads pending（`upload_repository.go` 的 `AddMergedVideo`，1062 算成功）、再改名成 `{会话ID}.mp4` 进视频目录、最后标完成；前端 `frontend/src/lib/chunked-upload.ts`；不是对象存储 |
+| 上传 | MP4 最大 100 MiB；JPEG/PNG 封面最大 5 MiB；校验、随机名、本地保存与上传记录；分片上传（M5 第一至三步：`POST /uploads/sessions` 创建、`GET /uploads/sessions/:id` 查进度、`PUT /uploads/sessions/:id/chunks/:index` 上传一片、`DELETE /uploads/sessions/:id` 取消、`POST /uploads/sessions/:id/complete` 合并；发布页用 spark-md5 分片上传，可续传、可取消） | `internal/video/handler.go`、`cover.go`、`storage.go`；`chunk*.go`：会话存在 Redis（5 MiB 分片、最大 1 GiB、固定 24 小时、每人 3 个没传完的，Lua 脚本原子地检查上限再创建，别人的会话 404）；分片存在 `storage.chunk_dir`（Compose 里是 uploads 卷的 `chunks/`），先写临时文件、校验长度和 MD5 后改名，先写文件后记位图，取消先删 Redis 再删目录，分片每人每分钟 300 片；合并用带令牌、2 分钟过期的 Lua 锁（uploading → merging → completed），在会话目录里拼接并校验文件头、片长和整个文件的 MD5，先写 uploads pending（`upload_repository.go` 的 `AddMergedVideo`，1062 算成功）、再改名成 `{会话ID}.mp4` 进视频目录、最后标完成；前端 `frontend/src/lib/chunked-upload.ts`；取消、过期或合并后没删掉的分片目录由清理命令删除（M5 第四步，`chunk_cleanup.go`）；不是对象存储 |
 | 发布 | 校验视频/封面归属，事务与行锁，创建作品并更新上传状态 | `internal/video/handler.go`、`upload_repository.go`；当前没有管理员审核 |
 | 作品管理 | 公共列表、详情、我的视频、仅作者删除 | 部分仍直接在 Handler 使用 GORM，不宣称全项目已统一分层 |
 | 最新 Feed | created_at DESC、id DESC；签名组合游标；limit+1；批量作者/点赞信息；最新流先读 Redis 时间线 | `internal/feed`；时间线缓存最新 500 条（ZSET 存顺序、HASH 存公开字段），发布/删除后整条失效、读时重建，超出窗口或故障回源 MySQL；关注流直接查 MySQL；无推荐模型 |
@@ -66,7 +66,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 | 关注关系 | 关注/取消/状态；有向、幂等、禁止自关注、目标不存在 404 | `internal/follow`、`006_follows.sql`；已分层；关注按钮与关注流（GET /feed/following、关注标签页）已完成 |
 | 视频详情缓存 | GET /videos/:id 两级缓存：进程内 go-cache 5 秒 + Redis Cache-Aside；未命中经 singleflight 合并回源；不存在的 ID 写 30 秒标记；删除后失效、发布后清标记；Redis 故障降级 MySQL | `internal/video/video_{repository,cache,local_cache,service}.go`；Redis TTL 10 分钟加抖动；singleflight 只合并单进程内的回源；多实例的本地缓存最多陈旧 5 秒 |
 | 限流 | 登录、注册按客户端 IP，写操作按登录用户，固定窗口计数；超限返回 429 + Retry-After；Redis 故障或未配置时改用单机计数 | `internal/ratelimit`；登录每分钟 10 次、注册每小时 10 个、发布/上传/评论/点赞/关注/删除共用每分钟 60 次；读接口未限流，没有按账号限流 |
-| 上传清理 | pending/published/deleting 生命周期；24 小时未发布上传的手工预览/执行清理 | `cmd/cleanup-uploads`、`upload_cleanup*`；行锁协调发布与清理、失败重试，无自动定时调度 |
+| 上传清理 | pending/published/deleting 生命周期；24 小时未发布上传的手工预览/执行清理；会话已经结束的分片目录（M5 第四步） | `cmd/cleanup-uploads`、`upload_cleanup*`、`chunk_cleanup.go`；行锁协调发布与清理、失败重试；分片目录以 Redis 里的会话为准（不存在或 completed 才删，10 分钟宽限期，没配 Redis 或 Redis 出错时不删）；镜像里有 `/app/gostream-cleanup-uploads`，Compose 里 exec 进 api 容器运行；无自动定时调度 |
 | 配置与健康 | YAML+env 覆盖与校验；healthz/readyz；SIGINT/SIGTERM 退出 | `internal/config`、`internal/health`；readyz 对 DB Ping 最长 1 秒 |
 | 前端 | Vue/TS/Pinia/Router/Vite；注册登录、发布播放、Feed、我的作品、点赞评论、作者删除 | `frontend/src`；迁移及真实浏览器验收已完成 |
 | 容器 | 多阶段前后端构建、非 root、五服务 Compose（api、worker、mysql、redis、rabbitmq）、命名卷、健康依赖 | `Dockerfile`、`compose.yaml`；镜像里有 `gostream` 和 `gostream-worker` 两个程序，worker 服务用自己的 entrypoint；环境和持久化已验收 |
@@ -78,7 +78,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 
 - Redis 已通过 go-redis v9 用于视频详情缓存（Cache-Aside、删除后失效、故障降级），前面还有 go-cache 进程内缓存，回源经 singleflight 合并；最新流有 Redis 时间线；限流计数也放在 Redis（故障时降级为单机计数）；登录会话存在 Redis（故障时已登录的请求按签名放行，登录和刷新返回 503）；关注流还没有缓存。RabbitMQ 已通过 amqp091-go 接入发件箱投递（发布确认、mandatory、持久化 quorum 队列和死信队列）和通知消费（手动确认、拒绝进死信、原地重试）。worker 写好通知后经 Redis 发布订阅提示 API，API 再推给浏览器的推送连接。分片上传的会话也存在 Redis（没有配置 Redis 时不注册这些路由，Redis 出错时返回 503）。
 - M4 已完成：outbox_events、发件箱投递员、通知消费者、通知列表与已读和 SSE 实时提醒（第一至五步），作者打开页面时能实时收到提示，在通知页看到并标记通知。
-- M5 进行中：第一步分片上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与页面上的分片上传（spark-md5、3 片并发、续传、取消、没有分片上传时退回普通上传）已完成，都没有数据库迁移；第二步加了配置 `storage.chunk_dir`（`GOSTREAM_CHUNK_DIR`，不能为空），合并时要和视频目录在同一个文件系统上。残留的分片目录（取消、过期或合并后没删掉的）要等第四步清理。Windows 上同一片并发改名会失败，相关测试只在 Linux 跑。第三步的六个业务文件由用户编写，审查后按清单修正（4 处编译错误、5 处行为问题）。
+- M5 已完成：第一步分片上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与页面上的分片上传（spark-md5、3 片并发、续传、取消、没有分片上传时退回普通上传）、第四步遗留分片清理（`cmd/cleanup-uploads` 删除会话已经结束的分片目录），都没有数据库迁移；第二步加了配置 `storage.chunk_dir`（`GOSTREAM_CHUNK_DIR`，不能为空），合并时要和视频目录在同一个文件系统上。Windows 上同一片并发改名会失败，相关测试只在 Linux 跑。第三步的六个业务文件由用户编写，审查后按清单修正（4 处编译错误、5 处行为问题）；第四步的 `chunk_cleanup.go` 也由用户编写，审查后修正（2 处编译错误、`path.Join` 换成 `filepath.Join`、格式和错别字）。清理命令的端到端测试改为有 `GOSTREAM_TEST_MYSQL_DSN` 就运行（原来只认 `.env`，Windows MySQL 停用后一直跳过，里面“5 张表”的检查也已过时）。
 - 删除作品会删除作品记录，当前不会立即删除物理视频文件；不要把这个既定行为当成前端迁移遗漏。
 - 已发布文件不属于“过期未发布上传”的清理范围；pending 是上传生命周期，不是审核状态。
 - 媒体公开可读；未发布文件知道地址也能访问。前端隐藏按钮不等于后端授权。
@@ -329,7 +329,7 @@ M4 第五步（2026-11-14）：SSE 实时提醒已完成，M4 完成。`GET /not
 | M2 | 已完成：关注关系与关注流 |
 | M3 | 已完成：视频详情 Cache-Aside、本地缓存/singleflight、空值缓存、最新流时间线、限流、认证刷新与撤销 |
 | M4 | 已完成：同事务 Outbox、投递员（独立 worker 发到 RabbitMQ）、通知消费者（幂等/ACK/原地重试/死信）、通知列表与已读（接口、侧栏未读数、通知页）、鉴权 SSE 实时提醒（Redis 发布订阅 + 进程内 Hub） |
-| M5 | 进行中：第一步 Redis 上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与前端 spark-md5 分片上传（续传、取消）已完成；之后是遗留分片清理 |
+| M5 | 已完成：第一步 Redis 上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与前端 spark-md5 分片上传（续传、取消）、第四步遗留分片清理（清理命令按 Redis 里的会话删除分片目录） |
 | M6 | 扩展 CI/集成/故障验证、日志与指标、受控 pprof、真实测量和面试证据 |
 
 已确定的异步方向：第一阶段保留点赞/评论的同步 MySQL 成功语义；事务中写待投递事件，再异步通知。不要为了“使用 MQ”直接把核心写入改成未知结果的异步落库。
