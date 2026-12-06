@@ -1,0 +1,165 @@
+// Command feedbench measures the latest feed (GET /feed) of two APIs, one with the Redis timeline and
+// one without, and prints a Markdown report. scripts/feed-benchmark.sh runs it on a disposable Compose
+// project; it is not meant for the dev stack, since "seed" writes thousands of rows and "run" deletes
+// the timeline over and over.
+//
+//	feedbench seed [-users 1000 -authors 200 -videos 10000 -likes 30000 ...]
+//	feedbench run -api http://api:8080 -nocache http://api-nocache:8080 [-rate 200 ...]
+//
+// Secrets come from the environment, never from flags: FEEDBENCH_MYSQL_DSN (a root DSN without a
+// database, for seeding and for performance_schema) and FEEDBENCH_REDIS_PASSWORD.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"regexp"
+	"runtime"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: feedbench seed|run [flags]")
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "seed":
+		err = runSeed(os.Args[2:])
+	case "run":
+		err = runBenchmark(os.Args[2:])
+	default:
+		fmt.Fprintln(os.Stderr, "usage: feedbench seed|run [flags]")
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "feedbench:", err)
+		os.Exit(1)
+	}
+}
+
+var schemaName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// openMySQL opens the root DSN from FEEDBENCH_MYSQL_DSN with database as its default schema ("" for
+// none) and checks the connection.
+func openMySQL(database string) (*sql.DB, error) {
+	dsn := os.Getenv("FEEDBENCH_MYSQL_DSN")
+	if dsn == "" {
+		return nil, errors.New("set FEEDBENCH_MYSQL_DSN to a root DSN without a database")
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, errors.New("FEEDBENCH_MYSQL_DSN is not a valid DSN")
+	}
+	cfg.DBName, cfg.ParseTime = database, true
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect to MySQL: %w", err)
+	}
+	return db, nil
+}
+
+func runSeed(args []string) error {
+	flags := flag.NewFlagSet("seed", flag.ContinueOnError)
+	database := flags.String("database", "gostream", "database to fill")
+	var opts seedOptions
+	flags.IntVar(&opts.users, "users", 1000, "users")
+	flags.IntVar(&opts.authors, "authors", 200, "how many of the users publish videos")
+	flags.IntVar(&opts.videos, "videos", 10000, "videos, spread over -days")
+	flags.IntVar(&opts.likes, "likes", 30000, "likes between random users and videos")
+	flags.IntVar(&opts.days, "days", 30, "the videos were published over the last this many days")
+	flags.Uint64Var(&opts.seed, "seed", 1, "random seed: the same seed gives the same data")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if !schemaName.MatchString(*database) {
+		return errors.New("-database may only contain letters, digits and _")
+	}
+	db, err := openMySQL(*database)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	start := time.Now()
+	counts, err := seed(context.Background(), db, opts, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "seeded %d users, %d videos and %d likes in %s\n", counts.users, counts.videos, counts.likes, time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func runBenchmark(args []string) error {
+	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	var cfg config
+	var redisAddr string
+	flags.StringVar(&cfg.api, "api", "", "base URL of the API with the Redis timeline")
+	flags.StringVar(&cfg.nocache, "nocache", "", "base URL of the API without Redis")
+	flags.StringVar(&cfg.apiMetrics, "api-metrics", "", "/metrics URL of the API with Redis (empty: no server-side numbers)")
+	flags.StringVar(&cfg.nocacheMetrics, "nocache-metrics", "", "/metrics URL of the API without Redis")
+	flags.StringVar(&redisAddr, "redis", "", "address of the Redis that holds the timeline (password in FEEDBENCH_REDIS_PASSWORD)")
+	flags.StringVar(&cfg.schema, "database", "gostream", "the APIs' database, for the row counts in the report")
+	flags.StringVar(&cfg.mysqlUser, "mysql-user", "gostream", "the APIs' MySQL user, whose statements are counted")
+	flags.IntVar(&cfg.limit, "limit", 10, "videos per page")
+	flags.IntVar(&cfg.rate, "rate", 200, "requests per second in the fixed-rate scenarios")
+	flags.DurationVar(&cfg.duration, "duration", 30*time.Second, "length of a fixed-rate round")
+	flags.DurationVar(&cfg.warmup, "warmup", 3*time.Second, "unmeasured requests at the fixed rate before every scenario")
+	flags.IntVar(&cfg.rounds, "rounds", 3, "rounds of every scenario")
+	flags.IntVar(&cfg.sequential, "sequential", 200, "requests per round of the cache miss, each after deleting the timeline")
+	flags.IntVar(&cfg.burstSize, "burst", 50, "requests released together after deleting the timeline")
+	flags.IntVar(&cfg.bursts, "bursts", 20, "bursts per round")
+	flags.IntVar(&cfg.concurrency, "concurrency", 32, "workers in the throughput scenarios")
+	flags.DurationVar(&cfg.throughputDuration, "throughput-duration", 20*time.Second, "length of a throughput round")
+	flags.IntVar(&cfg.maxInFlight, "max-in-flight", 2000, "most requests the fixed-rate scenarios keep open at once")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if cfg.api == "" || cfg.nocache == "" || redisAddr == "" {
+		return errors.New("-api, -nocache and -redis are required")
+	}
+	if cfg.rate < 1 || cfg.rounds < 1 || cfg.sequential < 1 || cfg.burstSize < 1 || cfg.bursts < 1 || cfg.concurrency < 1 || cfg.maxInFlight < 1 || cfg.limit < 1 {
+		return errors.New("counts and the rate must be at least 1")
+	}
+	if !schemaName.MatchString(cfg.schema) {
+		return errors.New("-database may only contain letters, digits and _")
+	}
+	cfg.redis = redis.NewClient(&redis.Options{Addr: redisAddr, Password: os.Getenv("FEEDBENCH_REDIS_PASSWORD")})
+	defer cfg.redis.Close()
+	env := reportEnv{goVersion: runtime.Version(), cpus: runtime.NumCPU()}
+	if os.Getenv("FEEDBENCH_MYSQL_DSN") != "" {
+		db, err := openMySQL("")
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		cfg.stats = db
+		query := fmt.Sprintf("SELECT (SELECT COUNT(*) FROM `%[1]s`.users), (SELECT COUNT(*) FROM `%[1]s`.videos), (SELECT COUNT(*) FROM `%[1]s`.video_likes)", cfg.schema)
+		if err := db.QueryRow(query).Scan(&env.users, &env.videos, &env.likes); err != nil {
+			return err
+		}
+		env.hasData = true
+	}
+	transport := &http.Transport{MaxIdleConns: 4096, MaxIdleConnsPerHost: 4096, IdleConnTimeout: 90 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	results, err := runPlan(context.Background(), cfg, client, os.Stderr)
+	if err != nil {
+		return err
+	}
+	writeReport(os.Stdout, cfg, env, results)
+	return nil
+}

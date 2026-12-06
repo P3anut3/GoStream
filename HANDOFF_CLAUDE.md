@@ -45,7 +45,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 6. `scripts/schema.sql`、`scripts/migrations/`：八张现有表及 001～009 迁移。
 7. 改 Feed 或关注流前读 `internal/feed/{entity,cursor,service,repository,handler}.go`。
 
-其他记录：07 为 M0 验收，08 配置，09 健康检查，10 Docker，12 Compose。较早文档记录的是当时实现；最新现状以源码和 00/11/13 为准。
+其他记录：07 为 M0 验收，08 配置，09 健康检查，10 Docker，12 Compose，14 Feed 首页缓存测量（M6 第四步的方法、结果和发现）。较早文档记录的是当时实现；最新现状以源码和 00/11/13 为准。
 
 ## 4. 已完成的模块
 
@@ -70,9 +70,10 @@ https://github.com/LeoninCS/feedsystem_video_go
 | 配置与健康 | YAML+env 覆盖与校验；healthz/readyz；SIGINT/SIGTERM 退出 | `internal/config`、`internal/health`；readyz 对 DB Ping 最长 1 秒 |
 | 请求 ID 与日志 | 每个请求一个 ID（沿用合法的 `X-Request-ID` 或生成，写回响应头、放进 context）；API 和 worker 用 `log/slog` 输出一行一条的 JSON，请求路径上的 65 处日志带 `request_id`；每个请求一行访问日志（5xx 为 ERROR，成功的健康探测不记，不记请求头和查询串）；panic 变成 500 并记调用栈（M6 第二步） | `internal/observe`（`requestid.go`、`handler.go`、`accesslog.go`、`recovery.go` 由用户编写，`logger.go` 是 JSON 日志器）；`GOSTREAM_LOG_LEVEL`；后台的 `log.Printf` 也输出 JSON，但都是 INFO、没有请求 ID；没有跨进程追踪 |
 | 指标与 pprof | Prometheus 格式的 `gostream_http_requests_total{method,route,status}`、`gostream_http_request_duration_seconds{method,route}`（0.5 毫秒到 10 秒 14 个桶）、`gostream_http_requests_in_flight`，加 Go 运行时和进程指标；route 用路由模板（没匹配的记 `unmatched`），非标准方法记 `OTHER`；调试端口提供 `/metrics` 和 `/debug/pprof`，默认关闭（M6 第三步） | `internal/observe` 的 `metrics.go`、`debug.go`（用户编写）和 `registry.go`；client_golang v1.25.0；`GOSTREAM_DEBUG_ADDR`；调试端口用自己的 ServeMux（不碰 `DefaultServeMux`），没有鉴权，只能开在本机或受信任网络；还没有 Prometheus 服务器，worker 没有指标 |
+| Feed 缓存测量 | 时间线计数器 `gostream_feed_timeline_reads_total{result}`（hit、rebuilt、fallback、error）和 `gostream_feed_timeline_rebuilds_total{result}`（ok、error，singleflight 里每次真正重建只记一次）；一次性 Compose 项目里实测不开缓存、命中、未命中、并发冷启动和闭环吞吐（M6 第四步） | `internal/feed/service.go`（`TimelineMetrics` 接口，传 nil 不记）、`internal/observe/timeline_metrics.go`；`cmd/feedbench`（`seed` 造数据、`run` 跑场景出报告）、`scripts/feed-benchmark.sh`、`compose.bench.yaml`；报告在 `bench-results/`（Git 忽略）；结果和分析见 `docs/learning/14_feed_cache_benchmark.md`。发现但还没修：连接池用 `database/sql` 默认值（2 个空闲连接），32 个并发时不停新建连接，TIME_WAIT 占满 28232 个本地端口后 2.3%～2.6% 的请求 500；每条参数化查询三次往返（可加 `interpolateParams=true`）；耗时直方图 1～10 毫秒的桶太粗 |
 | 前端 | Vue/TS/Pinia/Router/Vite；注册登录、发布播放、Feed、我的作品、点赞评论、作者删除 | `frontend/src`；迁移及真实浏览器验收已完成 |
 | 容器 | 多阶段前后端构建、非 root、五服务 Compose（api、worker、mysql、redis、rabbitmq）、命名卷、健康依赖 | `Dockerfile`、`compose.yaml`；镜像里有 `gostream` 和 `gostream-worker` 两个程序，worker 服务用自己的 entrypoint；环境和持久化已验收 |
-| CI | Go 格式/vet/race/构建，前端测试/类型检查/构建/Chromium 夹具测试 | `.github/workflows/ci.yml`；2026-11-02 GitHub Actions 首次运行（#1，cdf4a69）通过 |
+| CI | 四个任务：backend（Go 格式/vet/race/构建）、frontend（测试/类型检查/构建/Chromium 夹具测试）、integration（一次性 MySQL 和 RabbitMQ 服务容器上的全部 Go 测试，M6 第一步）、compose（镜像、容器和整套 Compose 加真实浏览器，只在 main 和手动触发时，M6 第一步） | `.github/workflows/ci.yml`；2026-11-02 GitHub Actions 首次运行（#1，cdf4a69）通过 |
 
 现有表只有：`users`、`videos`、`uploads`、`video_likes`、`video_comments`、`follows`、`outbox_events`、`notifications`。
 
@@ -85,7 +86,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 - 已发布文件不属于“过期未发布上传”的清理范围；pending 是上传生命周期，不是审核状态。
 - 媒体公开可读；未发布文件知道地址也能访问。前端隐藏按钮不等于后端授权。
 - 退出会删除服务端会话，已签发的 access token 立刻失效；但 Redis 故障期间中间件只按签名放行，已退出的 token 最多还能用 15 分钟。
-- 没有压测或生产规模数据，不要杜撰 QPS、性能提升百分比或上线成绩。
+- 性能数据只有 M6 第四步在单机 Docker Desktop 上的 Feed 首页测量（`docs/learning/14_feed_cache_benchmark.md`），没有生产规模数据；引用数字时带上环境和条件，不要杜撰 QPS、性能提升百分比或上线成绩。
 
 ## 5. 当前目录与关键装配
 
@@ -94,6 +95,7 @@ GoStream/
 ├── cmd/server/                 # Gin 入口、路由、HTTP/容器验收测试
 ├── cmd/cleanup-uploads/        # 手工清理命令及测试
 ├── cmd/worker/                 # 后台 worker：发件箱投递员、通知消费者及端到端测试
+├── cmd/feedbench/              # Feed 首页缓存测量：造数据、压测、读指标和 performance_schema、出报告
 ├── internal/
 │   ├── auth/                   # JWT、必选/可选身份中间件
 │   ├── config/                 # config.yaml、Load、Validate
@@ -114,11 +116,12 @@ GoStream/
 ├── scripts/                    # 初始 schema、001～009 迁移、环境生成
 ├── docs/learning/              # 学习与验收文档
 ├── compose.yaml
+├── compose.bench.yaml          # 只给 scripts/feed-benchmark.sh：不配 Redis 的第二个 API
 ├── Dockerfile
 └── .github/workflows/ci.yml
 ```
 
-`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec 和 GORM → `observe.NewRegistry()`（指标仓库）→ `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Metrics`、`Recovery`、`BodyLimit`；最后一个参数是 `*observe.HTTPMetrics`，测试多传 nil）→ HTTP Server，`GOSTREAM_DEBUG_ADDR` 非空时另开调试端口（`startDebugServer`：先 Listen，失败就退出）→ 捕获 os.Interrupt/syscall.SIGTERM，先关 HTTP 再关调试端口。worker 启动时同样设置 JSON 日志器，没有调试端口。
+`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec 和 GORM → `observe.NewRegistry()`（指标仓库）→ `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Metrics`、`Recovery`、`BodyLimit`；最后一个参数是 `*appMetrics`，即 `newAppMetrics(registry)` 建的 HTTP 指标和最新流时间线指标，后者传给 `feed.NewService`；测试多传 nil）→ HTTP Server，`GOSTREAM_DEBUG_ADDR` 非空时另开调试端口（`startDebugServer`：先 Listen，失败就退出）→ 捕获 os.Interrupt/syscall.SIGTERM，先关 HTTP 再关调试端口。worker 启动时同样设置 JSON 日志器，没有调试端口。
 
 用户、Feed、点赞、评论通过具体 Repository 实现接口注入 Service，再注入 Handler。视频发布等仍有 Handler 使用 DB 的代码。后续按业务演进提取，不要再开启一轮全项目统一分层。
 
@@ -254,6 +257,8 @@ try {
 
 容器停机恢复专项：设置 GOSTREAM_DOCKER_TEST=1，执行 `go test ./cmd/server -run '^TestContainerAPIIntegration$' -count=1 -v -timeout=10m`，随后清除开关。
 
+Feed 首页缓存测量（M6 第四步）：先构建 `gostream-api:dev`，再在 Git Bash 里运行 `bash scripts/feed-benchmark.sh`。约 7 分钟，在随机名字的一次性 Compose 项目里造数据、测量，跑完连数据卷一起删掉，不碰 gostream-dev；报告和每秒的 TIME_WAIT 采样在 `bench-results/`（Git 忽略）。测量时机器不要做别的重活。2026-12-06 的正式报告是 `bench-results/feed-20261206-143855.md`，结果和分析见 `docs/learning/14_feed_cache_benchmark.md`。
+
 普通测试默认跳过外部依赖。MySQL、RabbitMQ 集成测试由 GOSTREAM_TEST_MYSQL_DSN、GOSTREAM_TEST_AMQP_URL 打开，只连一次性服务：`scripts/integration-test.sh` 起容器跑完删掉，每个 MySQL 测试用 `internal/testutil/mysqltest` 建自己的临时库（全部表，测完删除），不读 .env、不碰项目库。M6 第一步起 CI 的 integration 任务每次 push 都在服务容器上跑全部 Go 测试（-race、-p 1），compose 任务在 main 和手动触发时构建镜像、跑容器和 Compose 验收（带真实浏览器）。M6 第二步（请求 ID 与结构化日志）合并后：Windows 全量 362 个通过、4 个跳过，Linux 模拟 CI（-race）364 个通过、2 个跳过，38 处变异全部被抓住，隔离 Compose 真实浏览器验收通过（新增日志检查），gostream-dev 只重建了 api 和 worker。M6 第三步（指标与 pprof）合并后：Windows 全量 380 个通过、4 个跳过，Linux 模拟 CI（-race）382 个通过、2 个跳过，36 处变异全部被抓住，隔离 Compose 真实浏览器验收通过（新增调试端口检查），gostream-dev 只重建了 api 和 worker（调试端口 127.0.0.1:16060）。Compose/容器测试使用随机临时项目、凭证、端口/网络和数据，不读本机业务凭证。
 
 默认前端 Playwright 使用响应夹具，不证明真实 MySQL 成功。真实 live.spec.ts 由 Compose 测试传入临时地址和隔离标志，不应手工指向开发库跑造数。
@@ -336,7 +341,7 @@ M4 第五步（2026-11-14）：SSE 实时提醒已完成，M4 完成。`GET /not
 | M3 | 已完成：视频详情 Cache-Aside、本地缓存/singleflight、空值缓存、最新流时间线、限流、认证刷新与撤销 |
 | M4 | 已完成：同事务 Outbox、投递员（独立 worker 发到 RabbitMQ）、通知消费者（幂等/ACK/原地重试/死信）、通知列表与已读（接口、侧栏未读数、通知页）、鉴权 SSE 实时提醒（Redis 发布订阅 + 进程内 Hub） |
 | M5 | 已完成：第一步 Redis 上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与前端 spark-md5 分片上传（续传、取消）、第四步遗留分片清理（清理命令按 Redis 里的会话删除分片目录） |
-| M6 | 扩展 CI/集成/故障验证、日志与指标、受控 pprof、真实测量和面试证据 |
+| M6 | 进行中：第一步测试分层与 CI、第二步请求 ID 与结构化日志、第三步指标与 pprof、第四步 Feed 首页缓存测量已完成；之后是故障演练和交付材料（连接池参数等测量发现的问题，修完用同一个脚本重测） |
 
 已确定的异步方向：第一阶段保留点赞/评论的同步 MySQL 成功语义；事务中写待投递事件，再异步通知。不要为了“使用 MQ”直接把核心写入改成未知结果的异步落库。
 

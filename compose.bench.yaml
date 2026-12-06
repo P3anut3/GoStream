@@ -1,0 +1,17 @@
+# Only for scripts/feed-benchmark.sh, on top of compose.yaml: a second API from the same image and
+# with the same settings, except that it has no Redis, so its latest feed always comes from MySQL.
+# It publishes no ports; the benchmark reaches it (and its debug port) on the project's network.
+services:
+  # compose.yaml's MySQL health check connects as the APIs' user every 5 seconds; as root, its
+  # connections and statements stay out of what the benchmark counts for that user.
+  mysql:
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$${MYSQL_ROOT_PASSWORD}" mysql --protocol=tcp -h127.0.0.1 -uroot -e "SELECT 1 FROM $${MYSQL_DATABASE}.users LIMIT 0"']
+
+  api-nocache:
+    extends:
+      file: compose.yaml
+      service: api
+    environment:
+      GOSTREAM_REDIS_ADDR: ""
+    ports: !reset []

@@ -24,6 +24,23 @@ type LatestTimeline interface {
 	Window() int
 }
 
+// TimelineMetrics 记录最新流时间线的使用情况：每个请求的这一页从哪里来，以及真正执行了几次重建。
+// 接口定义在使用它的 feed 包里，实现在 observe 包（Prometheus 计数器），feed 不依赖 Prometheus。
+type TimelineMetrics interface {
+	// Read 每个请求记一次，result 是下面四个值之一。
+	Read(result string)
+	// Rebuild 每次真正执行重建记一次：很多请求同时没命中时，singleflight 只让一个去重建，这里也只记一次。
+	Rebuild(err error)
+}
+
+// 时间线读取结果，也是指标的标签值，只有这四种。
+const (
+	ReadHit      = "hit"      // Redis 直接答出这一页
+	ReadRebuilt  = "rebuilt"  // 时间线不在，重建以后从 Redis 答出
+	ReadFallback = "fallback" // 超出时间线的窗口，或重建后仍不完整，改查 MySQL
+	ReadError    = "error"    // 读 Redis 或重建出错，改查 MySQL
+)
+
 // rebuildTimeout 是一次重建（读 MySQL、写 Redis）的上限；它不跟随某一个调用方取消。
 const rebuildTimeout = 3 * time.Second
 
@@ -32,13 +49,15 @@ type Service struct {
 	cursor     *CursorCodec
 	timeline   LatestTimeline     // nil 表示最新流直接查 MySQL
 	rebuilds   singleflight.Group // 合并同一时刻的时间线重建（只在本进程内有效）
+	metrics    TimelineMetrics    // nil 表示不记录
 }
 
-func NewService(repository Repository, cursor *CursorCodec, timeline LatestTimeline) *Service {
+func NewService(repository Repository, cursor *CursorCodec, timeline LatestTimeline, metrics TimelineMetrics) *Service {
 	return &Service{
 		repository: repository,
 		cursor:     cursor,
 		timeline:   timeline,
+		metrics:    metrics,
 	}
 }
 
@@ -69,19 +88,38 @@ func (s *Service) latestFromTimeline(ctx context.Context, position *Position, si
 	if s.timeline == nil {
 		return nil, false
 	}
+	rebuilt := false
 	items, state, err := s.timeline.Page(ctx, position, size)
 	if err == nil && state == PageMissing {
 		// 时间线不存在或不完整：重建一次再读。
 		if err = s.rebuildLatest(ctx); err == nil {
+			rebuilt = true
 			items, state, err = s.timeline.Page(ctx, position, size)
 		}
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "读取最新流时间线失败，改为查询数据库", "error", err)
+		s.recordRead(ReadError)
 		return nil, false
 	}
-	// 超出窗口（PageBeyond）或重建后仍不完整，都回 MySQL。
-	return items, state == PageHit
+	switch {
+	case state != PageHit:
+		// 超出窗口（PageBeyond）或重建后仍不完整，都回 MySQL。
+		s.recordRead(ReadFallback)
+		return nil, false
+	case rebuilt:
+		s.recordRead(ReadRebuilt)
+	default:
+		s.recordRead(ReadHit)
+	}
+	return items, true
+}
+
+// recordRead 记下一个请求的时间线读取结果；没有配置指标时什么也不做。
+func (s *Service) recordRead(result string) {
+	if s.metrics != nil {
+		s.metrics.Read(result)
+	}
 }
 
 // rebuildLatest 从 MySQL 读最新的一批视频写回 Redis；同一时刻只重建一次，其余请求等结果。
@@ -92,10 +130,14 @@ func (s *Service) rebuildLatest(ctx context.Context) error {
 		defer cancel()
 		// 多读一条：读到 Window()+1 条，说明窗口外还有更早的视频。
 		newest, err := s.repository.ListLatest(loadCtx, nil, s.timeline.Window()+1)
-		if err != nil {
-			return nil, err
+		if err == nil {
+			err = s.timeline.Rebuild(loadCtx, newest)
 		}
-		return nil, s.timeline.Rebuild(loadCtx, newest)
+		// 在共享函数里记：这里每次真正重建只执行一次，等结果的其他请求不会重复记。
+		if s.metrics != nil {
+			s.metrics.Rebuild(err)
+		}
+		return nil, err
 	})
 	select {
 	case r := <-result:

@@ -319,7 +319,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 删除权限集成测试 `TestDeleteIntegration` 在进程内构造 HTTP 请求，连接一次性 MySQL 上它自己的库，创建两个临时账号和测试视频。联调场景覆盖评论删除及评论作者/视频作者区分、评论分页、空数组及视频隔离、发表评论、字符边界、身份防伪和评论级联清理、取消点赞及双账号、双视频隔离、点赞及联合主键去重、删除视频级联清理点赞、双账号个人列表隔离、公共列表、封面上传及类型记录、默认及本人封面发布、封面归属和地址校验、发布权限、本站路径校验、文件类型限制，以及缺少/无效 token、非法/零 ID、他人不能删除、越权尝试后记录保留、作者删除、删除后查询和重复删除。本人上传及发布也在准备测试数据时验证；数据库查询失败通过独立测试模拟。
 
-关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查和整条 Gin + GORM 链路的 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
+关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查、整条 Gin + GORM 链路，以及测量程序 feedbench 的造数据和语句统计，这些 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
 
 当前环境可能打印 Sonic 不支持该 Go 版本并回退到 `encoding/json` 的警告；已观察到现有测试可通过，不表示已完成依赖兼容性验证。
 
@@ -334,7 +334,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `internal/user/password.go` | bcrypt 哈希生成和校验 |
 | `internal/database/mysql.go`、`gorm.go` | 创建 MySQL 连接池、检查连接并初始化 GORM |
 | `internal/httpx/http.go` | 完整请求体限制、multipart 临时文件清理和公开媒体访问 |
-| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`）、访问日志（`accesslog.go`）、panic 恢复（`recovery.go`）、HTTP 指标中间件（`metrics.go`）和调试端口的路由（`debug.go`），这六个文件由用户编写；JSON 日志器和日志级别（`logger.go`），带 Go 运行时和进程指标的指标仓库（`registry.go`） |
+| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`）、访问日志（`accesslog.go`）、panic 恢复（`recovery.go`）、HTTP 指标中间件（`metrics.go`）和调试端口的路由（`debug.go`），这六个文件由用户编写；JSON 日志器和日志级别（`logger.go`），带 Go 运行时和进程指标的指标仓库（`registry.go`），最新流时间线的两个计数器（`timeline_metrics.go`） |
 | `internal/auth/jwt.go` | access token（JWT）签发和验证：带会话 ID，15 分钟有效 |
 | `internal/auth/session.go` | 登录会话：Redis 与进程内存两种存储，refresh token 轮换、重复使用检测和删除 |
 | `internal/auth/middleware.go` | Bearer token 鉴权中间件：验证签名后确认会话仍在，把用户 ID、会话 ID 和 token 过期时间放进上下文 |
@@ -346,7 +346,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `internal/video/chunk.go`、`chunk_store.go`、`chunk_files.go`、`chunk_service.go`、`chunk_handler.go` | 分片上传：规则常量、三种状态、合并锁的时长、会话结构、每片的长度和合并后的文件名（`chunk.go`）；Redis 里的会话哈希、分片位图和每人没传完的会话集合，用 Lua 脚本原子地检查上限再创建、在会话还在接收时记下一片、取消时删除并空出名额，以及带令牌、会过期的合并锁（开始、完成、放开）（`chunk_store.go`）；先写临时文件、边写边算 MD5、校验后改名的分片保存，合并时的文件头判断、按序拼接和校验（`chunk_files.go`）；参数校验、生成会话 ID、只给本人查询、先写文件后标记、先删会话后删分片，合并时先写记录、再放文件、最后标完成（`chunk_service.go`）；创建、查询、上传分片、取消和合并接口（`chunk_handler.go`）；合并好的视频由 `upload_repository.go` 的 `AddMergedVideo` 写成 pending 上传记录；会话已经结束却还留在磁盘上的分片目录，由 `chunk_cleanup.go` 找出并删除（清理命令调用） |
 | `internal/follow/` | 关注关系的 Handler、Service、Repository 及测试 |
 | `internal/video/video_repository.go`、`video_cache.go`、`video_local_cache.go`、`video_service.go` | 视频详情与删除的 MySQL 访问、Redis 缓存、进程内缓存以及 Cache-Aside 与 singleflight 规则 |
-| `internal/feed/timeline.go` | 最新流的 Redis 时间线：按发布时间排序的 ID、公开字段、窗口哨兵与整条重建 |
+| `internal/feed/timeline.go` | 最新流的 Redis 时间线：按发布时间排序的 ID、公开字段、窗口哨兵与整条重建；`service.go` 记录每个请求这一页从哪里来、真正执行了几次重建（`TimelineMetrics`） |
 | `internal/ratelimit/` | 固定窗口限流：Redis 计数、单机计数、Redis 故障时的降级包装和 Gin 中间件 |
 | `internal/outbox/` | 事件发件箱：事件类型和内容（`events.go`），在调用方的事务里写一行待发送事件（`outbox.go`），投递员领取、发送、标记和清理（`relay.go`） |
 | `internal/mq/` | RabbitMQ：声明交换机、通知队列和死信队列（`topology.go`），带发布确认和 mandatory 的发布器，断线后重连（`publisher.go`），手动确认、拒绝进死信、原地重试的消费者（`consumer.go`） |
@@ -358,13 +358,14 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `.github/workflows/ci.yml` | 四个任务：backend（格式、vet、race、编译）、frontend（检查、构建、浏览器夹具回归）、integration（一次性 MySQL 和 RabbitMQ 服务容器上的全部 Go 测试）、compose（镜像、容器和整套 Compose 加真实浏览器，只在 main 和手动触发时） |
 | `scripts/schema.sql` | 数据库初始建表脚本 |
 | `scripts/integration-test.sh` | 本机起一次性 MySQL 和 RabbitMQ 跑集成测试，跑完删掉容器 |
+| `scripts/feed-benchmark.sh`、`compose.bench.yaml`、`cmd/feedbench/` | Feed 首页缓存测量：脚本起一个隔离的 Compose 项目（`compose.bench.yaml` 多一个不配 Redis 的 API），测量期间每秒采样容器里的 TIME_WAIT，测完归类 API 日志里的错误；`feedbench` 造数据、跑各个场景、读 `/metrics` 和 MySQL 的 performance_schema、按错误内容归类失败、输出 Markdown 报告到 `bench-results/`（Git 忽略） |
 | `internal/testutil/` | 测试辅助：进程内 HTTP 请求（`http.go`），给每个 MySQL 集成测试建一个带全部表、测完删除的临时库（`mysqltest/`） |
 
 目录按业务和职责分包，HTTP 服务仍是一个进程，另有后台进程 `cmd/worker`（投递员和通知消费者）和独立的手动清理命令。启动入口依赖 `database`、`auth`、`user`、`video`、`feed`、`follow`、`notification`、`observe`，`user` 依赖 `auth`；鉴权包不依赖用户业务包。`internal` 限制这些包供本项目内部使用。评论、点赞和上传清理使用 service/repository 分层；用户注册、登录和当前用户查询、关注关系、通知也已完成 Handler → Service → Repository 分层；视频元数据与发布等部分 GORM 数据访问仍在 Handler 中。
 
 ## 下一阶段
 
-M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），之后是性能测量、故障演练和交付材料；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
+M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），第四步 Feed 首页缓存测量已完成（时间线指标、压测程序和一次性环境里的测量脚本，实测命中、未命中、并发冷启动和吞吐，见“Feed 首页缓存测量（M6 第四步）”），之后是故障演练和交付材料；按主线分阶段实现，见项目计划。CI 在每次 push 和 PR 时由 GitHub Actions 运行，包括一次性 MySQL 和 RabbitMQ 上的集成测试；容器和 Compose 验收只在 main 和手动触发时运行（见“测试与验证范围”）。
 
 ### 上传表迁移
 
@@ -826,3 +827,27 @@ p95 耗时：   histogram_quantile(0.95, sum by (le, route) (rate(gostream_http_
 已知限制：还没有 Prometheus 服务器定时拉取和保存，所以只有当前值，没有历史曲线和告警，第四步做性能测量时再定；worker 还没有指标和调试端口（发件箱积压、发送失败等放到第五步）；block 和 mutex profile 默认关闭；调试端口没有鉴权，安全只靠它只监听在本机或受信任的网络上，Compose 网络里的其他容器都能访问 `api:6060`；分位数是按桶估算的近似值。
 
 默认测试覆盖：指标中间件——三个不同的 ID 只算一条序列；方法、路由、状态码分别计数，直方图按路由合并、不分状态码；50 个不存在的路径都记在 `unmatched`；`FOO`、`BAR`、`PROPFIND`、小写 `get` 都记成 `OTHER`，`DELETE`、`HEAD` 保留原名；panic 变成的 500 被计数，正在处理的请求数回到 0；请求处理中正在处理的请求数是 1，结束后是 0；20 毫秒的请求，耗时样本至少 0.02 秒、在 10 毫秒的桶之上、桶的边界正好是那 14 个值；指标只注册在传入的仓库里，同一个仓库注册两次会 panic；名字、单位和说明通过 promlint。调试路由——`/metrics` 返回文本格式和仓库里的指标；pprof 的 Index、heap、goroutine、cmdline、symbol、1 秒的 CPU profile 和 trace 都能取到；其他路径 404；建两次也不碰全局的 `DefaultServeMux`。指标仓库有 Go 运行时和进程的指标。配置——空字符串不开；本机、所有网卡、IPv6 合法；只有空白、缺端口、非数字、0、超过 65535、和 HTTP 端口相同（换个主机也算）都报错；YAML 和环境变量都能设，环境变量设成空字符串就关掉；仓库里的 `config.yaml` 默认不开。调试服务器——地址为空不开；能取到指标和 1 秒的 CPU profile；超时设置；端口被占用时报错；Shutdown 后端口关闭。路由测试 `TestRouterCountsRequestsAndKeepsTheDebugRoutesOff` 用真实的 `newRouter`：前四个全局中间件依次是 RequestID、AccessLog、Metrics、Recovery；公开端口上 `/metrics`、`/debug/pprof/`、`/debug/pprof/heap` 都是 404；请求按路由模板、`unmatched` 和 `OTHER` 记下。Compose 测试检查调试端口只映射到 127.0.0.1，`/metrics` 里有刚才那个 `/videos` 请求的计数和 0.5 毫秒的桶、正在处理的请求数、Go 运行时和进程指标，能取到 gzip 的 heap profile，公开端口上 `/metrics` 和 `/debug/pprof/` 都是 404。变异测试：改错 36 处（指标中间件 14 处、调试路由 8 处、指标仓库 2 处、配置 6 处、main.go 的装配和调试服务器 6 处），全部被单元测试和路由测试抓住；参考实现、用户代码和合并后的代码各跑过一遍。
+
+### Feed 首页缓存测量（M6 第四步）
+
+首页最新流的 Redis 时间线到底省了多少？这一步加了两个时间线指标、一个压测程序和一个测量脚本，在一次性环境里实测缓存命中、未命中和并发冷启动的延迟、错误率和每个请求发给 MySQL 的语句，并和不开缓存的同一个 API 对比。环境、方法、全部结果和分析见 [Feed 首页缓存测量](docs/learning/14_feed_cache_benchmark.md)。没有数据库迁移，接口和页面都不变。
+
+- 时间线指标：`gostream_feed_timeline_reads_total{result}` 记每个请求这一页从哪里来（`hit` 命中；`rebuilt` 时间线不存在，重建后读到；`fallback` 超出窗口或重建后仍不完整，改查 MySQL；`error` 读或重建出错，改查 MySQL），`gostream_feed_timeline_rebuilds_total{result}` 记真正执行的重建（`ok`、`error`）。很多请求同时未命中时 singleflight 只重建一次，所以重建在共享的函数里计数，只记一次；等结果的每个请求各记一次 `rebuilt`。接口 `TimelineMetrics` 定义在使用它的 `feed` 包里，`observe` 包用 Prometheus 计数器实现，`feed` 不依赖 Prometheus；传 nil 就不记。标签值在启动时预先建好，没发生过的结果也显示 0。
+- 压测程序 `cmd/feedbench`：`seed` 往空库里造固定的数据（1000 个用户、10000 个视频、30000 个点赞，随机种子固定）；`run` 跑五类场景（固定速率的不开缓存和缓存命中、缓存未命中、并发冷启动、闭环的最大吞吐），每类 3 轮、轮流执行，输出 Markdown 报告：客户端的精确分位数、服务端直方图的估算、时间线计数、每个请求发给 MySQL 的语句和新建连接（performance_schema）、按错误内容归类的失败。固定速率按时刻表发请求，延迟从本该发出的时刻算起（避免协同遗漏）；吞吐只算成功的请求。
+- 测量脚本 `scripts/feed-benchmark.sh`：起一个随机名字的一次性 Compose 项目（MySQL、Redis、api 和 `compose.bench.yaml` 里不配 Redis 的 api-nocache，不启动 worker 和 RabbitMQ），feedbench 在同一个 Docker 网络上的容器里运行；测量期间每秒记下 API 和 MySQL 容器里 TIME_WAIT 的连接数，测完读 MySQL 的连接计数、把 API 日志里的错误归类；最后删掉整个项目，中途失败也删。报告和每秒的采样存到 `bench-results/`（Git 忽略）。要先构建 `gostream-api:dev`，完整测一次约 7 分钟：
+
+```bash
+bash scripts/feed-benchmark.sh
+```
+
+- 结果（单机 Docker Desktop，16 个 CPU；每秒 200 个请求时的 p50，单位毫秒）：不开缓存 2.55，缓存命中 2.42（MySQL 查询从 3 条变 2 条），缓存未命中 5.98；50 个请求同时未命中只重建 1 次，p50 12.8。32 个并发的闭环吞吐：不开缓存每秒成功 2970 个，缓存命中 3676 个。缓存只替掉了“按时间排序取最新”这一条查询，作者名和点赞数每次还查 MySQL，所以收益有限。
+- 发现的问题，这一步只记录、没有修：
+  - 32 个并发时 2.3%～2.6% 的请求返回 500。`database/sql` 默认只留 2 个空闲连接，每个请求平均新建 0.56～0.67 个 MySQL 连接（每秒约 2000 个）；关掉的连接在 API 这边的 TIME_WAIT 里占着本地端口 60 秒，每轮 17～20 秒后 28232 个端口全被占满，再连 MySQL 就是 `cannot assign requested address`，健康检查也失败过一次。MySQL 本身没到上限（最多 53 个连接）。修法是设置连接池参数（`SetMaxIdleConns`、`SetMaxOpenConns`、`SetConnMaxLifetime`），再用同一个脚本重测。
+  - 每条带参数的查询是 Prepare、Execute、Close 三次往返；DSN 加 `interpolateParams=true` 可以变成一次。
+  - 耗时直方图的桶在 1～10 毫秒之间太粗：命中和不开缓存的服务端 p50 估出来都是 1.75 毫秒，看不出差别；这一步的结论都用客户端的精确分位数。
+- 第三步说“性能测量时再定”的 Prometheus 服务器，这一步没有加：feedbench 在每轮前后直接抓 `/metrics` 相减，等于 Prometheus 的 `increase()`。
+- 代码：按分工，`internal/feed/service.go` 里记录读取结果和重建次数的部分、`internal/observe/timeline_metrics.go` 由用户写。用户写好 `TimelineMetrics` 接口、四种读取结果和每个请求的记录以后，让我直接补完：加上重建计数、改几处注释错别字，并写了 `timeline_metrics.go`。`feed.NewService` 多了一个指标参数；main.go 用 `newAppMetrics` 一起创建 HTTP 指标和时间线指标；`cmd/feedbench`、脚本、`compose.bench.yaml` 和测试由我完成。
+
+已知限制：单机测量，压测程序和服务抢同一批 CPU，容器之间没有真实网络的延迟；数据量小，全在 MySQL 的内存里；只测了游客的首页第一页，没测登录用户、翻页和关注流；吞吐受连接池问题拖累，不是接口的上限；服务端分位数是按桶估算的；脚本要 bash（Windows 上用 Git Bash）、Docker 和 Go。
+
+默认测试覆盖：时间线指标——命中、重建后读到、超出窗口、重建后仍不完整、读 Redis 出错、重建查询出错、重建写入出错这 7 种情况各记对读取结果和重建结果；20 个请求同时未命中时记 20 次 `rebuilt`、1 次重建；关注流和不配时间线时什么也不记；计数器从 0 开始、按结果计数、名字符合 promlint 的规范。路由测试用真实的 `newRouter`：`/metrics` 里有全部四种读取结果和两种重建结果；Redis 正常、MySQL 连接池已关闭时，一次 `/feed` 记 1 次 `error` 读取和 1 次失败的重建。feedbench——最近秩分位数，失败不进延迟、按内容归类（去掉 URL 和客户端端口，截到 100 个字符）；开环按时刻表发、等待算进延迟，闭环、顺序发和同时放出；解析 Prometheus 文本格式（转义、坏行），直方图相减和按桶估算；假 API 加 miniredis 跑完整计划：场景轮流执行、客户端和服务端计数一致、各场景的时间线计数、报告的各个表、失败表、只算成功的吞吐、每轮的起止时间；一次性 MySQL 上造数据（拒绝非空库，造出来的账号都不能登录），一条带参数的查询是 Prepare、Execute、Close 各一次，每个新连接一条 SET NAMES，只统计这一轮。变异测试：改错 56 处（service.go 的读取结果和重建计数 9 处、计数器 5 处、main.go 的装配 2 处、feedbench 的统计和发请求 8 处、读 `/metrics` 6 处、场景计划和语句统计 12 处、失败归类和成功吞吐 14 处），全部被抓住。验证：Windows 全量（一次性 MySQL 和 RabbitMQ）408 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）410 个通过、2 个跳过、没有数据竞争；镜像 2c4d3fc29372；隔离 Compose 真实浏览器验收通过；gostream-dev 只重建 api 和 worker：时间线计数从 0 开始，一次 `GET /feed` 记 1 次 `rebuilt` 和 1 次成功的重建，19080 上 `/metrics` 仍是 404。

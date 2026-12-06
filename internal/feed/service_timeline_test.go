@@ -138,7 +138,7 @@ func timelineRows(ids ...uint64) []FeedItem {
 func TestLatestFeedServedFromTimeline(t *testing.T) {
 	repo := &latestRepository{}
 	timeline := &fakeTimeline{window: 500, built: true, state: PageHit, rows: timelineRows(30, 29, 28)}
-	response, err := NewService(repo, testCursorCodec(t), timeline).ListLatest(context.Background(), 2, "")
+	response, err := NewService(repo, testCursorCodec(t), timeline, nil).ListLatest(context.Background(), 2, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestLatestFeedServedFromTimeline(t *testing.T) {
 func TestLatestFeedRebuildsMissingTimeline(t *testing.T) {
 	repo := &latestRepository{rows: timelineRows(30, 29, 28)}
 	timeline := &fakeTimeline{window: 2, state: PageHit}
-	response, err := NewService(repo, testCursorCodec(t), timeline).ListLatest(context.Background(), 1, "")
+	response, err := NewService(repo, testCursorCodec(t), timeline, nil).ListLatest(context.Background(), 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestLatestFeedFallsBackToMySQL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &latestRepository{rows: timelineRows(30, 29), failLimit: tc.failLimit}
-			response, err := NewService(repo, testCursorCodec(t), tc.timeline).ListLatest(context.Background(), 10, "")
+			response, err := NewService(repo, testCursorCodec(t), tc.timeline, nil).ListLatest(context.Background(), 10, "")
 			if err != nil || !slices.Equal(feedIDs(response.Videos), []uint64{30, 29}) {
 				t.Fatalf("MySQL must still answer: %v, %v", feedIDs(response.Videos), err)
 			}
@@ -211,7 +211,7 @@ func TestFollowingFeedIgnoresTheLatestTimeline(t *testing.T) {
 		return timelineRows(5), nil
 	}}
 	timeline := &fakeTimeline{window: 500, built: true, state: PageHit, rows: timelineRows(30)}
-	response, err := NewService(repo, testCursorCodec(t), timeline).ListFollowing(context.Background(), 10, "", 7)
+	response, err := NewService(repo, testCursorCodec(t), timeline, nil).ListFollowing(context.Background(), 10, "", 7)
 	if err != nil || !slices.Equal(feedIDs(response.Videos), []uint64{5}) {
 		t.Fatalf("the following feed must come from its own query: %v, %v", feedIDs(response.Videos), err)
 	}
@@ -222,7 +222,7 @@ func TestFollowingFeedIgnoresTheLatestTimeline(t *testing.T) {
 
 func TestInvalidateLatest(t *testing.T) {
 	timeline := &fakeTimeline{window: 500}
-	service := NewService(&latestRepository{}, testCursorCodec(t), timeline)
+	service := NewService(&latestRepository{}, testCursorCodec(t), timeline, nil)
 	service.InvalidateLatest(context.Background())
 	if _, _, invalidations := timeline.counts(); invalidations != 1 {
 		t.Fatalf("expected one invalidation, got %d", invalidations)
@@ -230,7 +230,7 @@ func TestInvalidateLatest(t *testing.T) {
 	// Failures are only logged: the publish or delete that triggered them already succeeded.
 	timeline.invalidateErr = errors.New("redis down")
 	service.InvalidateLatest(context.Background())
-	NewService(&latestRepository{}, testCursorCodec(t), nil).InvalidateLatest(context.Background())
+	NewService(&latestRepository{}, testCursorCodec(t), nil, nil).InvalidateLatest(context.Background())
 }
 
 // The concurrency tests run in a synctest bubble: synctest.Wait returns once every other
@@ -241,7 +241,7 @@ func TestLatestFeedCoalescesConcurrentRebuilds(t *testing.T) {
 		release := make(chan struct{})
 		repo := &latestRepository{rows: timelineRows(30, 29, 28), release: release}
 		timeline := &fakeTimeline{window: 500, state: PageHit}
-		service := NewService(repo, testCursorCodec(t), timeline)
+		service := NewService(repo, testCursorCodec(t), timeline, nil)
 		const callers = 20
 		var wg sync.WaitGroup
 		pages, errs := make([][]uint64, callers), make([]error, callers)
@@ -276,7 +276,7 @@ func TestLatestFeedRebuildSurvivesLeaderCancellation(t *testing.T) {
 		defer releaseRebuild()
 		repo := &latestRepository{rows: timelineRows(30, 29), release: release}
 		timeline := &fakeTimeline{window: 500, state: PageHit}
-		service := NewService(repo, testCursorCodec(t), timeline)
+		service := NewService(repo, testCursorCodec(t), timeline, nil)
 		leaderCtx, cancelLeader := context.WithCancel(context.Background())
 		defer cancelLeader()
 		leaderDone := make(chan error, 1)

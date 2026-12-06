@@ -24,3 +24,6 @@
 
 # Generated static-file compression cache
 *.hertz.gz
+
+# Benchmark reports and their scratch files (scripts/feed-benchmark.sh)
+/bench-results/

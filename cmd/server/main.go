@@ -28,6 +28,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
@@ -67,10 +68,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hub := newHub(ctx, redisClient)
-	// 本进程的指标仓库：HTTP 指标由路由上的 Metrics 中间件记录，Go 运行时和进程的指标由仓库自己收集，
-	// 都从调试端口的 /metrics 读出去。
+	// 本进程的指标仓库：HTTP 指标由路由上的 Metrics 中间件记录，最新流时间线的指标由 Feed 服务记录，
+	// Go 运行时和进程的指标由仓库自己收集，都从调试端口的 /metrics 读出去。
 	registry := observe.NewRegistry()
-	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, observe.NewHTTPMetrics(registry))
+	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, newAppMetrics(registry))
 	server := newServer(cfg.HTTP.Addr, router, hub)
 	debugServer, err := startDebugServer(cfg.Debug.Addr, observe.NewDebugHandler(registry))
 	if err != nil {
@@ -98,6 +99,19 @@ func main() {
 			}
 		}
 	}
+}
+
+// appMetrics 是路由要用的指标：HTTP 请求的（中间件记录）和最新流时间线的（Feed 服务记录）。
+type appMetrics struct {
+	http     *observe.HTTPMetrics
+	timeline *observe.TimelineMetrics
+}
+
+// observe 的实现要满足 feed 定义的接口；写错方法名时在这里编译失败，而不是到运行时。
+var _ feed.TimelineMetrics = (*observe.TimelineMetrics)(nil)
+
+func newAppMetrics(reg prometheus.Registerer) *appMetrics {
+	return &appMetrics{http: observe.NewHTTPMetrics(reg), timeline: observe.NewTimelineMetrics(reg)}
 }
 
 // startDebugServer 在 addr 上开调试端口（/metrics 和 /debug/pprof）；addr 为空表示不开，返回 nil。
@@ -184,14 +198,17 @@ func newRedisClient(addr, password string) *redis.Client {
 
 // newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询；
 // metrics 为 nil（多数测试）时不记指标。/metrics 和 /debug/pprof 不在这里：它们只在调试端口上。
-func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, metrics *observe.HTTPMetrics) *gin.Engine {
+func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, metrics *appMetrics) *gin.Engine {
 	router := gin.New()
 	// 顺序要紧：请求 ID 最先，后面每一层（包括日志）才拿得到；访问日志和指标在 panic 恢复外面，
 	// panic 变成的 500 也会被记下来、被计数。日志用 slog 的默认 logger，main 里已经设成 JSON。
 	logger := slog.Default()
 	router.Use(observe.RequestID(), observe.AccessLog(logger))
+	// 同 videoCache：不记指标时要传无类型的 nil 接口，不能把 nil 指针装进去。
+	var timelineMetrics feed.TimelineMetrics
 	if metrics != nil {
-		router.Use(observe.Metrics(metrics))
+		router.Use(observe.Metrics(metrics.http))
+		timelineMetrics = metrics.timeline
 	}
 	router.Use(observe.Recovery(logger))
 	router.SetTrustedProxies(nil)
@@ -222,7 +239,7 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 		latestTimeline = &feed.RedisTimeline{Client: redisClient, Size: 500, TTL: time.Minute}
 	}
 	feedRepository := &feed.GORMRepository{DB: db}
-	feedService := feed.NewService(feedRepository, feedCursor, latestTimeline)
+	feedService := feed.NewService(feedRepository, feedCursor, latestTimeline, timelineMetrics)
 	feedHandler := feed.NewHandler(feedService)
 	videos := &video.Handler{DB: db, UploadDir: storage.VideoDir, CoverDir: storage.CoverDir,
 		CommentService: video.NewCommentService(&video.SQLCommentRepository{DB: db}),
