@@ -46,7 +46,7 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	project := "gostream-compose-test-" + randomHex()[:12]
 	mqPassword := randomHex()
 	envPath := filepath.Join(t.TempDir(), "compose.env")
-	content := "COMPOSE_API_PORT=0\nCOMPOSE_MYSQL_PORT=0\nCOMPOSE_REDIS_PORT=0\nCOMPOSE_AMQP_PORT=0\nCOMPOSE_RABBITMQ_UI_PORT=0\nCOMPOSE_RABBITMQ_USER=gostream\n"
+	content := "COMPOSE_API_PORT=0\nCOMPOSE_API_DEBUG_PORT=0\nCOMPOSE_MYSQL_PORT=0\nCOMPOSE_REDIS_PORT=0\nCOMPOSE_AMQP_PORT=0\nCOMPOSE_RABBITMQ_UI_PORT=0\nCOMPOSE_RABBITMQ_USER=gostream\n"
 	for key, value := range map[string]string{
 		"COMPOSE_MYSQL_ROOT_PASSWORD": randomHex(), "COMPOSE_MYSQL_PASSWORD": randomHex(), "COMPOSE_REDIS_PASSWORD": randomHex(),
 		"COMPOSE_RABBITMQ_PASSWORD": mqPassword, "JWT_SECRET": randomHex(), "GOSTREAM_FEED_CURSOR_SECRET": randomHex(),
@@ -351,6 +351,26 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatal("healthy probes must not be logged")
 	}
 	t.Log("the request's ID came back in X-Request-ID and its access line is JSON in the API's log; healthy probes are not logged")
+	// The debug port serves /metrics and pprof and is published on the host's loopback only (endpoint
+	// checks that); the public port serves neither. The request above is counted under its route
+	// template, and the Go runtime's and the process's metrics are there too.
+	debugBase := endpoint("api", "6060")
+	metricsText := string(request(debugBase, "GET", "/metrics", "", nil, "", 200, false))
+	for _, line := range []string{
+		`gostream_http_requests_total{method="GET",route="/videos",status="200"} `,
+		`gostream_http_request_duration_seconds_bucket{method="GET",route="/videos",le="0.0005"} `,
+		"gostream_http_requests_in_flight ", "go_goroutines ", "process_resident_memory_bytes ",
+	} {
+		if !strings.Contains(metricsText, "\n"+line) {
+			t.Fatalf("the debug port's /metrics must show %q", line)
+		}
+	}
+	if heap := request(debugBase, "GET", "/debug/pprof/heap", "", nil, "", 200, false); len(heap) < 2 || heap[0] != 0x1f || heap[1] != 0x8b {
+		t.Fatal("the debug port must serve a gzipped heap profile")
+	}
+	request(apiBase, "GET", "/metrics", "", nil, "", 404, false)
+	request(apiBase, "GET", "/debug/pprof/", "", nil, "", 404, false)
+	t.Log("the debug port on the host's loopback serves /metrics with the API's requests and a heap profile; the public port serves neither")
 	// Every outbox event is sent and every queued message handled, the browser test's included,
 	// and none of them ends up in the dead-letter queue.
 	waitFor("the fan's like becomes a notification", func() bool { return notified("like.created") == "1" })

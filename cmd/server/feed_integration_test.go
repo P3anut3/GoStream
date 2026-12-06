@@ -32,7 +32,7 @@ func TestFeedHTTPMySQLIntegration(t *testing.T) {
 	db.Callback().Query().After("gorm:query").Register("test:count-query", func(*gorm.DB) { queryCount.Add(1) })
 	db.Callback().Row().After("gorm:row").Register("test:count-row", func(*gorm.DB) { queryCount.Add(1) })
 	secret := []byte("test-only-jwt-secret-at-least-32-bytes")
-	server := httptest.NewServer(newRouter(db, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil))
+	server := httptest.NewServer(newRouter(db, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil))
 	defer server.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	post := func(path string, payload any, want int) []byte {

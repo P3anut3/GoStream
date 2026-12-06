@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"gostream/internal/config"
 	"gostream/internal/health"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -65,8 +67,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hub := newHub(ctx, redisClient)
-	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub)
+	// 本进程的指标仓库：HTTP 指标由路由上的 Metrics 中间件记录，Go 运行时和进程的指标由仓库自己收集，
+	// 都从调试端口的 /metrics 读出去。
+	registry := observe.NewRegistry()
+	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, observe.NewHTTPMetrics(registry))
 	server := newServer(cfg.HTTP.Addr, router, hub)
+	debugServer, err := startDebugServer(cfg.Debug.Addr, observe.NewDebugHandler(registry))
+	if err != nil {
+		log.Fatal(err)
+	}
 	failed := make(chan error, 1)
 	go func() { failed <- server.ListenAndServe() }()
 	log.Printf("GoStream Gin HTTP 服务监听 %s", cfg.HTTP.Addr)
@@ -82,7 +91,41 @@ func main() {
 			log.Printf("关闭 HTTP 服务失败: %v", err)
 			server.Close()
 		}
+		// 调试端口最后关：关业务端口的这几秒里，还能用它看进程在做什么。
+		if debugServer != nil {
+			if err := debugServer.Shutdown(shutdown); err != nil {
+				debugServer.Close()
+			}
+		}
 	}
+}
+
+// startDebugServer 在 addr 上开调试端口（/metrics 和 /debug/pprof）；addr 为空表示不开，返回 nil。
+// 先 Listen 再到后台 Serve：端口被占用时启动直接失败，不会出现"以为开了其实没开"。
+// 写超时 30 秒，用来限住读得很慢的客户端。pprof 按 ?seconds= 采样时（CPU、trace、差值 profile），
+// 会自己把这次响应的写截止时间延长 seconds 秒，所以采样时长不受写超时限制。
+func startDebugServer(addr string, handler http.Handler) (*http.Server, error) {
+	if addr == "" {
+		return nil, nil
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("调试端口 %s 打不开: %w", addr, err)
+	}
+	server := &http.Server{
+		Addr:              listener.Addr().String(), // 实际监听的地址（端口写 0 时由系统分配）
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       time.Minute,
+	}
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("调试端口停止", "error", err)
+		}
+	}()
+	slog.Info("调试端口已打开（/metrics 和 /debug/pprof），只应对本机或受信任的网络开放", "addr", server.Addr)
+	return server, nil
 }
 
 // newHub 创建实时提醒的 hub，并开始从 Redis 接收 worker 发来的"有新通知"提示，直到 ctx 结束。
@@ -139,13 +182,18 @@ func newRedisClient(addr, password string) *redis.Client {
 	})
 }
 
-// newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询。
-func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub) *gin.Engine {
+// newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询；
+// metrics 为 nil（多数测试）时不记指标。/metrics 和 /debug/pprof 不在这里：它们只在调试端口上。
+func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, metrics *observe.HTTPMetrics) *gin.Engine {
 	router := gin.New()
-	// 顺序要紧：请求 ID 最先，后面每一层（包括日志）才拿得到；访问日志在 panic 恢复外面，
-	// panic 变成的 500 也会被记下来。日志用 slog 的默认 logger，main 里已经设成 JSON。
+	// 顺序要紧：请求 ID 最先，后面每一层（包括日志）才拿得到；访问日志和指标在 panic 恢复外面，
+	// panic 变成的 500 也会被记下来、被计数。日志用 slog 的默认 logger，main 里已经设成 JSON。
 	logger := slog.Default()
-	router.Use(observe.RequestID(), observe.AccessLog(logger), observe.Recovery(logger))
+	router.Use(observe.RequestID(), observe.AccessLog(logger))
+	if metrics != nil {
+		router.Use(observe.Metrics(metrics))
+	}
+	router.Use(observe.Recovery(logger))
 	router.SetTrustedProxies(nil)
 	router.MaxMultipartMemory = 8 * 1024 * 1024
 	router.Use(httpx.BodyLimit(101 * 1024 * 1024))

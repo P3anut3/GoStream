@@ -39,6 +39,7 @@ YAML 文件中的非敏感默认配置 → 环境变量覆盖 → 校验 → Con
 | MySQL DSN | GOSTREAM_DSN，允许来自本地 .env | 包含密码，不写进受版本控制的 YAML |
 | JWT 密钥 | JWT_SECRET，允许来自本地 .env | 用于身份凭证签名与校验 |
 | Feed 游标密钥 | GOSTREAM_FEED_CURSOR_SECRET，允许来自本地 .env | 用于游标签名，与 JWT 密钥独立配置 |
+| 调试端口（M6 第三步） | YAML `debug.addr` 默认为空（关闭），GOSTREAM_DEBUG_ADDR 覆盖 | /metrics 和 pprof 只能开在本机或受信任的网络；写错格式、端口和 HTTP 相同都会启动失败 |
 
 本轮先管理已有依赖；Redis/MQ 配置等到实际接入时再加。（M3，2026-11-04：已加入可选的 Redis 配置。YAML `redis.addr` 默认为空，表示不启用缓存；环境变量 `GOSTREAM_REDIS_ADDR` 覆盖地址，密码只来自 `GOSTREAM_REDIS_PASSWORD`，写进 YAML 会因未知字段被拒绝；填写地址时必须为 host:port。）配置文件缺失、地址为空、必要密钥不足 32 字节应明确返回错误；错误及日志不打印配置全集、DSN 或密钥。不要自动生成临时密钥，否则重启后已有凭证会失效。
 

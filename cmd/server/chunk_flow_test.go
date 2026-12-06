@@ -35,7 +35,7 @@ func TestChunkedUploadThroughTheRouter(t *testing.T) {
 	redisClient := newRedisClient(redisServer.Addr(), "")
 	t.Cleanup(func() { redisClient.Close() })
 	storage := newTestStorage(t)
-	router := newRouter(nil, secret, newTestFeedCursor(t), storage, redisClient, false, nil)
+	router := newRouter(nil, secret, newTestFeedCursor(t), storage, redisClient, false, nil, nil)
 	sessionID, _, err := (&auth.RedisSessionStore{Client: redisClient}).Create(context.Background(), 7)
 	if err != nil {
 		t.Fatal(err)

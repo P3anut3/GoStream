@@ -74,8 +74,13 @@ services:
       GOSTREAM_VIDEO_DIR: /app/uploads/videos
       GOSTREAM_COVER_DIR: /app/uploads/covers
       GOSTREAM_CHUNK_DIR: /app/uploads/chunks
+      # Debug port: /metrics and /debug/pprof. Inside the container it listens on every interface so
+      # that other services on this network (Prometheus, later) can reach api:6060; on the host it is
+      # published on 127.0.0.1 only, never on the LAN.
+      GOSTREAM_DEBUG_ADDR: 0.0.0.0:6060
     ports:
       - "127.0.0.1:${COMPOSE_API_PORT:-19080}:8080"
+      - "127.0.0.1:${COMPOSE_API_DEBUG_PORT:-16060}:6060"
     volumes:
       - uploads_data:/app/uploads
     depends_on:

@@ -1,0 +1,74 @@
+package observe
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// unmatchedRoute 是没匹配到任何路由的请求（404）的 route 标签：扫描器乱试再多路径，也只多这一条时间序列。
+const unmatchedRoute = "unmatched"
+
+// durationBuckets 是请求耗时直方图的桶上界（秒），从 0.5 毫秒到 10 秒。
+// 库默认的桶从 5 毫秒开始，分不出缓存命中（不到 1 毫秒）和没命中（几毫秒），所以低端分得更细。
+var durationBuckets = []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+
+// HTTPMetrics 是 HTTP 请求的三个指标，对应 RED 方法：请求数（算速率和错误率）、耗时分布、正在处理的请求数。
+type HTTPMetrics struct {
+	requests *prometheus.CounterVec   // 按方法、路由模板、状态码计数
+	duration *prometheus.HistogramVec // 按方法、路由模板记录耗时
+	inFlight prometheus.Gauge         // 正在处理的请求数
+}
+
+// NewHTTPMetrics 创建这三个指标并注册到 reg。同一个 reg 注册两次会 panic：那是装配写错了，启动时就该暴露出来。
+func NewHTTPMetrics(reg prometheus.Registerer) *HTTPMetrics {
+	m := &HTTPMetrics{
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gostream_http_requests_total",
+			Help: "HTTP 请求数，按方法、路由模板和状态码分。",
+		}, []string{"method", "route", "status"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gostream_http_request_duration_seconds",
+			Help:    "HTTP 请求从进来到处理完的耗时（秒），按方法和路由模板分。",
+			Buckets: durationBuckets,
+		}, []string{"method", "route"}),
+		inFlight: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gostream_http_requests_in_flight",
+			Help: "正在处理的 HTTP 请求数，包括还开着的推送连接。",
+		}),
+	}
+	reg.MustRegister(m.requests, m.duration, m.inFlight)
+	return m
+}
+
+// Metrics 记录每个请求的指标。它要放在 Recovery 外面，panic 变成的 500 才会被计数。
+// 标签值必须只有有限的几种：每种标签组合都是一条时间序列，Prometheus 要为每一条占内存。
+// 所以 route 用路由模板（/videos/:id）而不是实际路径（/videos/42）；method 由客户端决定，
+// 标准方法以外的一律记成 OTHER，否则有人换着花样发请求，就能让时间序列无限增长。
+func Metrics(m *HTTPMetrics) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		m.inFlight.Inc()
+		defer m.inFlight.Dec()
+		start := time.Now()
+		c.Next()
+		route := c.FullPath()
+		if route == "" {
+			route = unmatchedRoute
+		}
+		method := metricMethod(c.Request.Method)
+		m.requests.WithLabelValues(method, route, strconv.Itoa(c.Writer.Status())).Inc()
+		m.duration.WithLabelValues(method, route).Observe(time.Since(start).Seconds())
+	}
+}
+
+// metricMethod 把请求方法换成有限的几个标签值：标准方法原样保留，其余的都是 OTHER。
+func metricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	}
+	return "OTHER"
+}

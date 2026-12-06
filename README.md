@@ -41,7 +41,7 @@ Docker Desktop 运行后，在项目根目录执行：
 docker compose --env-file .env.compose up -d --build --wait --wait-timeout 180
 ```
 
-访问 `http://127.0.0.1:19080/`；RabbitMQ 管理页面为 `http://127.0.0.1:15674/`，账号 `gostream`、密码在本机忽略文件 `.env.compose`。初始化脚本不会覆盖已有文件。Compose 共五个服务：api、worker（发件箱投递员，和 api 用同一个镜像，入口是 `/app/gostream-worker`，不对外开放端口）、mysql、redis、rabbitmq。
+访问 `http://127.0.0.1:19080/`；RabbitMQ 管理页面为 `http://127.0.0.1:15674/`，账号 `gostream`、密码在本机忽略文件 `.env.compose`。API 的调试端口在 `http://127.0.0.1:16060/metrics`（指标）和 `/debug/pprof/`（pprof），只对本机开放。初始化脚本不会覆盖已有文件。Compose 共五个服务：api、worker（发件箱投递员，和 api 用同一个镜像，入口是 `/app/gostream-worker`，不对外开放端口）、mysql、redis、rabbitmq。
 
 这套环境使用独立数据库和上传卷，不会自动导入 Windows MySQL 的旧账号、作品和本机 uploads 文件。普通 `docker compose --env-file .env.compose down` 保留数据；`down -v` 会删除卷。端口、服务名、初始化规则和测试方法见 [Compose 学习说明](docs/learning/12_compose_environment.md)。下面的“环境与启动”是直接在本机运行 Go 的另一种方式。
 
@@ -125,6 +125,8 @@ GOSTREAM_FEED_CURSOR_SECRET=REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_B
 
 可选：`GOSTREAM_LOG_LEVEL` 设日志级别，可以是 `debug`、`info`、`warn`、`error`（大小写都行），不设置等同 `info`，写错时启动报错。API 和 worker 都读它；Compose 没有传这个变量，用默认的 `info`。日志格式见“请求 ID 与结构化日志（M6 第二步）”。
 
+可选：`GOSTREAM_DEBUG_ADDR` 打开 API 的调试端口（`/metrics` 和 `/debug/pprof`），本机用 `127.0.0.1:6060`；不设置就不开。它会暴露进程内部的情况，只能监听在本机或受信任的网络上。格式不对、端口和 HTTP 端口相同或端口被占用时启动失败。Compose 里已经打开，只映射到宿主机的 `127.0.0.1:16060`。用法见“指标与 pprof（M6 第三步）”。
+
 将数据库密码和 JWT 密钥占位符替换成自己的配置。JWT 密钥应使用密码学随机源生成，例如在 PowerShell 中执行以下命令，将输出粘贴到 `JWT_SECRET`：
 
 ```powershell
@@ -142,13 +144,15 @@ $jwtRng.Dispose()
 ```yaml
 http:
   addr: "127.0.0.1:8080"
+debug:
+  addr: ""
 storage:
   video_dir: "uploads/videos"
   cover_dir: "uploads/covers"
   chunk_dir: "uploads/chunks"
 ```
 
-`GOSTREAM_HTTP_ADDR`、`GOSTREAM_VIDEO_DIR`、`GOSTREAM_COVER_DIR`、`GOSTREAM_CHUNK_DIR` 可覆盖上述对应项，也可写入本地 `.env`。最终配置在创建数据库连接前校验，三个目录都不能为空；密码和签名密钥只从环境变量读取。更换媒体目录不会自动迁移已有文件，HTTP 访问前缀仍为 `/media/videos`、`/media/covers`；分片目录只存还没合并的分片，没有对外访问的路由。合并好的视频从分片目录改名移进视频目录，所以这两个目录要在同一个文件系统上（Compose 里它们在同一个卷）。
+`GOSTREAM_HTTP_ADDR`、`GOSTREAM_DEBUG_ADDR`、`GOSTREAM_VIDEO_DIR`、`GOSTREAM_COVER_DIR`、`GOSTREAM_CHUNK_DIR` 可覆盖上述对应项，也可写入本地 `.env`。最终配置在创建数据库连接前校验，三个目录都不能为空；密码和签名密钥只从环境变量读取。更换媒体目录不会自动迁移已有文件，HTTP 访问前缀仍为 `/media/videos`、`/media/covers`；分片目录只存还没合并的分片，没有对外访问的路由。合并好的视频从分片目录改名移进视频目录，所以这两个目录要在同一个文件系统上（Compose 里它们在同一个卷）。
 
 ### 3. 下载依赖并运行
 
@@ -323,14 +327,14 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 | 文件 | 用途 |
 | --- | --- |
-| `cmd/server/main.go` | 加载配置、设置 JSON 日志、装配数据库和 handler、注册中间件和路由、启动 Gin |
+| `cmd/server/main.go` | 加载配置、设置 JSON 日志、装配数据库和 handler、注册中间件和路由、启动 Gin，以及按配置打开调试端口（`/metrics` 和 pprof） |
 | `internal/user/handler.go` | 用户接口参数解析、HTTP 响应、登录凭证签发、刷新与退出（refresh Cookie） |
 | `internal/user/service.go`、`repository.go`、`errors.go` | 用户业务规则、GORM 存储及可识别错误 |
 | `internal/user/model.go` | 用户模型 |
 | `internal/user/password.go` | bcrypt 哈希生成和校验 |
 | `internal/database/mysql.go`、`gorm.go` | 创建 MySQL 连接池、检查连接并初始化 GORM |
 | `internal/httpx/http.go` | 完整请求体限制、multipart 临时文件清理和公开媒体访问 |
-| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`）、访问日志（`accesslog.go`）和 panic 恢复（`recovery.go`），这四个文件由用户编写；JSON 日志器和日志级别（`logger.go`） |
+| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`）、访问日志（`accesslog.go`）、panic 恢复（`recovery.go`）、HTTP 指标中间件（`metrics.go`）和调试端口的路由（`debug.go`），这六个文件由用户编写；JSON 日志器和日志级别（`logger.go`），带 Go 运行时和进程指标的指标仓库（`registry.go`） |
 | `internal/auth/jwt.go` | access token（JWT）签发和验证：带会话 ID，15 分钟有效 |
 | `internal/auth/session.go` | 登录会话：Redis 与进程内存两种存储，refresh token 轮换、重复使用检测和删除 |
 | `internal/auth/middleware.go` | Bearer token 鉴权中间件：验证签名后确认会话仍在，把用户 ID、会话 ID 和 token 过期时间放进上下文 |
@@ -360,7 +364,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 ## 下一阶段
 
-M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），之后是指标与 pprof、性能测量、故障演练和交付材料；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
+M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），之后是性能测量、故障演练和交付材料；按主线分阶段实现，见项目计划。基础 CI 在每次 push/PR 时由 GitHub Actions 运行（首次运行已通过）；它不包含需要真实 MySQL 或 Docker 的集成测试。
 
 ### 上传表迁移
 
@@ -775,3 +779,50 @@ docker compose --env-file .env.compose logs --no-log-prefix api | Select-String 
 已知限制：请求 ID 只在一个进程里传递，worker 处理事件时的日志不带发起请求的 ID；要跨进程、跨服务追踪，得用 OpenTelemetry 这类方案的 trace ID（W3C `traceparent` 头），这里没有做。外面传来的 ID 只检查格式，不保证唯一；伪造别人的 ID 只会让日志混在一起，不影响权限。日志只写到标准输出，没有收集、检索和保留策略（生产上一般交给 Loki、ELK 这类系统）。SSE 推送连接断开时才记一行，`duration_ms` 是连接持续的时间。后台日志里的错误也是 INFO 级别。Compose 里访问日志的 `client_ip` 是 Docker 网络网关的地址（gostream-dev 里实测是 172.18.0.1），原因和“限流”一节一样：路由器不信任代理头，端口转发进来的请求都来自网关，看不到浏览器的真实地址。
 
 默认测试覆盖（`httptest` 和写进内存的日志）：请求 ID——没带时生成 32 位十六进制、两次请求不同、handler 拿到的和响应头一致；合法的（1 个字符、64 个字符、UUID 等）原样沿用；空串、65 个字符、空格、换行、引号、中文、分号、制表符、斜杠和冒号都被换成生成的；context 里后放的其他值不影响取 ID。日志 Handler——带请求 context 的日志有 `request_id`、没有的不加这个字段、`With` 和 `WithGroup` 之后照样带、写哪些级别由里面那层决定。访问日志——一行带全部字段、查询串和请求头里的 token 与 Cookie 不进日志、5xx 是 ERROR、404 是 INFO 且 `route` 为空、204 的 `bytes` 是 0 不是 -1、游客没有 `user_id`、成功的探测不记、失败的就绪探测记 ERROR、耗时包括整个 handler。Recovery——panic 变成 500，先记 panic 的值、调用栈和请求 ID，再由访问日志记下这个 500；响应已经开始写时状态码和内容不变，panic 照样记；`http.ErrAbortHandler` 原样抛出且不记 panic；正常请求只有访问日志。日志器——各个级别（大小写都行）、写错的级别报错并说出变量名、输出 JSON 并带请求 ID。路由测试 `TestRouterLogsEachRequestWithItsID` 用真实的 `newRouter`：前三个全局中间件依次是 `RequestID`、`AccessLog`、`Recovery`；数据库连接池关闭时，视频列表、Feed 和登录（三个包的 handler）都返回 500，每个请求的错误日志和访问日志带同一个请求 ID；成功的 `/healthz` 没有日志；不带 ID 的 `/me` 返回 401，日志和响应头里是同一个生成的 ID。Compose 测试带着已知的 `X-Request-ID` 请求 `/videos`，响应头原样返回，api 容器的日志里有这个请求的一行 JSON（`msg`、`route`、`status`、`level`、`request_id` 都对），并且没有 `/readyz` 的记录。变异测试：改错 38 处（请求 ID 8 处、日志 Handler 4 处、访问日志 11 处、Recovery 6 处、日志器 3 处、中间件装配和三处日志调用 6 处），全部被单元测试和路由测试抓住；参考实现、用户代码和合并后的代码各跑过一遍。
+
+### 指标与 pprof（M6 第三步）
+
+日志回答“这一个请求怎么了”，指标回答“整个服务现在怎么样”（每秒多少请求、多慢、错多少），pprof 回答“CPU 和内存花在哪”。这一步用 Prometheus 官方的 Go 客户端（`github.com/prometheus/client_golang` v1.25.0）在 API 里记录 HTTP 指标，再加一个默认关闭、只对本机开放的调试端口，提供 `/metrics` 和 `/debug/pprof`。没有数据库迁移，公开接口和页面都不变。
+
+| 指标 | 类型 | 标签 | 回答什么 |
+| --- | --- | --- | --- |
+| `gostream_http_requests_total` | Counter（只增不减） | method、route、status | 每秒多少请求、错误率 |
+| `gostream_http_request_duration_seconds` | Histogram（分桶计数） | method、route | 耗时分布、p95/p99 |
+| `gostream_http_requests_in_flight` | Gauge（可增可减） | 无 | 此刻有多少请求正在处理 |
+
+这三个对应面向请求的服务常用的 RED 方法（Rate、Errors、Duration）。另外还有 Go 运行时（`go_goroutines`、`go_memstats_*`、`go_gc_duration_seconds` 等）和进程（`process_cpu_seconds_total`、`process_resident_memory_bytes` 等）的指标，由库自带的收集器提供。
+
+- 标签值只有有限的几种：每种标签组合都是一条时间序列，Prometheus 要为每一条占内存。route 用路由模板（`/videos/:id`），没匹配到路由的记成 `unmatched`；method 由客户端决定，不在 GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS 里的一律记成 `OTHER`，否则有人换着花样发请求就能让序列无限增长；status 是具体状态码。用户 ID、请求 ID 绝不进标签，按请求追查用日志。直方图不带 status，错误率从计数器算。
+- 耗时直方图的桶是 0.5、1、2.5、5、10、25、50、100、250、500 毫秒和 1、2.5、5、10 秒。库默认的桶从 5 毫秒开始，分不出缓存命中（通常不到 1 毫秒）和未命中（几毫秒）。分位数是在桶内按比例估算的，桶越密越准。
+- 中间件顺序：RequestID → AccessLog → Metrics → Recovery → 请求体限制。Metrics 在 Recovery 外面，panic 变成的 500 也会被计数；正在处理的请求数进来时加 1，用 `defer` 减 1。健康探测也计数（有自己的 route，查询时可以排除）；SSE 推送连接断开时才记一次耗时，落在 `+Inf` 桶。
+- 指标仓库：`observe.NewRegistry()` 新建一个仓库，不用库里全局默认的那个。仓库作为参数传给 `NewHTTPMetrics(reg)`（参数类型 `prometheus.Registerer`，只能往里注册）和 `NewDebugHandler(gatherer)`（`prometheus.Gatherer`，只能读），每个测试都能拿到干净的仓库，不会重复注册，计数也不会互相串。
+- 调试端口（`GOSTREAM_DEBUG_ADDR`，默认不开）用标准库自己新建的 `http.ServeMux`，只有 `GET /metrics`（Prometheus 文本格式）和 `/debug/pprof/` 下的路径（Index、cmdline、profile、symbol、trace，heap、goroutine 等按名字取），公开端口上这两类路径都是 404。没有用全局的 `http.DefaultServeMux`：`import net/http/pprof` 会把 pprof 注册到它上面，谁用 `http.ListenAndServe(addr, nil)` 起服务，pprof 就跟着暴露出去。
+- 调试服务器启动时先 `net.Listen`，端口被占用就启动失败，不会出现“以为开了其实没开”。读请求头超时 5 秒，写超时 30 秒。pprof 按 `?seconds=` 采样时（CPU、trace、差值 profile）会自己把这次响应的写截止时间延长 seconds 秒，所以采样时长不受写超时限制（设计时以为超过写超时会返回 400，那是旧版 Go 的行为，测试发现后改了）。退出时最后才关调试端口，关业务端口的那几秒里还能用它看进程在做什么。拉取 `/metrics` 不走 Gin，不写访问日志。
+- Compose：api 在容器里监听 `0.0.0.0:6060`（同一网络里的容器可以访问 `api:6060`，以后的 Prometheus 靠这一点拉取），只映射到宿主机的 `127.0.0.1:16060`（`COMPOSE_API_DEBUG_PORT`），局域网里的其他机器访问不到。
+- 代码：`internal/observe` 的 `metrics.go`（`HTTPMetrics`、`NewHTTPMetrics`、`Metrics`）和 `debug.go`（`NewDebugHandler`）由用户编写，与参考实现逐字节一致；`registry.go`、配置项 `debug.addr`、main.go 的装配和调试服务器、测试由我完成。`newRouter` 多了一个 `*observe.HTTPMetrics` 参数，传 nil 就不记指标（多数测试这样传）。
+
+常用命令（Compose 里用 16060；本机直接运行时换成 `GOSTREAM_DEBUG_ADDR` 设的端口）：
+
+```powershell
+curl.exe -s http://127.0.0.1:16060/metrics
+```
+
+```powershell
+go tool pprof -top http://127.0.0.1:16060/debug/pprof/heap
+```
+
+```powershell
+go tool pprof -http=127.0.0.1:8081 "http://127.0.0.1:16060/debug/pprof/profile?seconds=10"
+```
+
+第一条看当前的指标；第二条列出占内存最多的函数；第三条采 10 秒 CPU，然后在浏览器里打开火焰图（pprof 的“Graph”视图需要另装 Graphviz）。以后有 Prometheus 服务器时可以这样查询（第四步会用到）：
+
+```text
+每秒请求数： sum by (route) (rate(gostream_http_requests_total[1m]))
+5xx 比例：   sum(rate(gostream_http_requests_total{status=~"5.."}[5m])) / sum(rate(gostream_http_requests_total[5m]))
+p95 耗时：   histogram_quantile(0.95, sum by (le, route) (rate(gostream_http_request_duration_seconds_bucket[5m])))
+```
+
+已知限制：还没有 Prometheus 服务器定时拉取和保存，所以只有当前值，没有历史曲线和告警，第四步做性能测量时再定；worker 还没有指标和调试端口（发件箱积压、发送失败等放到第五步）；block 和 mutex profile 默认关闭；调试端口没有鉴权，安全只靠它只监听在本机或受信任的网络上，Compose 网络里的其他容器都能访问 `api:6060`；分位数是按桶估算的近似值。
+
+默认测试覆盖：指标中间件——三个不同的 ID 只算一条序列；方法、路由、状态码分别计数，直方图按路由合并、不分状态码；50 个不存在的路径都记在 `unmatched`；`FOO`、`BAR`、`PROPFIND`、小写 `get` 都记成 `OTHER`，`DELETE`、`HEAD` 保留原名；panic 变成的 500 被计数，正在处理的请求数回到 0；请求处理中正在处理的请求数是 1，结束后是 0；20 毫秒的请求，耗时样本至少 0.02 秒、在 10 毫秒的桶之上、桶的边界正好是那 14 个值；指标只注册在传入的仓库里，同一个仓库注册两次会 panic；名字、单位和说明通过 promlint。调试路由——`/metrics` 返回文本格式和仓库里的指标；pprof 的 Index、heap、goroutine、cmdline、symbol、1 秒的 CPU profile 和 trace 都能取到；其他路径 404；建两次也不碰全局的 `DefaultServeMux`。指标仓库有 Go 运行时和进程的指标。配置——空字符串不开；本机、所有网卡、IPv6 合法；只有空白、缺端口、非数字、0、超过 65535、和 HTTP 端口相同（换个主机也算）都报错；YAML 和环境变量都能设，环境变量设成空字符串就关掉；仓库里的 `config.yaml` 默认不开。调试服务器——地址为空不开；能取到指标和 1 秒的 CPU profile；超时设置；端口被占用时报错；Shutdown 后端口关闭。路由测试 `TestRouterCountsRequestsAndKeepsTheDebugRoutesOff` 用真实的 `newRouter`：前四个全局中间件依次是 RequestID、AccessLog、Metrics、Recovery；公开端口上 `/metrics`、`/debug/pprof/`、`/debug/pprof/heap` 都是 404；请求按路由模板、`unmatched` 和 `OTHER` 记下。Compose 测试检查调试端口只映射到 127.0.0.1，`/metrics` 里有刚才那个 `/videos` 请求的计数和 0.5 毫秒的桶、正在处理的请求数、Go 运行时和进程指标，能取到 gzip 的 heap profile，公开端口上 `/metrics` 和 `/debug/pprof/` 都是 404。变异测试：改错 36 处（指标中间件 14 处、调试路由 8 处、指标仓库 2 处、配置 6 处、main.go 的装配和调试服务器 6 处），全部被单元测试和路由测试抓住；参考实现、用户代码和合并后的代码各跑过一遍。

@@ -34,7 +34,7 @@ func TestRouterLogsEachRequestWithItsID(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool.Close()
-	router := newRouter(database.WrapSQL(pool), []byte("router-logging-test-secret-at-least-32b"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil)
+	router := newRouter(database.WrapSQL(pool), []byte("router-logging-test-secret-at-least-32b"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil)
 
 	// The chain starts with the request ID, then the access log, then Recovery: each layer needs the
 	// ones outside it (gin.Default would put its own text logger and recovery first instead).

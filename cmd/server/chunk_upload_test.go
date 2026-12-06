@@ -39,7 +39,7 @@ func TestChunkUploadRoutes(t *testing.T) {
 		return response
 	}
 	// Without Redis there are no chunked uploads: the page keeps uploading in one request.
-	withoutRedis := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil)
+	withoutRedis := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil)
 	for _, route := range chunkRoutes {
 		if response := serve(withoutRedis, route.method, route.path, "", body); response.Code != http.StatusNotFound {
 			t.Fatalf("without Redis %s %s must not exist, got %d", route.method, route.path, response.Code)
@@ -49,7 +49,7 @@ func TestChunkUploadRoutes(t *testing.T) {
 	redisServer := miniredis.RunT(t)
 	redisClient := newRedisClient(redisServer.Addr(), "")
 	t.Cleanup(func() { redisClient.Close() })
-	router := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), redisClient, false, nil)
+	router := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), redisClient, false, nil, nil)
 	sessions := &auth.RedisSessionStore{Client: redisClient}
 	tokenFor := func(userID uint64) string {
 		t.Helper()

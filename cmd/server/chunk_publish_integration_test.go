@@ -74,7 +74,7 @@ func TestChunkedUploadPublishesThroughTheRouter(t *testing.T) {
 	redisClient := newRedisClient(redisServer.Addr(), "")
 	defer redisClient.Close()
 	storage := newTestStorage(t)
-	server := httptest.NewServer(newRouter(database.WrapSQL(pool), []byte("test-only-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), storage, redisClient, false, nil))
+	server := httptest.NewServer(newRouter(database.WrapSQL(pool), []byte("test-only-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), storage, redisClient, false, nil, nil))
 	defer server.Close()
 	client := &http.Client{Timeout: 10 * time.Second}
 	send := func(method, path, token string, header map[string]string, body []byte) (int, []byte) {

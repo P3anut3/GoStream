@@ -2,6 +2,7 @@ package config
 
 type Config struct {
 	HTTP     HTTPConfig     `yaml:"http"`
+	Debug    DebugConfig    `yaml:"debug"`
 	Storage  StorageConfig  `yaml:"storage"`
 	Redis    RedisConfig    `yaml:"redis"`
 	Database DatabaseConfig `yaml:"-"`
@@ -9,6 +10,12 @@ type Config struct {
 }
 
 type HTTPConfig struct {
+	Addr string `yaml:"addr"`
+}
+
+// DebugConfig 是调试端口（/metrics 和 /debug/pprof）：Addr 为空表示不开。
+// 它只能开在本机或受信任的网络里：本机开发用 127.0.0.1:6060；Compose 里监听 0.0.0.0:6060，但只映射到宿主机的 127.0.0.1。
+type DebugConfig struct {
 	Addr string `yaml:"addr"`
 }
 

@@ -13,6 +13,10 @@ func applyEnv(cfg *Config) {
 		cfg.HTTP.Addr = value
 	}
 
+	if value, exists := os.LookupEnv("GOSTREAM_DEBUG_ADDR"); exists {
+		cfg.Debug.Addr = value
+	}
+
 	if value, exists := os.LookupEnv("GOSTREAM_VIDEO_DIR"); exists {
 		cfg.Storage.VideoDir = value
 	}

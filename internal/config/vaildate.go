@@ -22,6 +22,22 @@ func (cfg Config) Validate() error {
 		return errors.New("HTTP 端口必须为 1～65535")
 	}
 
+	// 调试端口可以不开（空字符串）；开了就必须是 host:port，而且不能和 HTTP 用同一个端口。
+	// 只有空白也算写错：宁可启动失败，也不能让人以为开了其实没开。
+	if cfg.Debug.Addr != "" {
+		_, debugPort, err := net.SplitHostPort(cfg.Debug.Addr)
+		if err != nil {
+			return errors.New("调试端口地址必须使用 host:port 格式")
+		}
+		debugPortNumber, err := strconv.Atoi(debugPort)
+		if err != nil || debugPortNumber < 1 || debugPortNumber > 65535 {
+			return errors.New("调试端口必须为 1～65535")
+		}
+		if debugPortNumber == portNumber {
+			return errors.New("调试端口不能和 HTTP 端口相同")
+		}
+	}
+
 	if strings.TrimSpace(cfg.Storage.VideoDir) == "" {
 		return errors.New("视频保存目录不能为空")
 	}

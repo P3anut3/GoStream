@@ -14,7 +14,7 @@ import (
 // (GOSTREAM_TEST_MYSQL_DSN), which is dropped when the test ends.
 func TestHealthRoutesMySQLIntegration(t *testing.T) {
 	pool := mysqltest.New(t).DB
-	router := newRouter(database.WrapSQL(pool), []byte("health-integration-test-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil)
+	router := newRouter(database.WrapSQL(pool), []byte("health-integration-test-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil)
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
 	client := &http.Client{Timeout: 3 * time.Second}

@@ -30,7 +30,7 @@ func TestNotificationStreamRoute(t *testing.T) {
 		{name: "the_stream_needs_a_login", hub: notification.NewHub(), want: http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			router := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, tc.hub)
+			router := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, tc.hub, nil)
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/notifications/stream", nil))
 			if response.Code != tc.want {
@@ -79,7 +79,7 @@ func TestNotificationStreamThroughRedis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := newServer(listener.Addr().String(), newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), redisClient, false, hub), hub)
+	server := newServer(listener.Addr().String(), newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), redisClient, false, hub, nil), hub)
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	t.Cleanup(func() { server.Close() })
