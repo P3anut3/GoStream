@@ -1,0 +1,862 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// drillResult is what one drill did and found.
+type drillResult struct {
+	name    string
+	title   string
+	intro   string
+	start   time.Time
+	origin  time.Time // when the fault began; the report's times are relative to it
+	end     time.Time
+	events  []event
+	phases  []phase
+	samples []sample
+	checks  []check
+	notes   []string
+	logs    []string
+	err     error // the drill could not run to the end
+}
+
+// event is a step of a drill, with its time.
+type event struct {
+	at   time.Time
+	text string
+}
+
+// check is one expectation of a drill: whether it held, and what the drill saw.
+type check struct {
+	ok   bool
+	what string
+	seen string
+}
+
+func (r *drillResult) event(at time.Time, format string, args ...any) {
+	r.events = append(r.events, event{at: at, text: fmt.Sprintf(format, args...)})
+}
+
+func (r *drillResult) note(format string, args ...any) {
+	r.notes = append(r.notes, fmt.Sprintf(format, args...))
+}
+
+func (r *drillResult) expect(ok bool, what, seen string) {
+	r.checks = append(r.checks, check{ok: ok, what: what, seen: seen})
+}
+
+// expectAll checks that every request of kind that started in [from, to) ended with want.
+func (r *drillResult) expectAll(kind string, from, to time.Time, want, what string) {
+	got := outcomes(between(r.samples, kind, from, to))
+	total := 0
+	for _, n := range got {
+		total += n
+	}
+	r.expect(total > 0 && got[want] == total, what, formatOutcomes(got))
+}
+
+// failed says whether the drill stopped early or a check did not hold.
+func (r drillResult) failed() bool {
+	if r.err != nil {
+		return true
+	}
+	for _, c := range r.checks {
+		if !c.ok {
+			return true
+		}
+	}
+	return false
+}
+
+// drillRun is a drill in progress with background requests and, optionally, the author's notification
+// stream.
+type drillRun struct {
+	r      *drillResult
+	p      *prober
+	load   context.Context // ends with the background requests
+	stop   context.CancelFunc
+	stream *stream
+	s0     snapshot // the metrics before the background requests
+	done   bool
+}
+
+// begin starts the background requests of a drill and, when withStream, opens the author's
+// notification stream first. The first phase, "故障前", starts now.
+func (e *drillEnv) begin(ctx context.Context, r *drillResult, withStream bool) (*drillRun, error) {
+	if err := e.freshTokens(ctx); err != nil {
+		return nil, err
+	}
+	u := &drillRun{r: r, p: newProber(maxInFlight)}
+	if withStream {
+		s, status, err := e.api.openStream(e.author.bearer())
+		if err != nil || s == nil {
+			return nil, fmt.Errorf("open the author's notification stream: status %d, %v", status, err)
+		}
+		u.stream = s
+	}
+	u.load, u.stop = context.WithCancel(ctx)
+	u.s0 = e.metrics.scrape(ctx)
+	r.start = time.Now()
+	r.phases = []phase{{name: "故障前", start: r.start}}
+	e.startLoad(u.load, u.p)
+	return u, nil
+}
+
+// startLikes has the fans like videos every interval until the returned function is called or the
+// background requests end.
+func (u *drillRun) startLikes(e *drillEnv, interval time.Duration) context.CancelFunc {
+	ctx, stop := context.WithCancel(u.load)
+	u.p.every(ctx, kindLike, interval, e.like)
+	return stop
+}
+
+// finish stops the background requests and keeps their samples. The stream stays open for the
+// checks; close closes it.
+func (u *drillRun) finish() {
+	if u.done {
+		return
+	}
+	u.done = true
+	u.stop()
+	u.r.samples = u.p.wait()
+	u.r.end = time.Now()
+}
+
+// abort ends a drill that cannot go on and keeps the reason.
+func (u *drillRun) abort(err error) drillResult {
+	u.finish()
+	u.r.err = err
+	return *u.r
+}
+
+func (u *drillRun) close() {
+	if u.stream != nil {
+		u.stream.close()
+	}
+}
+
+// background are the kinds of the background requests, which the API answers without Redis,
+// RabbitMQ or the worker.
+var background = []string{kindGuestFeed, kindUserFeed, kindDetail, kindMe}
+
+const (
+	redisStopIntro = "`docker compose stop redis`：Redis 进程退出，它的服务名也从 Docker 的 DNS 里消失，相当于 Redis 宕机。" +
+		"故障中粉丝每 2 秒点赞一次，并各试一次登录和开始分片上传。" +
+		"预期：首页、详情、/me 改查 MySQL，仍然 200；登录和开始分片上传明确返回 503；点赞照常（限流改用本机计数）；" +
+		"Redis 回来后，API 重新订阅通知频道并提醒所有推送连接，页面会去取未读数。" +
+		"API 和 worker 的每次 Redis 调用建连最多等 1 秒、读写最多等 300 毫秒，这一项也看实际慢了多少。"
+	redisPauseIntro = "`docker compose pause redis`：进程被冻结，TCP 连接还在、新连接也能建立，但不会有任何应答，相当于 Redis 卡住（比如机器过载）。" +
+		"API 和 worker 的每次 Redis 调用最多等 300 毫秒的读超时（建连最多 1 秒），所以预期结果和停止时一样，只是用到 Redis 的请求都慢下来，不会一直挂着。" +
+		"这一项还要看：卡住期间产生的通知，作者的页面能不能及时知道。"
+	rabbitIntro = "粉丝每秒点赞一次，`docker compose stop rabbitmq`，停一段时间再启动。" +
+		"点赞只写 MySQL：点赞和发件箱事件在同一个事务里，不碰 RabbitMQ。" +
+		"预期：点赞照常 204，事件留在发件箱；RabbitMQ 回来后 worker 把积压发完，作者的每个点赞事件正好一条通知。" +
+		"worker 的发送和消费各自从 1 秒开始翻倍重试，最长隔 30 秒，所以 RabbitMQ 回来后可能还要等最多约 30 秒。"
+	workerIntro = "粉丝每秒点赞 3 次，`docker compose kill --signal SIGKILL worker`（不给它收尾的机会，相当于进程崩溃或被 OOM 杀掉），过一会儿再启动。" +
+		"预期：没确认的消息回到队列，没标记已发送的事件留在发件箱，worker 重启后重新处理；同一事件投递两次会撞上通知表的唯一键，所以作者的每个点赞事件正好一条通知。"
+	lockIntro = "用 root 的一个连接执行 `LOCK TABLES videos WRITE, users WRITE, video_likes WRITE` 并保持一段时间，相当于长事务或 DDL 把表锁住：MySQL 活着、能连上，但读这些表的查询会一直等。" +
+		"期间每 250 毫秒发一个游客首页请求，客户端 300 毫秒就放弃（像用户等不及关掉页面）；另发一个愿意等 30 秒的请求，最后看就绪检查。" +
+		"这一项不跑背景请求。它主要是看清现状：API 没有给查询设超时，也没有区分“客户端主动断开”和“服务器出错”。"
+	sseIntro = "4 个用户各开 5 条推送连接（每人最多 5 条），再给作者开第 6 条，然后全部断开。" +
+		"预期：第 6 条返回 429；断开以后，“正在处理的请求数”和 goroutine 数回到打开之前，作者还能再开 5 条（hub 里的登记都删掉了）。不跑背景请求。"
+)
+
+func (e *drillEnv) redisStop(ctx context.Context) drillResult  { return e.redisDrill(ctx, false) }
+func (e *drillEnv) redisPause(ctx context.Context) drillResult { return e.redisDrill(ctx, true) }
+
+// redisDrill stops or pauses Redis under the background requests.
+func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
+	down := e.d.redisDown
+	inject, undo := "stop", "start"
+	r := drillResult{name: "redis-stop", title: "Redis 停止 " + formatSeconds(down), intro: redisStopIntro}
+	if pause {
+		inject, undo = "pause", "unpause"
+		r.name, r.title, r.intro = "redis-pause", "Redis 卡住 "+formatSeconds(down)+"（暂停进程）", redisPauseIntro
+	}
+	u, err := e.begin(ctx, &r, true)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	defer u.close()
+	r.event(r.start, "开始背景请求，作者开着一条推送连接")
+	if err := sleep(ctx, e.d.before); err != nil {
+		return u.abort(err)
+	}
+
+	s1 := e.metrics.scrape(ctx)
+	r.origin = time.Now()
+	r.phases = append(r.phases, phase{name: "故障中", start: r.origin})
+	took, err := e.compose.timed(ctx, inject, "redis")
+	r.event(r.origin, "docker compose %s redis（用时 %s）", inject, formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	restored := false
+	defer func() {
+		if !restored {
+			_, _ = e.compose.run(context.Background(), undo, "redis")
+		}
+	}()
+	stopLikes := u.startLikes(e, 2*time.Second)
+	r.event(r.origin, "粉丝开始每 2 秒点赞一次")
+	if err := sleepUntil(ctx, r.origin.Add(down/3)); err != nil {
+		return u.abort(err)
+	}
+	at := time.Now()
+	loginDown := u.p.once(kindLogin, func() (int, error) { return e.login(ctx, e.fans[2]) })
+	uploadDown := u.p.once(kindUpload, func() (int, error) { return e.startUpload(e.fans[3]) })
+	r.event(at, "登录一次：%s；开始分片上传一次：%s", loginDown, uploadDown)
+	if err := sleepUntil(ctx, r.origin.Add(down)); err != nil {
+		return u.abort(err)
+	}
+	stopLikes()
+
+	// "恢复中" lasts from the command that brings Redis back until Redis answers again.
+	restart := time.Now()
+	r.phases = append(r.phases, phase{name: "恢复中", start: restart})
+	took, err = e.compose.timed(ctx, undo, "redis")
+	r.event(restart, "停止点赞；docker compose %s redis（用时 %s）", undo, formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	restored = true
+	back := time.Now()
+	if !pause {
+		if back, err = waitFor(ctx, 30*time.Second, 200*time.Millisecond, e.compose.redisPing); err != nil {
+			return u.abort(fmt.Errorf("redis did not answer PING after the start: %w", err))
+		}
+		r.event(back, "Redis 应答 PING")
+	}
+	r.phases = append(r.phases, phase{name: "恢复后", start: back})
+	s2 := e.metrics.scrape(ctx)
+	if err := sleepUntil(ctx, back.Add(2*time.Second)); err != nil {
+		return u.abort(err)
+	}
+	at = time.Now()
+	loginUp := u.p.once(kindLogin, func() (int, error) { return e.login(ctx, e.fans[2]) })
+	uploadUp := u.p.once(kindUpload, func() (int, error) { return e.startUpload(e.fans[3]) })
+	r.event(at, "登录一次：%s；开始分片上传一次：%s", loginUp, uploadUp)
+	if err := sleepUntil(ctx, back.Add(e.d.after)); err != nil {
+		return u.abort(err)
+	}
+	u.finish()
+	s3 := e.metrics.scrape(ctx)
+	r.event(r.end, "停止背景请求")
+
+	for _, kind := range background {
+		r.expectAll(kind, r.origin, back, "200", kind+"在故障中和恢复中都是 200")
+	}
+	r.expectAll(kindLike, r.origin, back, "204", "点赞在故障中都成功（204）")
+	r.expect(loginDown == "503", "故障中登录明确返回 503（登录会话存不进 Redis）", loginDown)
+	r.expect(uploadDown == "503", "故障中开始分片上传明确返回 503（上传会话存在 Redis 里）", uploadDown)
+	r.expect(loginUp == "200", "恢复后登录成功", loginUp)
+	r.expect(uploadUp == "201", "恢复后开始分片上传成功", uploadUp)
+	readErrors := s2.value(metricTimelineReads, "result", "error") - s1.value(metricTimelineReads, "result", "error")
+	r.expect(readErrors > 0, "故障中读时间线出错、改查 MySQL（说明故障确实生效）", fmt.Sprintf("error 增加 %.0f", readErrors))
+	fromRedis := func(s snapshot) float64 {
+		return s.value(metricTimelineReads, "result", "hit") + s.value(metricTimelineReads, "result", "rebuilt")
+	}
+	r.expect(fromRedis(s3) > fromRedis(s2), "恢复后首页又从 Redis 时间线读取", fmt.Sprintf("hit + rebuilt 增加 %.0f", fromRedis(s3)-fromRedis(s2)))
+	endedAt, endedBy := u.stream.ended()
+	r.expect(endedAt.IsZero(), "作者的推送连接一直开着", streamState(endedAt, endedBy, r.origin))
+	first := u.stream.firstEventAfter(restart)
+	if !pause {
+		r.expect(!first.IsZero() && first.Sub(back) < 10*time.Second,
+			"Redis 恢复后 10 秒内，作者的推送连接收到提示（API 重新订阅以后提醒所有连接）", eventDelay(first, restart)+"（从开始启动算）")
+	}
+
+	guest := latencies(between(r.samples, kindGuestFeed, r.origin, restart))
+	detail := latencies(between(r.samples, kindDetail, r.origin, restart))
+	r.note("故障中（不含恢复中）的耗时：游客首页中位数 %s、p99 %s、最长 %s；视频详情中位数 %s、最长 %s。故障前都只要几毫秒。",
+		formatLatency(percentile(guest, 0.5)), formatLatency(percentile(guest, 0.99)), formatLatency(percentile(guest, 1)),
+		formatLatency(percentile(detail, 0.5)), formatLatency(percentile(detail, 1)))
+	r.note("时间线读取（gostream_feed_timeline_reads_total 的增量，请求结束时才计数）：故障前 %s；故障中和恢复中 %s；恢复后 %s。",
+		timelineReads(u.s0, s1), timelineReads(s1, s2), timelineReads(s2, s3))
+	r.note("5xx 响应（gostream_http_requests_total 的增量）：故障前 %s；故障中和恢复中 %s；恢复后 %s。",
+		serverErrors(u.s0, s1), serverErrors(s1, s2), serverErrors(s2, s3))
+	r.note("作者的推送连接收到提示：故障前 %d 次，故障中 %d 次，恢复中 %d 次，恢复后 %d 次；开始恢复以后，第一次%s。",
+		u.stream.eventsBetween(r.start, r.origin), u.stream.eventsBetween(r.origin, restart),
+		u.stream.eventsBetween(restart, back), u.stream.eventsBetween(back, r.end.Add(time.Second)), eventDelay(first, restart))
+	e.addLogs(ctx, &r, true)
+	return r
+}
+
+// streamState says whether a stream is still open, or when and how the server ended it.
+func streamState(endedAt time.Time, endedBy string, origin time.Time) string {
+	if endedAt.IsZero() {
+		return "没有断开"
+	}
+	return fmt.Sprintf("在 %s 断开（%s）", offset(endedAt, origin), endedBy)
+}
+
+// eventDelay says how long after since the event came, or that none came.
+func eventDelay(at, since time.Time) string {
+	if at.IsZero() {
+		return "没有收到"
+	}
+	return fmt.Sprintf("在 %s后收到", formatSeconds(at.Sub(since)))
+}
+
+// drainTimeout is how long the drills wait for the worker to send the outbox's backlog and write
+// every notification once RabbitMQ or the worker is back: the longest retry interval is 30 seconds,
+// for sending and for consuming.
+const drainTimeout = 2 * time.Minute
+
+// rabbitStop stops RabbitMQ while the fans keep liking.
+func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
+	down := e.d.rabbitDown
+	r := drillResult{name: "rabbitmq-stop", title: "RabbitMQ 停止 " + formatSeconds(down), intro: rabbitIntro}
+	before, err := e.store.counts(ctx, e.author.id)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	u, err := e.begin(ctx, &r, true)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	defer u.close()
+	stopLikes := u.startLikes(e, time.Second)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞一次，作者开着一条推送连接")
+	if err := sleep(ctx, e.d.before); err != nil {
+		return u.abort(err)
+	}
+
+	r.origin = time.Now()
+	r.phases = append(r.phases, phase{name: "故障中", start: r.origin})
+	took, err := e.compose.timed(ctx, "stop", "rabbitmq")
+	r.event(r.origin, "docker compose stop rabbitmq（用时 %s）", formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	restored := false
+	defer func() {
+		if !restored {
+			_, _ = e.compose.run(context.Background(), "start", "rabbitmq")
+		}
+	}()
+	backlog := startSampler(time.Second, func(ctx context.Context) (int, error) {
+		c, err := e.store.counts(ctx, e.author.id)
+		return c.pending, err
+	})
+	if err := sleepUntil(ctx, r.origin.Add(down)); err != nil {
+		backlog.finish()
+		return u.abort(err)
+	}
+	stopLikes()
+
+	restart := time.Now()
+	r.phases = append(r.phases, phase{name: "恢复中", start: restart})
+	took, err = e.compose.timed(ctx, "start", "rabbitmq")
+	r.event(restart, "停止点赞；docker compose start rabbitmq（用时 %s）", formatSeconds(took))
+	if err != nil {
+		backlog.finish()
+		return u.abort(err)
+	}
+	restored = true
+	// The worker may catch up before rabbitmq-diagnostics says that RabbitMQ is ready (it starts an
+	// Erlang VM of its own), so the backlog is watched from the start command on.
+	type drain struct {
+		relayed, drained time.Time
+		err              error
+	}
+	drainDone := make(chan drain, 1)
+	go func() {
+		var d drain
+		d.relayed, d.drained, d.err = e.waitDrained(ctx)
+		drainDone <- d
+	}()
+	back, err := waitFor(ctx, 2*time.Minute, time.Second, e.compose.rabbitReady)
+	if err != nil {
+		backlog.finish()
+		return u.abort(fmt.Errorf("RabbitMQ did not accept connections after the start: %w", err))
+	}
+	r.event(back, "RabbitMQ 的端口可以连接（rabbitmq-diagnostics check_port_connectivity）")
+	r.phases = append(r.phases, phase{name: "恢复后", start: back})
+	d := <-drainDone
+	relayed, drained, drainErr := d.relayed, d.drained, d.err
+	points := backlog.finish()
+	if drainErr == nil {
+		r.event(relayed, "发件箱清空")
+		r.event(drained, "每个点赞事件都有了通知")
+	}
+	if err := sleep(ctx, 3*time.Second); err != nil {
+		return u.abort(err)
+	}
+	u.finish()
+	r.event(r.end, "停止背景请求")
+	after, countErr := e.store.counts(ctx, e.author.id)
+	queues, queueErr := e.compose.queues(ctx)
+
+	for _, kind := range background {
+		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（RabbitMQ 不在请求的路径上）")
+	}
+	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）")
+	top, ok := peak(points)
+	r.expect(ok && top.value > 0, "故障中事件留在发件箱里（积压）", fmt.Sprintf("最多 %d 条", top.value))
+	r.expect(drainErr == nil, "开始启动 RabbitMQ 以后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, restart, drainErr))
+	r.expect(countErr == nil && after.missing == 0 && after.notifications == after.likes,
+		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, countErr))
+	r.expect(queueErr == nil && queuesEmpty(queues), "通知队列和死信队列都是空的", formatQueues(queues, queueErr))
+	first := u.stream.firstEventAfter(restart)
+	r.expect(!first.IsZero(), "恢复以后作者的推送连接收到提示", eventDelay(first, restart)+"（从开始启动算）")
+
+	likes := between(r.samples, kindLike, r.start, r.end)
+	r.note("点赞 %d 次，其中故障中 %d 次；点赞事件从 %d 条增加到 %d 条。", len(likes),
+		len(between(r.samples, kindLike, r.origin, restart)), before.likes, after.likes)
+	r.note("发件箱里待发送的事件（每秒读一次，这里每 10 秒取一个）：%s。", formatPoints(points, r.origin, 10*time.Second))
+	if drainErr == nil {
+		r.note("从开始启动算：%s后 RabbitMQ 的端口可以连接，%s后发件箱清空，%s后通知全部写完。worker 的发送和消费各自按 1、2、4、8、16、30、30…… 秒的间隔重试，停得越久，RabbitMQ 回来以后可能还要多等，最多约 30 秒。",
+			formatSeconds(back.Sub(restart)), formatSeconds(relayed.Sub(restart)), formatSeconds(drained.Sub(restart)))
+	}
+	r.note("作者的推送连接收到提示：故障前 %d 次，故障中 %d 次，恢复中 %d 次，恢复后 %d 次。",
+		u.stream.eventsBetween(r.start, r.origin), u.stream.eventsBetween(r.origin, restart),
+		u.stream.eventsBetween(restart, back), u.stream.eventsBetween(back, r.end.Add(time.Second)))
+	e.addLogs(ctx, &r, true)
+	return r
+}
+
+// waitDrained waits until the outbox is empty (relayed) and every like event has its notification
+// (drained).
+func (e *drillEnv) waitDrained(ctx context.Context) (relayed, drained time.Time, err error) {
+	drained, err = waitFor(ctx, drainTimeout, 500*time.Millisecond, func(ctx context.Context) bool {
+		c, err := e.store.counts(ctx, e.author.id)
+		if err != nil {
+			return false
+		}
+		if c.pending == 0 && relayed.IsZero() {
+			relayed = time.Now()
+		}
+		return c.pending == 0 && c.missing == 0
+	})
+	return relayed, drained, err
+}
+
+func drainState(relayed, drained, back time.Time, err error) string {
+	if err != nil {
+		return "没有等到：" + err.Error()
+	}
+	return fmt.Sprintf("%s发完，%s写完", formatSeconds(relayed.Sub(back)), formatSeconds(drained.Sub(back)))
+}
+
+func countsState(c eventCounts, err error) string {
+	if err != nil {
+		return "没读到：" + err.Error()
+	}
+	return fmt.Sprintf("点赞事件 %d 条，通知 %d 条，没有通知的事件 %d 条，待发送 %d 条", c.likes, c.notifications, c.missing, c.pending)
+}
+
+// notificationQueues are the queue of the worker and its dead letter queue (internal/mq/topology.go).
+var notificationQueues = []string{"gostream.notifications", "gostream.notifications.dead"}
+
+func queuesEmpty(depths map[string]queueDepth) bool {
+	for _, name := range notificationQueues {
+		depth, ok := depths[name]
+		if !ok || depth.ready != 0 || depth.unacked != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func formatQueues(depths map[string]queueDepth, err error) string {
+	if err != nil {
+		return "没读到：" + err.Error()
+	}
+	parts := make([]string, 0, len(notificationQueues))
+	for _, name := range notificationQueues {
+		depth, ok := depths[name]
+		if !ok {
+			parts = append(parts, name+" 不存在")
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s 待消费 %d、未确认 %d", name, depth.ready, depth.unacked))
+	}
+	return strings.Join(parts, "；")
+}
+
+// formatPoints writes one reading per step, with its time relative to origin.
+func formatPoints(points []point, origin time.Time, step time.Duration) string {
+	if len(points) == 0 {
+		return "没有读数"
+	}
+	var parts []string
+	next := points[0].at
+	for i, p := range points {
+		if p.at.Before(next) && i != len(points)-1 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s %d", offset(p.at, origin), p.value))
+		next = p.at.Add(step)
+	}
+	return strings.Join(parts, "，")
+}
+
+// workerKill kills the worker while the fans keep liking, and starts it again.
+func (e *drillEnv) workerKill(ctx context.Context) drillResult {
+	down := e.d.workerDown
+	r := drillResult{name: "worker-kill", title: "worker 被 SIGKILL 杀掉，" + formatSeconds(down) + "后启动", intro: workerIntro}
+	u, err := e.begin(ctx, &r, false)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	defer u.close()
+	stopLikes := u.startLikes(e, time.Second/3)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞 3 次")
+	if err := sleep(ctx, e.d.before); err != nil {
+		return u.abort(err)
+	}
+	queuesBefore, queueErr := e.compose.queues(ctx)
+	countsBefore, countErr := e.store.counts(ctx, e.author.id)
+
+	r.origin = time.Now()
+	r.phases = append(r.phases, phase{name: "故障中", start: r.origin})
+	took, err := e.compose.timed(ctx, "kill", "--signal", "SIGKILL", "worker")
+	r.event(r.origin, "docker compose kill --signal SIGKILL worker（用时 %s）", formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	restarted := false
+	defer func() {
+		if !restarted {
+			_, _ = e.compose.run(context.Background(), "start", "worker")
+		}
+	}()
+	backlog := startSampler(500*time.Millisecond, func(ctx context.Context) (int, error) {
+		c, err := e.store.counts(ctx, e.author.id)
+		return c.pending, err
+	})
+	if err := sleep(ctx, 3*time.Second); err != nil {
+		backlog.finish()
+		return u.abort(err)
+	}
+	at := time.Now()
+	state, stateErr := e.compose.state(ctx, "worker")
+	if stateErr == nil {
+		r.event(at, "worker 容器的状态：%s，退出码 %d", state.State, state.ExitCode)
+	}
+	if err := sleepUntil(ctx, r.origin.Add(down)); err != nil {
+		backlog.finish()
+		return u.abort(err)
+	}
+	stopLikes()
+	started := time.Now()
+	took, err = e.compose.timed(ctx, "start", "worker")
+	r.event(started, "停止点赞；docker compose start worker（用时 %s）", formatSeconds(took))
+	if err != nil {
+		backlog.finish()
+		return u.abort(err)
+	}
+	restarted = true
+	r.phases = append(r.phases, phase{name: "恢复后", start: started})
+	relayed, drained, drainErr := e.waitDrained(ctx)
+	points := backlog.finish()
+	if drainErr == nil {
+		r.event(relayed, "发件箱清空")
+		r.event(drained, "每个点赞事件都有了通知")
+	}
+	if err := sleep(ctx, 2*time.Second); err != nil {
+		return u.abort(err)
+	}
+	u.finish()
+	r.event(r.end, "停止背景请求")
+	after, afterErr := e.store.counts(ctx, e.author.id)
+	queues, queuesErr := e.compose.queues(ctx)
+
+	for _, kind := range background {
+		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200")
+	}
+	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）：点赞不经过 worker")
+	r.expect(stateErr == nil && state.State == "exited", "SIGKILL 以后 worker 容器停了（说明故障确实生效）", workerState(state, stateErr))
+	r.expect(drainErr == nil, "worker 启动后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, started, drainErr))
+	r.expect(afterErr == nil && after.missing == 0 && after.notifications == after.likes,
+		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, afterErr))
+	r.expect(queuesErr == nil && queuesEmpty(queues), "通知队列和死信队列都是空的", formatQueues(queues, queuesErr))
+
+	if queueErr == nil && countErr == nil {
+		depth := queuesBefore[notificationQueues[0]]
+		r.note("杀掉之前：发件箱待发送 %d 条；通知队列待消费 %d 条、worker 已取走未确认 %d 条（未确认的会在连接断开后回到队列，重新投递）。",
+			countsBefore.pending, depth.ready, depth.unacked)
+	}
+	top, _ := peak(points)
+	r.note("发件箱里待发送的事件（每 0.5 秒读一次，这里每 2 秒取一个）：%s；最多 %d 条。", formatPoints(points, r.origin, 2*time.Second), top.value)
+	if stateErr == nil && state.State == "exited" {
+		r.note("杀掉 3 秒后容器仍是 exited：重启策略 unless-stopped 不会拉起被手动 kill 的容器，真实的崩溃（进程自己退出）才会被 Docker 重启。演练里由本程序在 %s后 start。", formatSeconds(down))
+	}
+	e.addLogs(ctx, &r, true)
+	return r
+}
+
+func workerState(s serviceState, err error) string {
+	if err != nil {
+		return "没读到：" + err.Error()
+	}
+	return fmt.Sprintf("杀掉 3 秒后：%s，退出码 %d", s.State, s.ExitCode)
+}
+
+// mysqlLock locks the tables that the feed reads and sends requests that give up quickly, and one
+// that waits.
+func (e *drillEnv) mysqlLock(ctx context.Context) drillResult {
+	hold := e.d.lockHold
+	r := drillResult{name: "mysql-lock", title: "MySQL 的表被锁住 " + formatSeconds(hold), intro: lockIntro}
+	p := newProber(maxInFlight)
+	s0 := e.metrics.scrape(ctx)
+	r.start = time.Now()
+	unlock, err := e.store.lockTables(ctx)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	r.origin = time.Now()
+	r.phases = []phase{{name: "锁住期间", start: r.origin}}
+	r.event(r.origin, "LOCK TABLES videos WRITE, users WRITE, video_likes WRITE")
+	locked := true
+	defer func() {
+		if locked {
+			_ = unlock()
+		}
+	}()
+	waiters := startSampler(250*time.Millisecond, func(ctx context.Context) (int, error) {
+		waiting, _, err := e.store.lockWaiters(ctx)
+		return waiting, err
+	})
+	patient := make(chan string, 1)
+	go func() {
+		patient <- p.once(kindPatient, func() (int, error) {
+			return e.api.get(context.Background(), "/feed?limit=10", "", 30*time.Second)
+		})
+	}()
+	impatient := max(int((hold-3*time.Second)/(250*time.Millisecond)), 1)
+	for range impatient {
+		p.fire(kindImpatient, func() (int, error) {
+			return e.api.get(context.Background(), "/feed?limit=10", "", 300*time.Millisecond)
+		})
+		if err := sleep(ctx, 250*time.Millisecond); err != nil {
+			waiters.finish()
+			r.err = err
+			return r
+		}
+	}
+	r.event(r.origin, "每 250 毫秒发一个 300 毫秒就放弃的游客首页请求，共 %d 个；另发一个等 30 秒的", impatient)
+	at := time.Now()
+	ready := p.once(kindReady, func() (int, error) { return e.api.get(context.Background(), "/readyz", "", 3*time.Second) })
+	live := p.once(kindLive, func() (int, error) { return e.api.get(context.Background(), "/healthz", "", 3*time.Second) })
+	r.event(at, "就绪检查：%s；存活检查：%s", ready, live)
+	during := e.metrics.scrape(ctx)
+	if err := sleepUntil(ctx, r.origin.Add(hold)); err != nil {
+		waiters.finish()
+		r.err = err
+		return r
+	}
+
+	unlocked := time.Now()
+	locked = false
+	unlockErr := unlock()
+	r.event(unlocked, "UNLOCK TABLES")
+	r.phases = append(r.phases, phase{name: "解锁后", start: unlocked})
+	if unlockErr != nil {
+		r.err = unlockErr
+	}
+	patientOutcome := "没有结束"
+	select {
+	case patientOutcome = <-patient:
+	case <-time.After(35 * time.Second):
+	}
+	cleared, clearErr := waitFor(ctx, 10*time.Second, 100*time.Millisecond, func(ctx context.Context) bool {
+		waiting, _, err := e.store.lockWaiters(ctx)
+		return err == nil && waiting == 0
+	})
+	points := waiters.finish()
+	after := p.once(kindGuestFeed, func() (int, error) {
+		return e.api.get(context.Background(), "/feed?limit=10", "", requestTimeout)
+	})
+	r.samples = p.wait()
+	_ = sleep(ctx, time.Second) // the last access log lines reach Docker
+	s1 := e.metrics.scrape(ctx)
+	r.end = time.Now()
+
+	r.expectAll(kindImpatient, r.origin, unlocked, "超时", "锁住期间，放弃得快的请求都没等到响应（说明锁确实挡住了首页的查询）")
+	waited := between(r.samples, kindPatient, r.origin, unlocked)
+	seen := patientOutcome
+	if len(waited) == 1 {
+		seen = fmt.Sprintf("%s，用了 %s", patientOutcome, formatLatency(waited[0].latency))
+	}
+	r.expect(patientOutcome == "200", "愿意等的请求在解锁后成功", seen)
+	r.expect(after == "200", "解锁后游客首页恢复（200）", after)
+	r.expect(clearErr == nil, "解锁后 10 秒内，MySQL 里不再有等锁的连接", clearState(cleared, unlocked, clearErr))
+
+	if ready == "200" {
+		r.note("就绪检查 /readyz 在锁住期间返回 200：它只 ping MySQL，不读表，表被锁住时照样通过，负载均衡不会因此摘掉这个实例。")
+	} else {
+		r.note("就绪检查 /readyz 在锁住期间返回 %s。", ready)
+	}
+	feed500 := s1.value(metricRequests, "route", "/feed", "status", "500") - s0.value(metricRequests, "route", "/feed", "status", "500")
+	if feed500 > 0 {
+		r.note("客户端放弃了 %d 个请求，API 的指标里 /feed 多了 %.0f 个 500（访问日志的级别见下面的日志）：用户主动断开被算成了服务器出错，会拉高 5xx 错误率、触发告警。",
+			impatient, feed500)
+	} else {
+		r.note("客户端放弃了 %d 个请求，API 的指标里 /feed 没有多出 500。", impatient)
+	}
+	top, _ := peak(points)
+	waiting := fmt.Sprintf("MySQL 里等锁的 API 连接（performance_schema.processlist，每 0.25 秒读一次）：最多 %d 个；%s。", top.value, formatPoints(points, r.origin, time.Second))
+	if top.value > 1 {
+		waiting += "等锁的连接不止那个愿意等的请求：客户端放弃以后，API 那边的请求结束了，MySQL 里的查询却还在等锁。"
+	}
+	r.note("%s", waiting)
+	r.note("锁住期间 API 的连接池（go_sql_*）：打开 %.0f 个，使用中 %.0f 个，空闲 %.0f 个；整个演练里等空闲连接 %.0f 次。",
+		during.value("go_sql_open_connections"), during.value("go_sql_in_use_connections"), during.value("go_sql_idle_connections"),
+		s1.value("go_sql_wait_count_total")-s0.value("go_sql_wait_count_total"))
+	if len(waited) == 1 && patientOutcome == "200" {
+		r.note("愿意等的请求用了 %s，锁住多久它就等多久：API 没有给查询设超时。", formatLatency(waited[0].latency))
+	}
+	e.addLogs(ctx, &r, false)
+	return r
+}
+
+func clearState(cleared, since time.Time, err error) string {
+	if err != nil {
+		return "没有等到：" + err.Error()
+	}
+	return fmt.Sprintf("%s后清空", formatSeconds(cleared.Sub(since)))
+}
+
+// streamsPerUser is notification.MaxStreamsPerUser: how many streams a user may keep open.
+const streamsPerUser = 5
+
+// goroutineSlack is how many goroutines more than before the streams still count as "back": the
+// runtime and the pools start and stop some on their own.
+const goroutineSlack = 5
+
+// sseCleanup opens and closes notification streams and checks that the API lets go of them.
+func (e *drillEnv) sseCleanup(ctx context.Context) drillResult {
+	r := drillResult{name: "sse-cleanup", title: "推送连接断开以后的清理", intro: sseIntro}
+	if err := e.freshTokens(ctx); err != nil {
+		r.err = err
+		return r
+	}
+	p := newProber(maxInFlight)
+	// Idle keep-alive connections each hold a goroutine in the API; close them so that the count
+	// before the streams is not inflated by earlier drills.
+	e.api.client.CloseIdleConnections()
+	if err := sleep(ctx, time.Second); err != nil {
+		r.err = err
+		return r
+	}
+	s0 := e.metrics.scrape(ctx)
+	r.start = time.Now()
+	r.origin = r.start
+	r.phases = []phase{{name: "打开期间", start: r.start}}
+	open := func(a *account, into *[]*stream) string {
+		return p.once(kindStream, func() (int, error) {
+			s, status, err := e.api.openStream(a.bearer())
+			if s != nil {
+				*into = append(*into, s)
+			}
+			return status, err
+		})
+	}
+	var streams []*stream
+	users := []*account{e.author, e.fans[0], e.fans[1], e.fans[2]}
+	for _, a := range users {
+		for range streamsPerUser {
+			open(a, &streams)
+		}
+	}
+	opened := len(streams)
+	extra := open(e.author, &streams)
+	r.event(time.Now(), "%d 个用户各开 %d 条，成功 %d 条；作者的第 %d 条：%s", len(users), streamsPerUser, opened, streamsPerUser+1, extra)
+	if err := sleep(ctx, 500*time.Millisecond); err != nil {
+		r.err = err
+		return r
+	}
+	s1 := e.metrics.scrape(ctx)
+
+	closed := time.Now()
+	for _, s := range streams {
+		s.close()
+	}
+	r.phases = append(r.phases, phase{name: "断开以后", start: closed})
+	r.event(closed, "断开全部 %d 条", len(streams))
+	inFlight0, goroutines0 := s0.value(metricInFlight), s0.value(metricGoroutines)
+	var s2 snapshot
+	back, backErr := waitFor(ctx, 10*time.Second, 200*time.Millisecond, func(ctx context.Context) bool {
+		s2 = e.metrics.scrape(ctx)
+		return s2.err == nil && s2.value(metricInFlight) <= inFlight0 && s2.value(metricGoroutines) <= goroutines0+goroutineSlack
+	})
+	var again []*stream
+	for range streamsPerUser {
+		open(e.author, &again)
+	}
+	reopened := len(again)
+	for _, s := range again {
+		s.close()
+	}
+	r.event(time.Now(), "作者再开 %d 条：成功 %d 条，随后断开", streamsPerUser, reopened)
+	r.samples = p.wait()
+	r.end = time.Now()
+
+	want := len(users) * streamsPerUser
+	r.expect(opened == want, fmt.Sprintf("%d 条推送连接都打开了（收到 \": connected\"）", want), fmt.Sprintf("%d 条", opened))
+	r.expect(extra == "429", fmt.Sprintf("同一用户的第 %d 条被拒绝（429）", streamsPerUser+1), extra)
+	rise := s1.value(metricInFlight) - inFlight0
+	r.expect(s0.err == nil && s1.err == nil && rise == float64(opened), "打开期间“正在处理的请求数”正好多了打开的条数",
+		fmt.Sprintf("%.0f → %.0f", inFlight0, s1.value(metricInFlight)))
+	r.expect(backErr == nil, fmt.Sprintf("断开以后 10 秒内，请求数回到 %.0f，goroutine 回到 %.0f 加 %d 以内", inFlight0, goroutines0, goroutineSlack),
+		cleanupState(back, closed, backErr, goroutines0, s1.value(metricGoroutines), s2.value(metricGoroutines)))
+	r.expect(reopened == streamsPerUser, fmt.Sprintf("断开以后作者还能再开 %d 条（hub 里的登记删掉了）", streamsPerUser), fmt.Sprintf("%d 条", reopened))
+	if opened > 0 {
+		r.note("打开期间 goroutine 从 %.0f 增加到 %.0f，每条推送连接约 %.1f 个（处理请求的、读连接的）。",
+			goroutines0, s1.value(metricGoroutines), (s1.value(metricGoroutines)-goroutines0)/float64(opened))
+	}
+	e.addLogs(ctx, &r, false)
+	return r
+}
+
+func cleanupState(back, closed time.Time, err error, before, open, after float64) string {
+	goroutines := fmt.Sprintf("goroutine %.0f → %.0f → %.0f", before, open, after)
+	if err != nil {
+		return "没有等到：" + err.Error() + "；" + goroutines
+	}
+	return fmt.Sprintf("%s后回到；%s", formatSeconds(back.Sub(closed)), goroutines)
+}
+
+// addLogs adds the API's WARN and ERROR lines of the drill and, with worker, the worker's lines from a
+// second before the fault on.
+func (e *drillEnv) addLogs(ctx context.Context, r *drillResult, worker bool) {
+	entries, err := e.readLog(ctx, "api")
+	switch groups := problemGroups(entries, r.start, r.end, 10); {
+	case err != nil:
+		r.logs = append(r.logs, "API 的日志没读到："+err.Error())
+	case len(groups) == 0:
+		r.logs = append(r.logs, "API：没有 WARN 和 ERROR，也没有不是 JSON 的行。")
+	default:
+		r.logs = append(r.logs, "API 的 WARN、ERROR 和不是 JSON 的行（按内容归类，最多 10 类）：")
+		for _, g := range groups {
+			r.logs = append(r.logs, fmt.Sprintf("  - `%s` ×%d", g.text, g.count))
+		}
+	}
+	if !worker {
+		return
+	}
+	entries, err = e.readLog(ctx, "worker")
+	if err != nil {
+		r.logs = append(r.logs, "worker 的日志没读到："+err.Error())
+		return
+	}
+	lines := timelineLines(entries, r.origin, r.origin.Add(-time.Second), r.end, 25)
+	if len(lines) == 0 {
+		r.logs = append(r.logs, "worker：这段时间没有日志。")
+		return
+	}
+	r.logs = append(r.logs, "worker 的日志（时间相对故障开始，连续相同的合并成一行）：")
+	for _, line := range lines {
+		r.logs = append(r.logs, "  - "+line)
+	}
+}

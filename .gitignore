@@ -27,3 +27,4 @@
 
 # Benchmark reports and their scratch files (scripts/feed-benchmark.sh)
 /bench-results/
+/drill-results/
