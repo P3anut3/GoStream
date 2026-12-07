@@ -9,6 +9,10 @@
 #
 # Needs Docker, the gostream-api:dev image (docker build -t gostream-api:dev .) and Go. Arguments go to
 # "feedbench run", for example: scripts/feed-benchmark.sh -rate 100 -rounds 1
+# The APIs' connection pool follows config.yaml unless GOSTREAM_DB_MAX_OPEN_CONNS, GOSTREAM_DB_MAX_IDLE_CONNS,
+# GOSTREAM_DB_CONN_MAX_LIFETIME or GOSTREAM_DB_CONN_MAX_IDLE_TIME is set, for example database/sql's defaults:
+#   GOSTREAM_DB_MAX_OPEN_CONNS=0 GOSTREAM_DB_MAX_IDLE_CONNS=2 GOSTREAM_DB_CONN_MAX_LIFETIME=0 \
+#     GOSTREAM_DB_CONN_MAX_IDLE_TIME=0 scripts/feed-benchmark.sh
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bench_file=${BENCH_COMPOSE_FILE:-compose.bench.yaml}
@@ -78,6 +82,15 @@ out="bench-results/feed-$(date +%Y%m%d-%H%M%S).md"
   git diff --quiet HEAD -- . || dirty="（工作区有未提交的改动）"
   echo "- 代码：$(git rev-parse --short HEAD)$dirty；镜像 gostream-api:dev $(docker image inspect gostream-api:dev --format '{{.Id}}' | cut -c8-19)"
   echo "- Docker $(docker version --format '{{.Server.Version}}')：$(docker info --format '{{.OperatingSystem}}，内核 {{.KernelVersion}}，{{.NCPU}} 个 CPU，内存 {{.MemTotal}} 字节')"
+  pool=""
+  for name in GOSTREAM_DB_MAX_OPEN_CONNS GOSTREAM_DB_MAX_IDLE_CONNS GOSTREAM_DB_CONN_MAX_LIFETIME GOSTREAM_DB_CONN_MAX_IDLE_TIME; do
+    if value=$(printenv "$name"); then pool="$pool $name=$value"; fi
+  done
+  if [ -n "$pool" ]; then
+    echo "- API 的连接池：环境变量$pool，没设的用 config.yaml 的值"
+  else
+    echo "- API 的连接池：config.yaml 的值（最多 50 个连接、留 50 个空闲、3 分钟换新、空闲 1 分钟关闭）"
+  fi
   echo
   bench run -api http://api:8080 -nocache http://api-nocache:8080 \
     -api-metrics http://api:6060/metrics -nocache-metrics http://api-nocache:6060/metrics -redis redis:6379 "$@"

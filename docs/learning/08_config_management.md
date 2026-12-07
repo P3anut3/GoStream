@@ -40,6 +40,7 @@ YAML 文件中的非敏感默认配置 → 环境变量覆盖 → 校验 → Con
 | JWT 密钥 | JWT_SECRET，允许来自本地 .env | 用于身份凭证签名与校验 |
 | Feed 游标密钥 | GOSTREAM_FEED_CURSOR_SECRET，允许来自本地 .env | 用于游标签名，与 JWT 密钥独立配置 |
 | 调试端口（M6 第三步） | YAML `debug.addr` 默认为空（关闭），GOSTREAM_DEBUG_ADDR 覆盖 | /metrics 和 pprof 只能开在本机或受信任的网络；写错格式、端口和 HTTP 相同都会启动失败 |
+| 数据库连接池（M6 第四步的后续） | YAML `database` 一节：max_open_conns 50、max_idle_conns 50、conn_max_lifetime 3m、conn_max_idle_time 1m（没写的项用代码里相同的默认值）；GOSTREAM_DB_MAX_OPEN_CONNS、GOSTREAM_DB_MAX_IDLE_CONNS、GOSTREAM_DB_CONN_MAX_LIFETIME、GOSTREAM_DB_CONN_MAX_IDLE_TIME 覆盖 | 不是整数或时长、负数、空闲连接为 0 或比上限多都会启动失败；DSN 有密码，仍只走 GOSTREAM_DSN，写进 YAML 会被当成未知字段拒绝；worker 用固定的 10 个连接 |
 
 本轮先管理已有依赖；Redis/MQ 配置等到实际接入时再加。（M3，2026-11-04：已加入可选的 Redis 配置。YAML `redis.addr` 默认为空，表示不启用缓存；环境变量 `GOSTREAM_REDIS_ADDR` 覆盖地址，密码只来自 `GOSTREAM_REDIS_PASSWORD`，写进 YAML 会因未知字段被拒绝；填写地址时必须为 host:port。）配置文件缺失、地址为空、必要密钥不足 32 字节应明确返回错误；错误及日志不打印配置全集、DSN 或密钥。不要自动生成临时密钥，否则重启后已有凭证会失效。
 

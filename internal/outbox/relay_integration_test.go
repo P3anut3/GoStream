@@ -46,7 +46,7 @@ func TestRelayMySQLIntegration(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	admin, err := database.OpenDB(dsn)
+	admin, err := database.OpenDB(dsn, database.Pool{})
 	if err != nil {
 		t.Fatal("cannot connect to the disposable MySQL server")
 	}
@@ -68,7 +68,7 @@ func TestRelayMySQLIntegration(t *testing.T) {
 	}
 	config.DBName = name
 	config.ParseTime = true
-	pool, err := database.OpenDB(config.FormatDSN())
+	pool, err := database.OpenDB(config.FormatDSN(), database.Pool{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,10 +23,11 @@ func WrapSQL(pool *sql.DB) *gorm.DB {
 	return db
 }
 
-func OpenGORM(dsn string) (*gorm.DB, error) {
-	pool, err := OpenDB(dsn)
+// OpenGORM 按 pool 的参数打开连接池（见 OpenDB），再包成 GORM。
+func OpenGORM(dsn string, pool Pool) (*gorm.DB, error) {
+	db, err := OpenDB(dsn, pool)
 	if err != nil {
 		return nil, err
 	}
-	return WrapSQL(pool), nil
+	return WrapSQL(db), nil
 }

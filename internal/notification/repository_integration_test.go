@@ -32,7 +32,7 @@ func newTestDatabases(t *testing.T, ctx context.Context) *testDatabases {
 	if dsn == "" {
 		t.Skip("set GOSTREAM_TEST_MYSQL_DSN to a disposable MySQL server")
 	}
-	admin, err := database.OpenDB(dsn)
+	admin, err := database.OpenDB(dsn, database.Pool{})
 	if err != nil {
 		t.Fatal("cannot connect to the disposable MySQL server")
 	}
@@ -67,7 +67,7 @@ func (d *testDatabases) create(label string, withNotifications bool) *sql.DB {
 	}
 	config.DBName = name
 	config.ParseTime = true
-	pool, err := database.OpenDB(config.FormatDSN())
+	pool, err := database.OpenDB(config.FormatDSN(), database.Pool{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestNotificationMySQLIntegration(t *testing.T) {
 	}
 
 	// An unavailable database is a temporary problem, not an invalid event.
-	closed, err := database.OpenDB(databases.dsn)
+	closed, err := database.OpenDB(databases.dsn, database.Pool{})
 	if err != nil {
 		t.Fatal(err)
 	}

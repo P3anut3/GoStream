@@ -67,6 +67,21 @@ func (cfg Config) Validate() error {
 		return errors.New("请配置 GOSTREAM_DSN")
 	}
 
+	// 连接池：最大连接数和两个时长写 0 表示不限。空闲连接至少留 1 个（database/sql 里设 0 是一个都不留），
+	// 也不能比最大连接数多（多了 database/sql 会悄悄改小，配置就和实际不一样了）。
+	if cfg.Database.MaxOpenConns < 0 {
+		return errors.New("数据库最大连接数（GOSTREAM_DB_MAX_OPEN_CONNS）不能小于 0，0 表示不限")
+	}
+	if cfg.Database.MaxIdleConns < 1 {
+		return errors.New("数据库空闲连接数（GOSTREAM_DB_MAX_IDLE_CONNS）至少为 1")
+	}
+	if cfg.Database.MaxOpenConns > 0 && cfg.Database.MaxIdleConns > cfg.Database.MaxOpenConns {
+		return errors.New("数据库空闲连接数（GOSTREAM_DB_MAX_IDLE_CONNS）不能比最大连接数多")
+	}
+	if cfg.Database.ConnMaxLifetime < 0 || cfg.Database.ConnMaxIdleTime < 0 {
+		return errors.New("数据库连接的最长使用时间和最长空闲时间不能小于 0，0 表示不限")
+	}
+
 	if len(cfg.Auth.JWTSecret) < 32 ||
 		strings.TrimSpace(cfg.Auth.JWTSecret) == "" {
 		return errors.New("JWT_SECRET 至少需要 32 字节且不能全为空白")

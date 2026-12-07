@@ -1,0 +1,70 @@
+package database
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"gostream/internal/testutil/mysqltest"
+)
+
+// TestOpenDBSetsThePoolBeforeTheFirstQuery runs against the disposable MySQL server: the pool that
+// comes back already has the limits, and the connection of the ping is kept for the next query.
+func TestOpenDBSetsThePoolBeforeTheFirstQuery(t *testing.T) {
+	db, err := OpenDB(mysqltest.ServerDSN(t), Pool{MaxOpen: 3, MaxIdle: 2, MaxLifetime: time.Hour, MaxIdleTime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if s := db.Stats(); s.MaxOpenConnections != 3 || s.OpenConnections != 1 || s.Idle != 1 {
+		t.Fatalf("the ping's connection stays idle in a pool limited to 3: %+v", s)
+	}
+	ctx := context.Background()
+	held := make([]func() error, 0, 3)
+	for range 3 {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.PingContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, conn.Close)
+	}
+	waiting, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := db.Conn(waiting); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a fourth connection waits at the limit of 3: %v", err)
+	}
+	for _, release := range held {
+		release()
+	}
+	if s := db.Stats(); s.OpenConnections != 2 || s.Idle != 2 || s.MaxIdleClosed != 1 || s.WaitCount != 1 {
+		t.Fatalf("two of the three stay for the next queries, one is closed: %+v", s)
+	}
+	var one int
+	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("the pool still answers: %d, %v", one, err)
+	}
+}
+
+// OpenGORM hands its pool to OpenDB: the GORM handle sits on a pool with the same limits.
+func TestOpenGORMUsesThePool(t *testing.T) {
+	db, err := OpenGORM(mysqltest.ServerDSN(t), Pool{MaxOpen: 4, MaxIdle: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	if s := sqlDB.Stats(); s.MaxOpenConnections != 4 {
+		t.Fatalf("GORM's pool is limited to 4: %+v", s)
+	}
+	var one int
+	if err := db.Raw("SELECT 1").Scan(&one).Error; err != nil || one != 1 {
+		t.Fatalf("GORM answers through it: %d, %v", one, err)
+	}
+}

@@ -186,7 +186,7 @@ func TestWorkerTurnsEventsIntoNotifications(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(writer) })
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	admin, err := database.OpenDB(dsn)
+	admin, err := database.OpenDB(dsn, database.Pool{})
 	if err != nil {
 		t.Fatal("cannot connect to the disposable MySQL server")
 	}
@@ -209,7 +209,7 @@ func TestWorkerTurnsEventsIntoNotifications(t *testing.T) {
 	dbConfig.DBName = name
 	dbConfig.ParseTime = true
 	workerDSN := dbConfig.FormatDSN()
-	pool, err := database.OpenDB(workerDSN)
+	pool, err := database.OpenDB(workerDSN, database.Pool{})
 	if err != nil {
 		t.Fatal(err)
 	}

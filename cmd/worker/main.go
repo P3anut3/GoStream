@@ -47,10 +47,14 @@ func main() {
 	}
 }
 
+// workerPool 是 worker 的数据库连接池。投递员和消费者都是一批一批地处理，同时用不了几个连接；
+// 上限 10 个，和 API 的 50 个加起来也远低于 MySQL 默认的 151 个。用完的连接都留着，3 分钟换一次，空闲 1 分钟就关。
+var workerPool = database.Pool{MaxOpen: 10, MaxIdle: 10, MaxLifetime: 3 * time.Minute, MaxIdleTime: time.Minute}
+
 // run 连接数据库，然后同时运行投递员和消费者，直到 ctx 被取消、两个都停下来。
 // tune 让测试可以缩短等待时间，正式运行时为 nil。
 func run(ctx context.Context, cfg config.WorkerConfig, tune func(*outbox.Relay, *mq.Consumer)) error {
-	db, err := database.OpenGORM(cfg.DSN)
+	db, err := database.OpenGORM(cfg.DSN, workerPool)
 	if err != nil {
 		return errors.New("连接数据库失败，请检查配置和 MySQL 服务")
 	}

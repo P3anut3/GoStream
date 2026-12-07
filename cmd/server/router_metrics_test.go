@@ -29,7 +29,7 @@ func scrape(registry *prometheus.Registry) string {
 // /metrics nor pprof: those are on the debug port only.
 func TestRouterCountsRequestsAndKeepsTheDebugRoutesOff(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	metrics := newAppMetrics(registry)
+	metrics := newAppMetrics(registry, nil)
 	router := newRouter(nil, []byte("router-metrics-test-secret-at-least-32b"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, metrics)
 	logger := slog.Default()
 	want := []gin.HandlerFunc{observe.RequestID(), observe.AccessLog(logger), observe.Metrics(metrics.http), observe.Recovery(logger)}
@@ -77,7 +77,7 @@ func TestRouterCountsRequestsAndKeepsTheDebugRoutesOff(t *testing.T) {
 // result added on one side and not the other shows up here.
 func TestTimelineMetricsCoverEveryReadResult(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	newAppMetrics(registry)
+	newAppMetrics(registry, nil)
 	families, err := registry.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +115,7 @@ func TestRouterRecordsTheTimelineMetrics(t *testing.T) {
 	redisClient := newRedisClient(redisServer.Addr(), "")
 	defer redisClient.Close()
 	registry := prometheus.NewRegistry()
-	router := newRouter(database.WrapSQL(pool), []byte("router-metrics-test-secret-at-least-32b"), newTestFeedCursor(t), newTestStorage(t), redisClient, false, nil, newAppMetrics(registry))
+	router := newRouter(database.WrapSQL(pool), []byte("router-metrics-test-secret-at-least-32b"), newTestFeedCursor(t), newTestStorage(t), redisClient, false, nil, newAppMetrics(registry, nil))
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest("GET", "/feed?limit=2", nil))
 	if response.Code != 500 {

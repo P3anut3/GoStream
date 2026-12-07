@@ -3,13 +3,16 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func validConfigFixture() Config {
+	database := defaultDatabase()
+	database.DSN = "test-user:config-private-marker@tcp(127.0.0.1:13306)/config_test"
 	return Config{
 		HTTP:     HTTPConfig{Addr: "127.0.0.1:8080"},
 		Storage:  StorageConfig{VideoDir: "test-media/videos", CoverDir: "test-media/covers", ChunkDir: "test-media/chunks"},
-		Database: DatabaseConfig{DSN: "test-user:config-private-marker@tcp(127.0.0.1:13306)/config_test"},
+		Database: database,
 		Auth:     AuthConfig{JWTSecret: strings.Repeat("j", 32), FeedCursorSecret: strings.Repeat("f", 32)},
 	}
 }
@@ -47,6 +50,17 @@ func TestValidateConfig(t *testing.T) {
 		{"容器内Redis地址", func(c *Config) { c.Redis = RedisConfig{Addr: "redis:6379", Password: "private-marker"} }, ""},
 		{"Redis缺少端口", func(c *Config) { c.Redis.Addr = "private-marker" }, "Redis 地址"},
 		{"Redis端口超限", func(c *Config) { c.Redis.Addr = "redis:65536" }, "Redis 端口"},
+		{"不限最大连接数", func(c *Config) { c.Database.MaxOpenConns = 0 }, ""},
+		{"不限最大连接数时空闲可以很多", func(c *Config) { c.Database.MaxOpenConns, c.Database.MaxIdleConns = 0, 500 }, ""},
+		{"空闲连接数等于最大连接数", func(c *Config) { c.Database.MaxOpenConns, c.Database.MaxIdleConns = 10, 10 }, ""},
+		{"只留一个空闲连接", func(c *Config) { c.Database.MaxIdleConns = 1 }, ""},
+		{"两个时长都不限", func(c *Config) { c.Database.ConnMaxLifetime, c.Database.ConnMaxIdleTime = 0, 0 }, ""},
+		{"负数最大连接数", func(c *Config) { c.Database.MaxOpenConns = -1 }, "GOSTREAM_DB_MAX_OPEN_CONNS"},
+		{"不留空闲连接", func(c *Config) { c.Database.MaxIdleConns = 0 }, "GOSTREAM_DB_MAX_IDLE_CONNS"},
+		{"负数空闲连接数", func(c *Config) { c.Database.MaxIdleConns = -2 }, "GOSTREAM_DB_MAX_IDLE_CONNS"},
+		{"空闲连接比最大连接数多", func(c *Config) { c.Database.MaxOpenConns, c.Database.MaxIdleConns = 10, 11 }, "不能比最大连接数多"},
+		{"负数最长使用时间", func(c *Config) { c.Database.ConnMaxLifetime = -time.Nanosecond }, "最长使用时间"},
+		{"负数最长空闲时间", func(c *Config) { c.Database.ConnMaxIdleTime = -time.Second }, "最长空闲时间"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validConfigFixture()
@@ -86,6 +100,15 @@ func TestLoadValidatesFinalEnvironmentValues(t *testing.T) {
 		{"短JWT密钥", "JWT_SECRET", "private-marker"},
 		{"短游标签名密钥", "GOSTREAM_FEED_CURSOR_SECRET", "private-marker"},
 		{"无效Redis地址", "GOSTREAM_REDIS_ADDR", "private-marker"},
+		{"最大连接数不是整数", "GOSTREAM_DB_MAX_OPEN_CONNS", "private-marker"},
+		{"空的最大连接数", "GOSTREAM_DB_MAX_OPEN_CONNS", ""},
+		{"负数最大连接数", "GOSTREAM_DB_MAX_OPEN_CONNS", "-1"},
+		{"空闲连接数为0", "GOSTREAM_DB_MAX_IDLE_CONNS", "0"},
+		{"空闲连接数是小数", "GOSTREAM_DB_MAX_IDLE_CONNS", "2.5"},
+		{"空闲连接比默认上限多", "GOSTREAM_DB_MAX_IDLE_CONNS", "51"},
+		{"使用时长没写单位", "GOSTREAM_DB_CONN_MAX_LIFETIME", "180"},
+		{"负数使用时长", "GOSTREAM_DB_CONN_MAX_LIFETIME", "-3m"},
+		{"空闲时长写错", "GOSTREAM_DB_CONN_MAX_IDLE_TIME", "private-marker"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validConfigFixture()

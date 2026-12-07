@@ -236,6 +236,17 @@ func counterValues(samples []promSample, name, key string) map[string]float64 {
 	return values
 }
 
+// metricSum adds up every series of metric name, and says whether there was any.
+func metricSum(samples []promSample, name string) (float64, bool) {
+	sum, found := 0.0, false
+	for _, s := range samples {
+		if s.name == name {
+			sum, found = sum+s.value, true
+		}
+	}
+	return sum, found
+}
+
 // subtract returns after minus before for every key of after.
 func subtract(after, before map[string]float64) map[string]float64 {
 	d := make(map[string]float64, len(after))

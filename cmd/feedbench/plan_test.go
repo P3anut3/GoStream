@@ -23,9 +23,11 @@ const timelineIDsKey = "gostream:feed:latest:v1:ids"
 
 // fakeAPI stands in for an API. GET /feed answers 200; with Redis it behaves like the timeline: a
 // missing key is a rebuild (which puts the key back), a present one a hit. GET /metrics serves the
-// counts in the text format, like the real /metrics.
+// counts in the text format, like the real /metrics; with pool also its connection pool's, as if
+// every request closed one connection and waited twice, 3 ms each time, and every rebuild outlived one.
 type fakeAPI struct {
 	redis    *miniredis.Miniredis // nil: the API without Redis
+	pool     bool                 // false: an image from before the go_sql_ metrics
 	mu       sync.Mutex
 	requests int
 	reads    map[string]int
@@ -61,6 +63,14 @@ func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "gostream_feed_timeline_rebuilds_total{result=\"ok\"} %d\n", a.rebuilds)
 			fmt.Fprintf(w, "gostream_feed_timeline_rebuilds_total{result=\"error\"} 0\n")
 		}
+		if a.pool {
+			fmt.Fprintf(w, "go_sql_max_open_connections{db_name=\"gostream\"} 50\n")
+			fmt.Fprintf(w, "go_sql_max_idle_closed_total{db_name=\"gostream\"} %d\n", a.requests)
+			fmt.Fprintf(w, "go_sql_max_idle_time_closed_total{db_name=\"gostream\"} 0\n")
+			fmt.Fprintf(w, "go_sql_max_lifetime_closed_total{db_name=\"gostream\"} %d\n", a.rebuilds)
+			fmt.Fprintf(w, "go_sql_wait_count_total{db_name=\"gostream\"} %d\n", 2*a.requests)
+			fmt.Fprintf(w, "go_sql_wait_duration_seconds_total{db_name=\"gostream\"} %g\n", 0.006*float64(a.requests))
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -70,7 +80,7 @@ func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func runFakePlan(t *testing.T) (config, []result, string) {
 	t.Helper()
 	redisServer := miniredis.RunT(t)
-	cached := httptest.NewServer(&fakeAPI{redis: redisServer, reads: map[string]int{}})
+	cached := httptest.NewServer(&fakeAPI{redis: redisServer, pool: true, reads: map[string]int{}})
 	t.Cleanup(cached.Close)
 	direct := httptest.NewServer(&fakeAPI{reads: map[string]int{}})
 	t.Cleanup(direct.Close)
@@ -114,6 +124,14 @@ func TestRunPlanMeasuresEveryScenario(t *testing.T) {
 			t.Fatalf("%s round %d: the client sent %d requests, the server counted %v", r.scenario, r.round, r.summary.count, r.server.total())
 		}
 		reads := func(result string) float64 { return r.reads[result] }
+		// The API with Redis exports its pool, the one without plays an older image that does not.
+		if withPool := r.scenario != scenarioNoCache && r.scenario != scenarioThroughputNoCache; r.hasPool != withPool {
+			t.Fatalf("%s: pool statistics only from the API that has them: %+v", r.scenario, r)
+		}
+		if n := float64(r.summary.count); r.hasPool && (r.poolMaxOpen != 50 || r.pool[poolIdleClosed] != n || r.pool[poolWaits] != 2*n ||
+			math.Abs(r.pool[poolWaitSeconds]-0.006*n) > 1e-9 || r.pool[poolLifetimeClose] != total(r.rebuilds) || r.pool[poolIdleTimeClose] != 0) {
+			t.Fatalf("%s round %d: the round's increase of every pool counter: %v (limit %v)", r.scenario, r.round, r.pool, r.poolMaxOpen)
+		}
 		switch r.scenario {
 		case scenarioNoCache:
 			if r.summary.count != 20 || len(r.reads) != 0 {
@@ -162,6 +180,18 @@ func TestWriteReportShowsEveryScenario(t *testing.T) {
 	// Without MySQL there is no statement table, and the server's estimate comes from the buckets.
 	if strings.Contains(report, "## 数据库") || !strings.Contains(report, "| 1.75 |") {
 		t.Fatalf("no SQL sections without MySQL, and the server's p50 of 1.75 ms:\n%s", report)
+	}
+	// The pool table has the API with Redis only: per round the hit closed 20 and waited 40 times,
+	// 3 ms on average; every miss also outlived one connection.
+	_, pool, _ := strings.Cut(report, "## API 的连接池")
+	pool, _, _ = strings.Cut(pool, "## 每一轮")
+	for _, want := range []string{"| 缓存命中（api） | 50 | 20 | 0 | 0 | 40 | 3.00 |", "| 缓存未命中 | 50 | 5 | 0 | 5 | 10 | 3.00 |", "| 并发冷启动 | 50 | 18 | 0 | 3 | 36 | 3.00 |"} {
+		if !strings.Contains(pool, want) {
+			t.Fatalf("the pool table must contain %q:\n%s", want, pool)
+		}
+	}
+	if strings.Contains(pool, "api-nocache") {
+		t.Fatalf("the API without pool metrics has no row:\n%s", pool)
 	}
 }
 
@@ -233,6 +263,13 @@ func TestReportFormatting(t *testing.T) {
 	}
 	if !math.IsNaN(queriesPerRequest(result{summary: summary{count: 2}})) {
 		t.Fatal("without MySQL there is no count")
+	}
+	// An image without the pool metrics has no pool numbers, and a round without waits no wait time.
+	if !math.IsNaN(poolCount(poolWaits)(result{})) || !math.IsNaN(poolWaitMS(result{hasPool: true, pool: map[string]float64{}})) {
+		t.Fatal("no pool metrics, no numbers; no waits, no average wait")
+	}
+	if got := poolWaitMS(result{hasPool: true, pool: map[string]float64{poolWaits: 4, poolWaitSeconds: 0.002}}); math.Abs(got-0.5) > 1e-9 {
+		t.Fatalf("4 waits in 2 ms are 0.5 ms each, got %v", got)
 	}
 	if !slices.Equal(slices.Sorted(maps.Keys(scenarioNames)), []string{scenarioBurst, scenarioHit, scenarioMiss, scenarioNoCache, scenarioThroughputHit, scenarioThroughputNoCache}) {
 		t.Fatal("every scenario needs a name in the report")

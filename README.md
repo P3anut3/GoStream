@@ -127,6 +127,8 @@ GOSTREAM_FEED_CURSOR_SECRET=REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_B
 
 可选：`GOSTREAM_DEBUG_ADDR` 打开 API 的调试端口（`/metrics` 和 `/debug/pprof`），本机用 `127.0.0.1:6060`；不设置就不开。它会暴露进程内部的情况，只能监听在本机或受信任的网络上。格式不对、端口和 HTTP 端口相同或端口被占用时启动失败。Compose 里已经打开，只映射到宿主机的 `127.0.0.1:16060`。用法见“指标与 pprof（M6 第三步）”。
 
+可选：数据库连接池的四个参数，不设置时用 `config.yaml` 的 `database` 一节（最多 50 个连接、留 50 个空闲、3 分钟换新、空闲 1 分钟关闭）：`GOSTREAM_DB_MAX_OPEN_CONNS`（0 表示不限）、`GOSTREAM_DB_MAX_IDLE_CONNS`（至少 1，不能比上一项多）、`GOSTREAM_DB_CONN_MAX_LIFETIME` 和 `GOSTREAM_DB_CONN_MAX_IDLE_TIME`（时长，比如 `3m`、`90s`，0 表示不限）。写错时启动失败。API 和清理命令都读；worker 用自己固定的小连接池。为什么要设见“数据库连接池（M6 第四步的后续）”。
+
 将数据库密码和 JWT 密钥占位符替换成自己的配置。JWT 密钥应使用密码学随机源生成，例如在 PowerShell 中执行以下命令，将输出粘贴到 `JWT_SECRET`：
 
 ```powershell
@@ -150,9 +152,14 @@ storage:
   video_dir: "uploads/videos"
   cover_dir: "uploads/covers"
   chunk_dir: "uploads/chunks"
+database:
+  max_open_conns: 50
+  max_idle_conns: 50
+  conn_max_lifetime: 3m
+  conn_max_idle_time: 1m
 ```
 
-`GOSTREAM_HTTP_ADDR`、`GOSTREAM_DEBUG_ADDR`、`GOSTREAM_VIDEO_DIR`、`GOSTREAM_COVER_DIR`、`GOSTREAM_CHUNK_DIR` 可覆盖上述对应项，也可写入本地 `.env`。最终配置在创建数据库连接前校验，三个目录都不能为空；密码和签名密钥只从环境变量读取。更换媒体目录不会自动迁移已有文件，HTTP 访问前缀仍为 `/media/videos`、`/media/covers`；分片目录只存还没合并的分片，没有对外访问的路由。合并好的视频从分片目录改名移进视频目录，所以这两个目录要在同一个文件系统上（Compose 里它们在同一个卷）。
+`GOSTREAM_HTTP_ADDR`、`GOSTREAM_DEBUG_ADDR`、`GOSTREAM_VIDEO_DIR`、`GOSTREAM_COVER_DIR`、`GOSTREAM_CHUNK_DIR` 和四个 `GOSTREAM_DB_*` 可覆盖上述对应项，也可写入本地 `.env`。`database` 一节没写的项用代码里相同的默认值，旧的配置文件照样能用。最终配置在创建数据库连接前校验，三个目录都不能为空；密码和签名密钥只从环境变量读取。更换媒体目录不会自动迁移已有文件，HTTP 访问前缀仍为 `/media/videos`、`/media/covers`；分片目录只存还没合并的分片，没有对外访问的路由。合并好的视频从分片目录改名移进视频目录，所以这两个目录要在同一个文件系统上（Compose 里它们在同一个卷）。
 
 ### 3. 下载依赖并运行
 
@@ -319,7 +326,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 删除权限集成测试 `TestDeleteIntegration` 在进程内构造 HTTP 请求，连接一次性 MySQL 上它自己的库，创建两个临时账号和测试视频。联调场景覆盖评论删除及评论作者/视频作者区分、评论分页、空数组及视频隔离、发表评论、字符边界、身份防伪和评论级联清理、取消点赞及双账号、双视频隔离、点赞及联合主键去重、删除视频级联清理点赞、双账号个人列表隔离、公共列表、封面上传及类型记录、默认及本人封面发布、封面归属和地址校验、发布权限、本站路径校验、文件类型限制，以及缺少/无效 token、非法/零 ID、他人不能删除、越权尝试后记录保留、作者删除、删除后查询和重复删除。本人上传及发布也在准备测试数据时验证；数据库查询失败通过独立测试模拟。
 
-关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查、整条 Gin + GORM 链路，以及测量程序 feedbench 的造数据和语句统计，这些 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
+关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查、整条 Gin + GORM 链路、打开连接池时设好参数（`internal/database`），以及测量程序 feedbench 的造数据和语句统计，这些 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
 
 当前环境可能打印 Sonic 不支持该 Go 版本并回退到 `encoding/json` 的警告；已观察到现有测试可通过，不表示已完成依赖兼容性验证。
 
@@ -365,7 +372,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 ## 下一阶段
 
-M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），第四步 Feed 首页缓存测量已完成（时间线指标、压测程序和一次性环境里的测量脚本，实测命中、未命中、并发冷启动和吞吐，见“Feed 首页缓存测量（M6 第四步）”），之后是故障演练和交付材料；按主线分阶段实现，见项目计划。CI 在每次 push 和 PR 时由 GitHub Actions 运行，包括一次性 MySQL 和 RabbitMQ 上的集成测试；容器和 Compose 验收只在 main 和手动触发时运行（见“测试与验证范围”）。
+M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），第四步 Feed 首页缓存测量已完成（时间线指标、压测程序和一次性环境里的测量脚本，实测命中、未命中、并发冷启动和吞吐，见“Feed 首页缓存测量（M6 第四步）”），测量发现的连接池问题已经修好（见“数据库连接池（M6 第四步的后续）”），之后是故障演练和交付材料；按主线分阶段实现，见项目计划。CI 在每次 push 和 PR 时由 GitHub Actions 运行，包括一次性 MySQL 和 RabbitMQ 上的集成测试；容器和 Compose 验收只在 main 和手动触发时运行（见“测试与验证范围”）。
 
 ### 上传表迁移
 
@@ -841,7 +848,7 @@ bash scripts/feed-benchmark.sh
 ```
 
 - 结果（单机 Docker Desktop，16 个 CPU；每秒 200 个请求时的 p50，单位毫秒）：不开缓存 2.55，缓存命中 2.42（MySQL 查询从 3 条变 2 条），缓存未命中 5.98；50 个请求同时未命中只重建 1 次，p50 12.8。32 个并发的闭环吞吐：不开缓存每秒成功 2970 个，缓存命中 3676 个。缓存只替掉了“按时间排序取最新”这一条查询，作者名和点赞数每次还查 MySQL，所以收益有限。
-- 发现的问题，这一步只记录、没有修：
+- 发现的问题，这一步只记录、没有修（第一个已在下一节修掉）：
   - 32 个并发时 2.3%～2.6% 的请求返回 500。`database/sql` 默认只留 2 个空闲连接，每个请求平均新建 0.56～0.67 个 MySQL 连接（每秒约 2000 个）；关掉的连接在 API 这边的 TIME_WAIT 里占着本地端口 60 秒，每轮 17～20 秒后 28232 个端口全被占满，再连 MySQL 就是 `cannot assign requested address`，健康检查也失败过一次。MySQL 本身没到上限（最多 53 个连接）。修法是设置连接池参数（`SetMaxIdleConns`、`SetMaxOpenConns`、`SetConnMaxLifetime`），再用同一个脚本重测。
   - 每条带参数的查询是 Prepare、Execute、Close 三次往返；DSN 加 `interpolateParams=true` 可以变成一次。
   - 耗时直方图的桶在 1～10 毫秒之间太粗：命中和不开缓存的服务端 p50 估出来都是 1.75 毫秒，看不出差别；这一步的结论都用客户端的精确分位数。
@@ -851,3 +858,36 @@ bash scripts/feed-benchmark.sh
 已知限制：单机测量，压测程序和服务抢同一批 CPU，容器之间没有真实网络的延迟；数据量小，全在 MySQL 的内存里；只测了游客的首页第一页，没测登录用户、翻页和关注流；吞吐受连接池问题拖累，不是接口的上限；服务端分位数是按桶估算的；脚本要 bash（Windows 上用 Git Bash）、Docker 和 Go。
 
 默认测试覆盖：时间线指标——命中、重建后读到、超出窗口、重建后仍不完整、读 Redis 出错、重建查询出错、重建写入出错这 7 种情况各记对读取结果和重建结果；20 个请求同时未命中时记 20 次 `rebuilt`、1 次重建；关注流和不配时间线时什么也不记；计数器从 0 开始、按结果计数、名字符合 promlint 的规范。路由测试用真实的 `newRouter`：`/metrics` 里有全部四种读取结果和两种重建结果；Redis 正常、MySQL 连接池已关闭时，一次 `/feed` 记 1 次 `error` 读取和 1 次失败的重建。feedbench——最近秩分位数，失败不进延迟、按内容归类（去掉 URL 和客户端端口，截到 100 个字符）；开环按时刻表发、等待算进延迟，闭环、顺序发和同时放出；解析 Prometheus 文本格式（转义、坏行），直方图相减和按桶估算；假 API 加 miniredis 跑完整计划：场景轮流执行、客户端和服务端计数一致、各场景的时间线计数、报告的各个表、失败表、只算成功的吞吐、每轮的起止时间；一次性 MySQL 上造数据（拒绝非空库，造出来的账号都不能登录），一条带参数的查询是 Prepare、Execute、Close 各一次，每个新连接一条 SET NAMES，只统计这一轮。变异测试：改错 56 处（service.go 的读取结果和重建计数 9 处、计数器 5 处、main.go 的装配 2 处、feedbench 的统计和发请求 8 处、读 `/metrics` 6 处、场景计划和语句统计 12 处、失败归类和成功吞吐 14 处），全部被抓住。验证：Windows 全量（一次性 MySQL 和 RabbitMQ）408 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）410 个通过、2 个跳过、没有数据竞争；镜像 2c4d3fc29372；隔离 Compose 真实浏览器验收通过；gostream-dev 只重建 api 和 worker：时间线计数从 0 开始，一次 `GET /feed` 记 1 次 `rebuilt` 和 1 次成功的重建，19080 上 `/metrics` 仍是 404。
+
+### 数据库连接池（M6 第四步的后续）
+
+第四步的测量发现：`database/sql` 默认只留 2 个空闲连接，32 个并发时每个请求平均新建 0.6 个 MySQL 连接，关掉的连接在 TIME_WAIT 里把 API 容器的 28232 个本地端口占满，2.3%～2.6% 的请求返回 500。这一步给连接池设好参数，再用同一个脚本前后对比。没有数据库迁移，接口和页面都不变。
+
+- `internal/database`（用户编写）：`Pool` 有四个参数，`MaxOpen`（最多同时打开，到了上限的请求排队）、`MaxIdle`（用完还回来时最多留几个空闲的）、`MaxLifetime`（一个连接最多用多久）、`MaxIdleTime`（最多空闲多久）。`OpenDB(dsn, pool)` 在第一次 Ping 之前把它们设到连接池上，`OpenGORM(dsn, pool)` 传下去。零值表示这一项沿用 `database/sql` 的默认值，所以 `Pool{}` 和原来完全一样；这也避开了 `SetMaxIdleConns(0)` 的坑，它的意思是一个空闲连接都不留。
+- 配置：`config.yaml` 的 `database` 一节，默认最多 50 个连接、留 50 个空闲、3 分钟换新、空闲 1 分钟关闭；四个 `GOSTREAM_DB_*` 环境变量覆盖（见“配置本地环境”）。空闲数和上限一样，是驱动 go-sql-driver/mysql 的 README 建议的，小了连接就会频繁开关；最长使用时间按它的建议取小于 5 分钟。上限 50 是为 MySQL 默认的 151 个连接留余量：API 50 个、worker 固定 10 个，部署两个 API 也够。YAML 里没写的项用代码里相同的默认值，旧配置文件照样能用；DSN 有密码，仍只从 `GOSTREAM_DSN` 读。
+- 连接池指标：API 用 client_golang 自带的 `collectors.NewDBStatsCollector` 在调试端口的 `/metrics` 上导出 `go_sql_*{db_name="gostream"}`：打开、使用中、空闲的连接数，排队等连接的次数和总时间，以及因为空闲已满、空闲太久、用够时长而关掉的连接数。feedbench 的报告据此多了一张“API 的连接池”表。
+- 测量脚本：`compose.bench.yaml` 把四个 `GOSTREAM_DB_*` 透传给两个 API（运行脚本的 shell 里设了才传），报告开头写明这次用的设置。
+
+前后对比：同一个镜像（74fd5103054e）连着测两次，第一次用环境变量把参数设回 `database/sql` 的默认值，第二次用新的默认值。
+
+| 项目 | 旧设置 | 新默认值 |
+| --- | --- | --- |
+| 32 并发吞吐，不开缓存 / 缓存命中（成功的请求/秒） | 2983 / 3748 | 7290 / 8521 |
+| 32 并发的失败占比 | 6.89% / 5.55% | 0 / 0 |
+| 32 并发 p99（毫秒） | 27.2 / 21.6 | 11.1 / 9.50 |
+| 每轮因空闲已满关掉的连接（32 并发） | 约 4.1 万 / 4.2 万 | 0 / 0 |
+| 50 个请求同时未命中，p50（毫秒） | 12.7 | 9.66 |
+| TIME_WAIT 最多（api / api-nocache） | 28242 / 28246 | 56 / 40 |
+| 整次测量 MySQL 收到的新连接 | 252617 | 322 |
+
+每秒 200 个请求的场景基本不变（两种设置下本来都不新建连接）。代价是连接一直开着：MySQL 那边同时连着的最多从 53 个变成 84 个（两个 API 一起开着）。修好以后缓存的作用也看得更清楚了：32 个并发时命中比不开缓存每秒多成功 17%。完整数字和解读见 [Feed 首页缓存测量](docs/learning/14_feed_cache_benchmark.md) 第 10 节。
+
+```bash
+GOSTREAM_DB_MAX_OPEN_CONNS=0 GOSTREAM_DB_MAX_IDLE_CONNS=2 GOSTREAM_DB_CONN_MAX_LIFETIME=0 GOSTREAM_DB_CONN_MAX_IDLE_TIME=0 bash scripts/feed-benchmark.sh
+```
+
+上面这条用旧设置测；不带这些变量就是新默认值。
+
+已知限制：上限是按“一个 MySQL、最多两个 API”估的，API 副本再多就要调小上限或调大 MySQL 的 `max_connections`；到了上限，请求要排队等别人还回连接，`/readyz` 的 Ping 也一样（最多等 1 秒，超时返回 503），这次的测量没有压到上限（等连接 0 次）；worker 的连接池是写死的，不能配置；`interpolateParams=true` 和直方图的细桶还没做，放到下一小步，各自单独测。
+
+默认测试覆盖：连接池（假的连接器加 `testing/synctest` 的假时间，不用 MySQL）——零值和负数沿用默认值（还回 4 个留 2 个）；上限 4、空闲 3 时还回 4 个留 3 个，再借 3 个不新建；上限 2 时第三个请求排队、等到超时；用够时长的连接还回来就关掉；空闲 1 分钟以上的连接被关掉，半分钟的不动；不设两个时长时放一个小时也不关；连不上 MySQL 时 `OpenDB` 返回错误。一次性 MySQL 上：`OpenDB` 返回的池子已经有上限，Ping 用的连接留着，第四个连接要排队；`OpenGORM` 用的是同一个上限。配置——没有 `database` 一节时用默认值；YAML 少写的项保留默认值；环境变量覆盖 YAML（包括设回 `database/sql` 的默认值）；不是整数或时长的值启动失败，错误信息只说变量名、不带值；DSN 写进 YAML 被拒绝；仓库里的 `config.yaml` 和代码里的默认值一致；校验的各种边界（0 表示不限、空闲至少 1、不能比上限多、时长不能为负）。装配——配置的四项都传到 `database.Pool`（API 和清理命令各一份）；`/metrics` 里有九个 `go_sql_*` 指标且 `db_name` 是 `gostream`，没有数据库时一个都没有；worker 的连接池是 10、10、3 分钟、1 分钟。feedbench——多个序列相加、没有的指标认得出来；连接池计数每轮的增量、上限、平均每次等多久；旧镜像（没有这些指标）不出这张表的行。Compose 测试检查调试端口上的连接上限是 50。变异测试：改错 46 处（连接池 8 处、配置 20 处、三个程序的装配 7 处、feedbench 11 处），全部被抓住；参考实现、用户代码和合并后的代码各跑过一遍。验证：Windows 全量 428 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）430 个通过、2 个跳过、没有数据竞争；镜像 74fd5103054e；隔离 Compose 真实浏览器验收通过；gostream-dev 只重建 api 和 worker：连接上限 50、日志没有 ERROR。

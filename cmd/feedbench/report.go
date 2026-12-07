@@ -179,6 +179,24 @@ func total(values map[string]float64) float64 {
 	return sum
 }
 
+// poolCount is how much counter name of the API's connection pool grew during the round.
+func poolCount(name string) func(result) float64 {
+	return func(r result) float64 {
+		if !r.hasPool {
+			return math.NaN()
+		}
+		return r.pool[name]
+	}
+}
+
+// poolWaitMS is how long a wait for a connection took on average during the round; NaN without waits.
+func poolWaitMS(r result) float64 {
+	if !r.hasPool || r.pool[poolWaits] == 0 {
+		return math.NaN()
+	}
+	return r.pool[poolWaitSeconds] / r.pool[poolWaits] * 1000
+}
+
 func rebuildsPerRequest(r result) float64 {
 	if r.rebuilds == nil || r.summary.count == 0 {
 		return math.NaN()
@@ -354,6 +372,32 @@ func writeReport(w io.Writer, cfg config, env reportEnv, results []result) {
 				texts = []string{"没有"}
 			}
 			p("- %s：%s", scenarioLabel(r.scenario), strings.Join(texts, "；"))
+		}
+		p("")
+	}
+
+	if slices.ContainsFunc(results, func(r result) bool { return r.hasPool }) {
+		p("## API 的连接池")
+		p("")
+		p("API 自己的 database/sql 连接池在每一轮里的变化（/metrics 里 go_sql_* 前后相减），取各轮中位数。" +
+			"“空闲已满关掉”是用完还回来时空闲连接已经留满、只好关掉的连接，关掉一个，下次就要再新建一个；" +
+			"“等连接”是打开的连接已经到上限、请求排队等别人还回来的次数。")
+		p("")
+		p("| 场景 | 连接上限 | 空闲已满关掉/轮 | 空闲太久关掉/轮 | 用够时长关掉/轮 | 等连接/轮 | 平均每次等（毫秒） |")
+		p("| --- | --- | --- | --- | --- | --- | --- |")
+		for _, key := range scenarioOrder {
+			rs := groups[key]
+			if len(rs) == 0 || !rs[0].hasPool {
+				continue
+			}
+			limit := "不限"
+			if l := median(rs, func(r result) float64 { return r.poolMaxOpen }); l > 0 {
+				limit = formatNumber(l, 0)
+			}
+			p("| %s | %s | %s | %s | %s | %s | %s |", scenarioLabel(key), limit,
+				formatNumber(median(rs, poolCount(poolIdleClosed)), 0), formatNumber(median(rs, poolCount(poolIdleTimeClose)), 0),
+				formatNumber(median(rs, poolCount(poolLifetimeClose)), 0), formatNumber(median(rs, poolCount(poolWaits)), 0),
+				formatMS(median(rs, poolWaitMS)))
 		}
 		p("")
 	}

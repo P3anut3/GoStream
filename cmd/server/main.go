@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"gostream/internal/config"
@@ -29,6 +30,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
@@ -55,12 +57,12 @@ func main() {
 	if err != nil {
 		log.Fatal("初始化 Feed 游标失败")
 	}
-	db, err := database.OpenGORM(cfg.Database.DSN)
+	db, err := database.OpenGORM(cfg.Database.DSN, databasePool(cfg.Database))
 	if err != nil {
 		log.Fatal("连接数据库失败，请检查配置和 MySQL 服务")
 	}
-	pool, _ := db.DB()
-	defer pool.Close()
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
 	redisClient := openRedis(cfg.Redis)
 	if redisClient != nil {
 		defer redisClient.Close()
@@ -69,9 +71,9 @@ func main() {
 	defer stop()
 	hub := newHub(ctx, redisClient)
 	// 本进程的指标仓库：HTTP 指标由路由上的 Metrics 中间件记录，最新流时间线的指标由 Feed 服务记录，
-	// Go 运行时和进程的指标由仓库自己收集，都从调试端口的 /metrics 读出去。
+	// 连接池、Go 运行时和进程的指标由仓库自己收集，都从调试端口的 /metrics 读出去。
 	registry := observe.NewRegistry()
-	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, newAppMetrics(registry))
+	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, newAppMetrics(registry, sqlDB))
 	server := newServer(cfg.HTTP.Addr, router, hub)
 	debugServer, err := startDebugServer(cfg.Debug.Addr, observe.NewDebugHandler(registry))
 	if err != nil {
@@ -110,8 +112,19 @@ type appMetrics struct {
 // observe 的实现要满足 feed 定义的接口；写错方法名时在这里编译失败，而不是到运行时。
 var _ feed.TimelineMetrics = (*observe.TimelineMetrics)(nil)
 
-func newAppMetrics(reg prometheus.Registerer) *appMetrics {
+// newAppMetrics 在 reg 上建 HTTP 和最新流时间线的指标。db 不为 nil 时再加连接池的统计（go_sql_*，标签
+// db_name="gostream"）：打开、使用中、空闲的连接数，排队等连接的次数和时间，以及因为空闲已满、空闲太久、
+// 用够时长而关掉的连接数。
+func newAppMetrics(reg prometheus.Registerer, db *sql.DB) *appMetrics {
+	if db != nil {
+		reg.MustRegister(collectors.NewDBStatsCollector(db, "gostream"))
+	}
 	return &appMetrics{http: observe.NewHTTPMetrics(reg), timeline: observe.NewTimelineMetrics(reg)}
+}
+
+// databasePool 把配置里的连接池参数交给 database 包。
+func databasePool(cfg config.DatabaseConfig) database.Pool {
+	return database.Pool{MaxOpen: cfg.MaxOpenConns, MaxIdle: cfg.MaxIdleConns, MaxLifetime: cfg.ConnMaxLifetime, MaxIdleTime: cfg.ConnMaxIdleTime}
 }
 
 // startDebugServer 在 addr 上开调试端口（/metrics 和 /debug/pprof）；addr 为空表示不开，返回 nil。

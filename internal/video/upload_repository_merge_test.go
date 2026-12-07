@@ -71,7 +71,7 @@ func TestAddMergedVideoMySQLIntegration(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	admin, err := database.OpenDB(dsn)
+	admin, err := database.OpenDB(dsn, database.Pool{})
 	if err != nil {
 		t.Fatal("cannot connect to the disposable MySQL server")
 	}
@@ -92,7 +92,7 @@ func TestAddMergedVideoMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	config.DBName, config.ParseTime = name, true
-	pool, err := database.OpenDB(config.FormatDSN())
+	pool, err := database.OpenDB(config.FormatDSN(), database.Pool{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,10 +8,21 @@ services:
     healthcheck:
       test: ["CMD-SHELL", 'MYSQL_PWD="$${MYSQL_ROOT_PASSWORD}" mysql --protocol=tcp -h127.0.0.1 -uroot -e "SELECT 1 FROM $${MYSQL_DATABASE}.users LIMIT 0"']
 
+  # The pool settings of both APIs come from config.yaml, unless the shell that runs the benchmark
+  # sets these variables: a variable without a value is passed on only when it is set, so one run can
+  # measure other settings, such as database/sql's defaults.
+  api:
+    environment: &pool
+      GOSTREAM_DB_MAX_OPEN_CONNS:
+      GOSTREAM_DB_MAX_IDLE_CONNS:
+      GOSTREAM_DB_CONN_MAX_LIFETIME:
+      GOSTREAM_DB_CONN_MAX_IDLE_TIME:
+
   api-nocache:
     extends:
       file: compose.yaml
       service: api
     environment:
+      <<: *pool
       GOSTREAM_REDIS_ADDR: ""
     ports: !reset []

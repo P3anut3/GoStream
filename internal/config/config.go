@@ -1,11 +1,13 @@
 package config
 
+import "time"
+
 type Config struct {
 	HTTP     HTTPConfig     `yaml:"http"`
 	Debug    DebugConfig    `yaml:"debug"`
 	Storage  StorageConfig  `yaml:"storage"`
 	Redis    RedisConfig    `yaml:"redis"`
-	Database DatabaseConfig `yaml:"-"`
+	Database DatabaseConfig `yaml:"database"`
 	Auth     AuthConfig     `yaml:"-"`
 }
 
@@ -33,8 +35,20 @@ type RedisConfig struct {
 	Password string `yaml:"-"`
 }
 
+// DatabaseConfig 是 MySQL 的连接。DSN 里有密码，只从 GOSTREAM_DSN 读，不能写进 YAML；
+// 连接池的四个参数（见 database.Pool）写在 YAML 的 database 一节，可以用环境变量覆盖，都没写时用 defaultDatabase 的值。
 type DatabaseConfig struct {
-	DSN string
+	DSN             string        `yaml:"-"`
+	MaxOpenConns    int           `yaml:"max_open_conns"`     // 最多同时打开的连接，0 表示不限
+	MaxIdleConns    int           `yaml:"max_idle_conns"`     // 最多留几个空闲连接，至少 1
+	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime"`  // 一个连接最多用多久，0 表示不限
+	ConnMaxIdleTime time.Duration `yaml:"conn_max_idle_time"` // 一个连接最多空闲多久，0 表示不限
+}
+
+// defaultDatabase 是连接池的默认值，和 config.yaml 里写的相同（理由见那里的注释）。
+// YAML 里没有 database 一节或少写了某一项时用它，旧的配置文件因此照样能用。
+func defaultDatabase() DatabaseConfig {
+	return DatabaseConfig{MaxOpenConns: 50, MaxIdleConns: 50, ConnMaxLifetime: 3 * time.Minute, ConnMaxIdleTime: time.Minute}
 }
 
 type AuthConfig struct {

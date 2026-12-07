@@ -14,3 +14,18 @@ storage:
 # 为空表示不启用 Redis 缓存；Compose 中由 GOSTREAM_REDIS_ADDR 覆盖，密码只走 GOSTREAM_REDIS_PASSWORD。
 redis:
   addr: ""
+
+# MySQL 连接池（database/sql）。连接地址和密码只走 GOSTREAM_DSN，不写在这里。
+# 不设置时 database/sql 只留 2 个空闲连接，并发一高就不停地新建、关闭连接，关掉的连接在 TIME_WAIT 里占着
+# 本地端口，压测时 28232 个端口被占满、请求失败（docs/learning/14_feed_cache_benchmark.md 第 5 节）。
+# 四项都可以用环境变量覆盖：GOSTREAM_DB_MAX_OPEN_CONNS、GOSTREAM_DB_MAX_IDLE_CONNS、
+# GOSTREAM_DB_CONN_MAX_LIFETIME、GOSTREAM_DB_CONN_MAX_IDLE_TIME。改最大连接数时空闲连接数一起改，空闲的不能比上限多。
+database:
+  # 最多同时打开 50 个连接，满了的请求排队等；MySQL 默认一共只有 151 个，API、worker（10 个）和清理命令共用。0 表示不限。
+  max_open_conns: 50
+  # 和上限一样：用完还回来的连接都留着给下一个请求（驱动 go-sql-driver/mysql 的建议）。至少 1。
+  max_idle_conns: 50
+  # 一个连接最多用 3 分钟，赶在 MySQL 或中间的网络设备关掉它之前换新（驱动建议小于 5 分钟）。0 表示不限。
+  conn_max_lifetime: 3m
+  # 空闲超过 1 分钟就关掉，高峰过后连接数会降下来。0 表示不限。
+  conn_max_idle_time: 1m

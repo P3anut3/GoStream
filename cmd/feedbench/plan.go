@@ -19,7 +19,17 @@ const (
 	durationMetric = "gostream_http_request_duration_seconds"
 	readsMetric    = "gostream_feed_timeline_reads_total"
 	rebuildsMetric = "gostream_feed_timeline_rebuilds_total"
+	// The API's database/sql pool (client_golang's DBStats collector): its limit, then counters.
+	poolMaxOpen       = "go_sql_max_open_connections"
+	poolIdleClosed    = "go_sql_max_idle_closed_total"      // closed on return: the idle connections were full
+	poolIdleTimeClose = "go_sql_max_idle_time_closed_total" // closed after idling too long
+	poolLifetimeClose = "go_sql_max_lifetime_closed_total"  // closed after living too long
+	poolWaits         = "go_sql_wait_count_total"           // waited for a connection at the limit
+	poolWaitSeconds   = "go_sql_wait_duration_seconds_total"
 )
+
+// poolCounters are the pool counters whose increase over a round the report shows.
+var poolCounters = []string{poolIdleClosed, poolIdleTimeClose, poolLifetimeClose, poolWaits, poolWaitSeconds}
 
 // config is one benchmark run: the two APIs and their /metrics, the Redis that holds the timeline,
 // the root MySQL connection for the statement counts (nil skips them), and the load.
@@ -66,6 +76,10 @@ type result struct {
 	statements    []statementCount // what the APIs' MySQL user sent, by kind
 	texts         []textStatement  // which text statements those were
 	connections   int64            // connections the APIs' MySQL user opened
+	// hasPool is false when the API exports no go_sql_ metrics (an image from before they existed).
+	hasPool     bool
+	poolMaxOpen float64            // the limit of open connections after the round, 0 for none
+	pool        map[string]float64 // the increase of each of poolCounters during the round
 }
 
 type scenario struct {
@@ -189,6 +203,14 @@ func measure(ctx context.Context, cfg config, client *http.Client, sc scenario, 
 		r.server = findHistogram(after, durationMetric, route).since(findHistogram(before, durationMetric, route))
 		r.reads = subtract(counterValues(after, readsMetric, "result"), counterValues(before, readsMetric, "result"))
 		r.rebuilds = subtract(counterValues(after, rebuildsMetric, "result"), counterValues(before, rebuildsMetric, "result"))
+		if limit, ok := metricSum(after, poolMaxOpen); ok {
+			r.hasPool, r.poolMaxOpen, r.pool = true, limit, map[string]float64{}
+			for _, name := range poolCounters {
+				now, _ := metricSum(after, name)
+				then, _ := metricSum(before, name)
+				r.pool[name] = now - then
+			}
+		}
 	}
 	return r, nil
 }

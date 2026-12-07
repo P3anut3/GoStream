@@ -179,7 +179,7 @@ func openRuntime() (cleanupRuntime, error) {
 		return cleanupRuntime{}, errors.New("无法解析分片目录")
 	}
 
-	db, err := database.OpenGORM(cfg.Database.DSN)
+	db, err := database.OpenGORM(cfg.Database.DSN, databasePool(cfg.Database))
 	if err != nil {
 		return cleanupRuntime{}, errors.New(
 			"连接数据库失败，请检查配置和 MySQL 服务",
@@ -208,6 +208,11 @@ func openRuntime() (cleanupRuntime, error) {
 		pool.Close()
 	}
 	return runtime, nil
+}
+
+// databasePool 把配置里的连接池参数交给 database 包；清理命令一次只跑一条语句，用和 API 相同的配置就行。
+func databasePool(cfg config.DatabaseConfig) database.Pool {
+	return database.Pool{MaxOpen: cfg.MaxOpenConns, MaxIdle: cfg.MaxIdleConns, MaxLifetime: cfg.ConnMaxLifetime, MaxIdleTime: cfg.ConnMaxIdleTime}
 }
 
 // newRedisClient 连接 API 用的同一个 Redis，只用来读上传会话：超时短、失败不重试，

@@ -365,6 +365,11 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 			t.Fatalf("the debug port's /metrics must show %q", line)
 		}
 	}
+	// The API opened its pool with config.yaml's limit of 50 connections and exports its statistics.
+	if !strings.Contains(metricsText, "\ngo_sql_max_open_connections{db_name=\"gostream\"} 50\n") ||
+		!strings.Contains(metricsText, "\ngo_sql_max_idle_closed_total{db_name=\"gostream\"} ") {
+		t.Fatal("the debug port's /metrics must show the API's connection pool, limited to 50 by config.yaml")
+	}
 	if heap := request(debugBase, "GET", "/debug/pprof/heap", "", nil, "", 200, false); len(heap) < 2 || heap[0] != 0x1f || heap[1] != 0x8b {
 		t.Fatal("the debug port must serve a gzipped heap profile")
 	}

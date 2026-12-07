@@ -103,6 +103,16 @@ func TestHistogramSinceAndQuantile(t *testing.T) {
 	}
 }
 
+func TestMetricSumAddsEverySeries(t *testing.T) {
+	samples := parse(t, "go_sql_wait_count_total{db_name=\"a\"} 3\ngo_sql_wait_count_total{db_name=\"b\"} 4\ngo_sql_idle_connections{db_name=\"a\"} 9\n")
+	if sum, ok := metricSum(samples, "go_sql_wait_count_total"); !ok || sum != 7 {
+		t.Fatalf("3 + 4: %v %v", sum, ok)
+	}
+	if sum, ok := metricSum(samples, "go_sql_max_open_connections"); ok || sum != 0 {
+		t.Fatalf("a metric that is not there: %v %v", sum, ok)
+	}
+}
+
 func TestCounterValuesAndSubtract(t *testing.T) {
 	before := counterValues(parse(t, scrapedMetrics), readsMetric, "result")
 	if before["hit"] != 15 || before["rebuilt"] != 5 || len(before) != 2 {
