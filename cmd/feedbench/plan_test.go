@@ -264,6 +264,17 @@ func TestReportFormatting(t *testing.T) {
 	if !math.IsNaN(queriesPerRequest(result{summary: summary{count: 2}})) {
 		t.Fatal("without MySQL there is no count")
 	}
+	// A digest goes into a code span on one line: no backticks, at most 100 characters and an ellipsis.
+	if got := shortDigest("SELECT `id` FROM `videos` WHERE `id` > ?"); got != "SELECT id FROM videos WHERE id > ?" {
+		t.Fatalf("backticks removed: %q", got)
+	}
+	long := strings.Repeat("视", 120)
+	if got := shortDigest(long); got != strings.Repeat("视", 100)+"…" {
+		t.Fatalf("cut after 100 characters, not bytes: %q", got)
+	}
+	if got := shortDigest(strings.Repeat("a", 100)); got != strings.Repeat("a", 100) {
+		t.Fatalf("100 characters fit: %q", got)
+	}
 	// An image without the pool metrics has no pool numbers, and a round without waits no wait time.
 	if !math.IsNaN(poolCount(poolWaits)(result{})) || !math.IsNaN(poolWaitMS(result{hasPool: true, pool: map[string]float64{}})) {
 		t.Fatal("no pool metrics, no numbers; no waits, no average wait")

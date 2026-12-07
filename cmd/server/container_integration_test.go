@@ -107,7 +107,7 @@ func TestContainerAPIIntegration(t *testing.T) {
 	}
 	t.Log("waiting for isolated MySQL schema")
 	waitMySQL()
-	apiEnv := writeEnvironment("api.env", fmt.Sprintf("GOSTREAM_DSN=gostream_smoke:%s@tcp(mysql:3306)/gostream?charset=utf8mb4&parseTime=true&loc=Local\nJWT_SECRET=%s\nGOSTREAM_FEED_CURSOR_SECRET=%s\nGOSTREAM_VIDEO_DIR=/app/test-media/videos\nGOSTREAM_COVER_DIR=/app/test-media/covers\n", password, randomHex(), randomHex()))
+	apiEnv := writeEnvironment("api.env", fmt.Sprintf("GOSTREAM_DSN=gostream_smoke:%s@tcp(mysql:3306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=true\nJWT_SECRET=%s\nGOSTREAM_FEED_CURSOR_SECRET=%s\nGOSTREAM_VIDEO_DIR=/app/test-media/videos\nGOSTREAM_COVER_DIR=/app/test-media/covers\n", password, randomHex(), randomHex()))
 	docker("run", "--pull=never", "-d", "--name", apiName, "--label", "gostream.smoke="+name,
 		"--network", name, "--env-file", apiEnv, "--publish", "127.0.0.1::8080", apiImage)
 	t.Cleanup(func() { cleanup("rm", "-f", "-v", apiName) })

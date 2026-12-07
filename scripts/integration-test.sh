@@ -38,7 +38,8 @@ mysql_port=$(docker port "$mysql_name" 3306/tcp | head -1 | sed 's/.*://')
 amqp_port=$(docker port "$rabbit_name" 5672/tcp | head -1 | sed 's/.*://')
 echo "MySQL on 127.0.0.1:$mysql_port, RabbitMQ on 127.0.0.1:$amqp_port" >&2
 
-export GOSTREAM_TEST_MYSQL_DSN="root@tcp(127.0.0.1:$mysql_port)/?parseTime=true"
+# interpolateParams as in compose.yaml: the tests send queries the way the API does.
+export GOSTREAM_TEST_MYSQL_DSN="root@tcp(127.0.0.1:$mysql_port)/?parseTime=true&interpolateParams=true"
 export GOSTREAM_TEST_AMQP_URL="amqp://test:test@127.0.0.1:$amqp_port/"
 if [ "$#" -eq 0 ]; then set -- ./...; fi
 go test -count=1 -p 1 "$@"

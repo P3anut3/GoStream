@@ -179,6 +179,16 @@ func total(values map[string]float64) float64 {
 	return sum
 }
 
+// shortDigest fits a statement's digest on one line of the report: without backticks (they would end
+// the code span), and cut after 100 characters.
+func shortDigest(digest string) string {
+	text := []rune(strings.ReplaceAll(digest, "`", ""))
+	if len(text) > 100 {
+		return string(text[:100]) + "…"
+	}
+	return string(text)
+}
+
 // poolCount is how much counter name of the API's connection pool grew during the round.
 func poolCount(name string) func(result) float64 {
 	return func(r result) float64 {
@@ -338,7 +348,8 @@ func writeReport(w io.Writer, cfg config, env reportEnv, results []result) {
 		p("## 数据库：每个请求发给 MySQL 的语句")
 		p("")
 		p("API 的 MySQL 用户在每一轮里发出的语句（performance_schema 按用户和语句类型统计，健康检查的 ping 不算）和新建的连接，除以这一轮的请求数，取各轮中位数。" +
-			"带参数的查询由 Go 驱动先准备再执行再关闭，所以一次查询是一个 Prepare、一个 Execute 和一个 Close；" +
+			"带参数的查询有两种发法：DSN 没开 interpolateParams 时，Go 驱动先准备再执行再关闭，一次查询是一个 Prepare、一个 Execute 和一个 Close（Close 不等回复）；" +
+			"开了以后，驱动把参数转义后拼进 SQL，一次查询就是一条文本语句。" +
 			"驱动每打开一个新连接会先发一条 SET NAMES（算在文本语句里，不算查询）。查询数 = Execute + 除 SET NAMES 以外的文本语句。")
 		p("")
 		p("| 场景 | 查询 | Prepare | Execute | Close | 文本语句 | 新建连接 | MySQL 里的时间（毫秒） |")
@@ -366,7 +377,7 @@ func writeReport(w io.Writer, cfg config, env reportEnv, results []result) {
 			}
 			var texts []string
 			for _, s := range r.texts {
-				texts = append(texts, fmt.Sprintf("`%s` %s", strings.ReplaceAll(s.digest, "`", ""), formatNumber(float64(s.count)/float64(max(r.summary.count, 1)), 2)))
+				texts = append(texts, fmt.Sprintf("`%s` %s", shortDigest(s.digest), formatNumber(float64(s.count)/float64(max(r.summary.count, 1)), 2)))
 			}
 			if len(texts) == 0 {
 				texts = []string{"没有"}

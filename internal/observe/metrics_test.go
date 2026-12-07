@@ -194,12 +194,13 @@ func TestMetricsTimesTheWholeRequest(t *testing.T) {
 	if !ok || got.value != 1 || got.sum < 0.02 {
 		t.Fatalf("the handler slept 20 ms: want one sample of at least 0.02 s, got %+v", got)
 	}
-	// Fine buckets at the low end tell a cache hit (under 1 ms) from a miss (a few ms).
-	want := []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+	// Fine buckets where the requests are, between 1 and 10 ms: a quarter of a millisecond up to 2.5 ms,
+	// so that a cache hit and a request without the cache fall into different buckets.
+	want := []float64{0.0005, 0.001, 0.00125, 0.0015, 0.00175, 0.002, 0.0025, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 	if !slices.Equal(got.bounds, want) {
 		t.Fatalf("buckets are %v, want %v", got.bounds, want)
 	}
-	if got.buckets[4] != 0 || got.buckets[len(got.buckets)-1] != 1 {
+	if got.buckets[slices.Index(want, 0.01)] != 0 || got.buckets[len(got.buckets)-1] != 1 {
 		t.Fatalf("a 20 ms request is above the 10 ms bucket and within 10 s: %v", got.buckets)
 	}
 }

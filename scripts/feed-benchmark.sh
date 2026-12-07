@@ -13,6 +13,8 @@
 # GOSTREAM_DB_CONN_MAX_LIFETIME or GOSTREAM_DB_CONN_MAX_IDLE_TIME is set, for example database/sql's defaults:
 #   GOSTREAM_DB_MAX_OPEN_CONNS=0 GOSTREAM_DB_MAX_IDLE_CONNS=2 GOSTREAM_DB_CONN_MAX_LIFETIME=0 \
 #     GOSTREAM_DB_CONN_MAX_IDLE_TIME=0 scripts/feed-benchmark.sh
+# The APIs' DSN has interpolateParams=true unless COMPOSE_MYSQL_INTERPOLATE_PARAMS=false is set, which
+# makes the driver prepare, execute and close every query with arguments on the server again.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bench_file=${BENCH_COMPOSE_FILE:-compose.bench.yaml}
@@ -91,6 +93,7 @@ out="bench-results/feed-$(date +%Y%m%d-%H%M%S).md"
   else
     echo "- API 的连接池：config.yaml 的值（最多 50 个连接、留 50 个空闲、3 分钟换新、空闲 1 分钟关闭）"
   fi
+  echo "- API 的 DSN：interpolateParams=${COMPOSE_MYSQL_INTERPOLATE_PARAMS:-true}（true：参数由驱动转义后拼进 SQL；false：在 MySQL 上准备、执行、关闭）"
   echo
   bench run -api http://api:8080 -nocache http://api-nocache:8080 \
     -api-metrics http://api:6060/metrics -nocache-metrics http://api-nocache:6060/metrics -redis redis:6379 "$@"

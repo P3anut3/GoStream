@@ -114,10 +114,12 @@ Copy-Item .env.example .env
 如果已有 `.env`，不要重复复制覆盖。编辑 `.env`：
 
 ```dotenv
-GOSTREAM_DSN="root:YOUR_PASSWORD@tcp(127.0.0.1:13306)/gostream?charset=utf8mb4&parseTime=true&loc=Local"
+GOSTREAM_DSN="root:YOUR_PASSWORD@tcp(127.0.0.1:13306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=true"
 JWT_SECRET=REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES
 GOSTREAM_FEED_CURSOR_SECRET=REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_BYTES
 ```
+
+DSN 里的 `interpolateParams=true` 让驱动把查询的参数转义后拼进 SQL，一次发出去；不加时每条带参数的查询要在 MySQL 上准备、执行、关闭，多等一次回复。它要求 `charset=utf8mb4` 这类安全的字符集（GBK、Big5 等会被驱动拒绝）。已有的 `.env` 没有它也能用，只是慢一点。Compose 里默认打开，见“查询参数和细桶（M6 第四步的后续）”。
 
 可选：设置 `GOSTREAM_REDIS_ADDR`（例如 `127.0.0.1:16379`）和 `GOSTREAM_REDIS_PASSWORD` 启用 Redis：缓存、所有实例共用的限流计数和登录会话。不设置时缓存关闭、直接读写 MySQL，限流计数和登录会话只存在本进程内存（API 重启后需要重新登录）。Compose 中的 API 已配置为 `redis:6379`，密码取自 `.env.compose`。
 
@@ -372,7 +374,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 ## 下一阶段
 
-M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），第四步 Feed 首页缓存测量已完成（时间线指标、压测程序和一次性环境里的测量脚本，实测命中、未命中、并发冷启动和吞吐，见“Feed 首页缓存测量（M6 第四步）”），测量发现的连接池问题已经修好（见“数据库连接池（M6 第四步的后续）”），之后是故障演练和交付材料；按主线分阶段实现，见项目计划。CI 在每次 push 和 PR 时由 GitHub Actions 运行，包括一次性 MySQL 和 RabbitMQ 上的集成测试；容器和 Compose 验收只在 main 和手动触发时运行（见“测试与验证范围”）。
+M2 关注关系与关注流已完成。M3 已完成：视频详情的 Cache-Aside、本地缓存、singleflight、空值缓存、最新流时间线，登录、注册、刷新和写操作限流，以及登录凭证的刷新与撤销。M4 已完成：第一步事件发件箱（点赞、评论与事件在同一个事务里提交）、第二步投递员（`cmd/worker` 把发件箱里的事件发到 RabbitMQ）、第三步通知消费者（把通知队列里的事件写成作者的通知）、第四步通知列表与已读（接口、侧栏未读数和通知页）和第五步 SSE 实时提醒（worker 经 Redis 提示 API，页面用推送代替轮询）。M5 上传增强与恢复能力已完成：第一步分片上传会话（创建会话、查询进度）、第二步上传分片与取消上传、第三步合并与页面上的分片上传（续传、取消）和第四步遗留分片的清理（清理命令删除取消、过期或合并后没删掉的分片目录）。M6 工程交付与面试证据进行中：第一步测试分层与 CI 已完成（读 `.env` 的旧集成测试改用一次性数据库，CI 多了 integration 和 compose 两个任务，见“测试与验证范围”），第二步请求 ID 与结构化日志已完成（每个请求一个 ID，日志改成一行一条的 JSON，每个请求一行访问日志，见“请求 ID 与结构化日志（M6 第二步）”），第三步指标与 pprof 已完成（Prometheus 格式的请求数、耗时直方图和正在处理的请求数，只在本机开放的调试端口，见“指标与 pprof（M6 第三步）”），第四步 Feed 首页缓存测量已完成（时间线指标、压测程序和一次性环境里的测量脚本，实测命中、未命中、并发冷启动和吞吐，见“Feed 首页缓存测量（M6 第四步）”），测量发现的连接池问题已经修好（见“数据库连接池（M6 第四步的后续）”），另外两项（查询参数一次发出、耗时直方图细桶）也已改完（见“查询参数和细桶（M6 第四步的后续）”），之后是故障演练和交付材料；按主线分阶段实现，见项目计划。CI 在每次 push 和 PR 时由 GitHub Actions 运行，包括一次性 MySQL 和 RabbitMQ 上的集成测试；容器和 Compose 验收只在 main 和手动触发时运行（见“测试与验证范围”）。
 
 ### 上传表迁移
 
@@ -801,7 +803,7 @@ docker compose --env-file .env.compose logs --no-log-prefix api | Select-String 
 这三个对应面向请求的服务常用的 RED 方法（Rate、Errors、Duration）。另外还有 Go 运行时（`go_goroutines`、`go_memstats_*`、`go_gc_duration_seconds` 等）和进程（`process_cpu_seconds_total`、`process_resident_memory_bytes` 等）的指标，由库自带的收集器提供。
 
 - 标签值只有有限的几种：每种标签组合都是一条时间序列，Prometheus 要为每一条占内存。route 用路由模板（`/videos/:id`），没匹配到路由的记成 `unmatched`；method 由客户端决定，不在 GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS 里的一律记成 `OTHER`，否则有人换着花样发请求就能让序列无限增长；status 是具体状态码。用户 ID、请求 ID 绝不进标签，按请求追查用日志。直方图不带 status，错误率从计数器算。
-- 耗时直方图的桶是 0.5、1、2.5、5、10、25、50、100、250、500 毫秒和 1、2.5、5、10 秒。库默认的桶从 5 毫秒开始，分不出缓存命中（通常不到 1 毫秒）和未命中（几毫秒）。分位数是在桶内按比例估算的，桶越密越准。
+- 耗时直方图的桶是 0.5、1、2.5、5、10、25、50、100、250、500 毫秒和 1、2.5、5、10 秒。库默认的桶从 5 毫秒开始，分不出缓存命中（通常不到 1 毫秒）和未命中（几毫秒）。分位数是在桶内按比例估算的，桶越密越准。第四步的测量发现 1～2.5 毫秒这一格还是太粗，后来在 1～10 毫秒之间又加了 7 个桶（见“查询参数和细桶（M6 第四步的后续）”）。
 - 中间件顺序：RequestID → AccessLog → Metrics → Recovery → 请求体限制。Metrics 在 Recovery 外面，panic 变成的 500 也会被计数；正在处理的请求数进来时加 1，用 `defer` 减 1。健康探测也计数（有自己的 route，查询时可以排除）；SSE 推送连接断开时才记一次耗时，落在 `+Inf` 桶。
 - 指标仓库：`observe.NewRegistry()` 新建一个仓库，不用库里全局默认的那个。仓库作为参数传给 `NewHTTPMetrics(reg)`（参数类型 `prometheus.Registerer`，只能往里注册）和 `NewDebugHandler(gatherer)`（`prometheus.Gatherer`，只能读），每个测试都能拿到干净的仓库，不会重复注册，计数也不会互相串。
 - 调试端口（`GOSTREAM_DEBUG_ADDR`，默认不开）用标准库自己新建的 `http.ServeMux`，只有 `GET /metrics`（Prometheus 文本格式）和 `/debug/pprof/` 下的路径（Index、cmdline、profile、symbol、trace，heap、goroutine 等按名字取），公开端口上这两类路径都是 404。没有用全局的 `http.DefaultServeMux`：`import net/http/pprof` 会把 pprof 注册到它上面，谁用 `http.ListenAndServe(addr, nil)` 起服务，pprof 就跟着暴露出去。
@@ -850,8 +852,8 @@ bash scripts/feed-benchmark.sh
 - 结果（单机 Docker Desktop，16 个 CPU；每秒 200 个请求时的 p50，单位毫秒）：不开缓存 2.55，缓存命中 2.42（MySQL 查询从 3 条变 2 条），缓存未命中 5.98；50 个请求同时未命中只重建 1 次，p50 12.8。32 个并发的闭环吞吐：不开缓存每秒成功 2970 个，缓存命中 3676 个。缓存只替掉了“按时间排序取最新”这一条查询，作者名和点赞数每次还查 MySQL，所以收益有限。
 - 发现的问题，这一步只记录、没有修（第一个已在下一节修掉）：
   - 32 个并发时 2.3%～2.6% 的请求返回 500。`database/sql` 默认只留 2 个空闲连接，每个请求平均新建 0.56～0.67 个 MySQL 连接（每秒约 2000 个）；关掉的连接在 API 这边的 TIME_WAIT 里占着本地端口 60 秒，每轮 17～20 秒后 28232 个端口全被占满，再连 MySQL 就是 `cannot assign requested address`，健康检查也失败过一次。MySQL 本身没到上限（最多 53 个连接）。修法是设置连接池参数（`SetMaxIdleConns`、`SetMaxOpenConns`、`SetConnMaxLifetime`），再用同一个脚本重测。
-  - 每条带参数的查询是 Prepare、Execute、Close 三次往返；DSN 加 `interpolateParams=true` 可以变成一次。
-  - 耗时直方图的桶在 1～10 毫秒之间太粗：命中和不开缓存的服务端 p50 估出来都是 1.75 毫秒，看不出差别；这一步的结论都用客户端的精确分位数。
+  - 每条带参数的查询是 Prepare、Execute、Close 三个命令、等两次回复（Close 不等回复；最早写成“三次往返”，不准确）；DSN 加 `interpolateParams=true` 可以变成一个命令、等一次回复（已在后面一步改掉）。
+  - 耗时直方图的桶在 1～10 毫秒之间太粗：命中和不开缓存的服务端 p50 估出来都是 1.75 毫秒，看不出差别；这一步的结论都用客户端的精确分位数（细桶已在后面一步加上）。
 - 第三步说“性能测量时再定”的 Prometheus 服务器，这一步没有加：feedbench 在每轮前后直接抓 `/metrics` 相减，等于 Prometheus 的 `increase()`。
 - 代码：按分工，`internal/feed/service.go` 里记录读取结果和重建次数的部分、`internal/observe/timeline_metrics.go` 由用户写。用户写好 `TimelineMetrics` 接口、四种读取结果和每个请求的记录以后，让我直接补完：加上重建计数、改几处注释错别字，并写了 `timeline_metrics.go`。`feed.NewService` 多了一个指标参数；main.go 用 `newAppMetrics` 一起创建 HTTP 指标和时间线指标；`cmd/feedbench`、脚本、`compose.bench.yaml` 和测试由我完成。
 
@@ -891,3 +893,33 @@ GOSTREAM_DB_MAX_OPEN_CONNS=0 GOSTREAM_DB_MAX_IDLE_CONNS=2 GOSTREAM_DB_CONN_MAX_L
 已知限制：上限是按“一个 MySQL、最多两个 API”估的，API 副本再多就要调小上限或调大 MySQL 的 `max_connections`；到了上限，请求要排队等别人还回连接，`/readyz` 的 Ping 也一样（最多等 1 秒，超时返回 503），这次的测量没有压到上限（等连接 0 次）；worker 的连接池是写死的，不能配置；`interpolateParams=true` 和直方图的细桶还没做，放到下一小步，各自单独测。
 
 默认测试覆盖：连接池（假的连接器加 `testing/synctest` 的假时间，不用 MySQL）——零值和负数沿用默认值（还回 4 个留 2 个）；上限 4、空闲 3 时还回 4 个留 3 个，再借 3 个不新建；上限 2 时第三个请求排队、等到超时；用够时长的连接还回来就关掉；空闲 1 分钟以上的连接被关掉，半分钟的不动；不设两个时长时放一个小时也不关；连不上 MySQL 时 `OpenDB` 返回错误。一次性 MySQL 上：`OpenDB` 返回的池子已经有上限，Ping 用的连接留着，第四个连接要排队；`OpenGORM` 用的是同一个上限。配置——没有 `database` 一节时用默认值；YAML 少写的项保留默认值；环境变量覆盖 YAML（包括设回 `database/sql` 的默认值）；不是整数或时长的值启动失败，错误信息只说变量名、不带值；DSN 写进 YAML 被拒绝；仓库里的 `config.yaml` 和代码里的默认值一致；校验的各种边界（0 表示不限、空闲至少 1、不能比上限多、时长不能为负）。装配——配置的四项都传到 `database.Pool`（API 和清理命令各一份）；`/metrics` 里有九个 `go_sql_*` 指标且 `db_name` 是 `gostream`，没有数据库时一个都没有；worker 的连接池是 10、10、3 分钟、1 分钟。feedbench——多个序列相加、没有的指标认得出来；连接池计数每轮的增量、上限、平均每次等多久；旧镜像（没有这些指标）不出这张表的行。Compose 测试检查调试端口上的连接上限是 50。变异测试：改错 46 处（连接池 8 处、配置 20 处、三个程序的装配 7 处、feedbench 11 处），全部被抓住；参考实现、用户代码和合并后的代码各跑过一遍。验证：Windows 全量 428 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）430 个通过、2 个跳过、没有数据竞争；镜像 74fd5103054e；隔离 Compose 真实浏览器验收通过；gostream-dev 只重建 api 和 worker：连接上限 50、日志没有 ERROR。
+
+### 查询参数和细桶（M6 第四步的后续）
+
+第四步测出来的另外两项也改掉了，同一个镜像开关前后各测一次。没有数据库迁移，接口和页面都不变。
+
+- 带参数的查询一次发出：DSN 加 `interpolateParams=true`，驱动把参数转义后拼进 SQL，一个命令、等一次回复。不加时，`database/sql` 会在 MySQL 上先准备、再执行、再关闭，三个命令、等两次回复（关闭不等回复；第四步写成“三次往返”，不准确）。只有 `utf8mb4` 这类安全的字符集能这样做，GBK、Big5 等会被驱动拒绝。结果改走文本协议，由 `database/sql` 按 `Scan` 的目标类型转换，项目里的 `Scan` 都扫进有类型的变量。`compose.yaml` 里 api 和 worker 的 DSN 默认打开，`COMPOSE_MYSQL_INTERPOLATE_PARAMS=false` 关掉（只在测量对比时用）；`.env.example`、CI 和 `scripts/integration-test.sh` 的测试 DSN、容器测试的 DSN 也打开，测试和线上用同一种发法。没选 GORM 的 `PrepareStmt` 缓存：每个连接都在 MySQL 里留着预处理语句，全局最多 16382 个。
+- 耗时直方图的桶从 14 个变 21 个（`internal/observe/metrics.go`，用户让我直接改）：1～2.5 毫秒每 0.25 毫秒一格，再往上 3、4、5、7.5、10 毫秒，10 毫秒以上不变。原来命中和不开缓存都落在一个 1～2.5 毫秒的桶里，服务端 p50 都估成 1.75。
+- feedbench：报告里的语句说明讲两种发法；文本语句的清单超过 100 个字符截断。测量脚本的报告开头写明这次是否打开了 `interpolateParams`。
+
+同一镜像（1516fb309942）前后对比：
+
+| 项目 | interpolateParams=false | interpolateParams=true |
+| --- | --- | --- |
+| 每秒 200 个，p50：不开缓存 / 缓存命中（毫秒） | 2.48 / 2.34 | 1.82 / 1.91 |
+| 32 并发吞吐：不开缓存 / 缓存命中（成功的请求/秒） | 7781 / 9558 | 11077 / 12446 |
+| 每请求发给 MySQL 的命令：不开缓存 / 缓存命中 | 9 / 6 | 3 / 2 |
+| 每请求在 MySQL 里的时间：不开缓存 / 缓存命中（毫秒） | 0.62 / 0.43 | 0.38 / 0.27 |
+| 服务端 p50（细桶估算）：不开缓存 / 缓存命中（毫秒） | 1.48 / 1.41 | 0.80 / 0.86 |
+
+吞吐提高 30%～42%，每请求在 MySQL 里的时间少 35%～39%。细桶以后服务端估算分得出命中和不开缓存。一个反直觉的结果：打开以后，每秒 200 个时缓存命中比不开缓存慢约 0.1 毫秒。命中路径要先从 Redis 读 ID、再读内容（两次不能并在一起的往返），加两条 MySQL 查询，一共 4 次往返；不开缓存是 3 条又快又便宜的 MySQL 查询。32 个并发时命中仍然多成功 12%，每请求在 MySQL 里的时间少 35%：这个缓存的作用是给数据库减压，不是降低单个请求的延迟。详见 [Feed 首页缓存测量](docs/learning/14_feed_cache_benchmark.md) 第 11 节。
+
+```bash
+COMPOSE_MYSQL_INTERPOLATE_PARAMS=false bash scripts/feed-benchmark.sh
+```
+
+上面这条测关掉时的情况；不带这个变量就是打开。
+
+已知限制：改完以后服务端耗时大多在 1 毫秒以下，最忙的又成了 0.5～1 毫秒这一格，桶要跟着实际耗时调，这次没再改；命中路径的两次 Redis 往返可以用 Lua 脚本或整页缓存合成一次，没有做；本地 `.env` 里的 DSN 没有这个参数也能用，只是每条查询多等一次回复。
+
+默认测试覆盖：直方图的桶正好是这 21 个，20 毫秒的请求在 10 毫秒那格之上。feedbench 统计语句的 MySQL 测试分两种发法各跑一次：准备再执行时是 3 个 Prepare、3 个 Execute、3 个 Close，拼参数时这三条变成文本 SELECT（MySQL 归一化后是 ``SELECT `id` FROM `videos` WHERE `id` > ? LIMIT ?``），两种情况算出来都是 5 条查询。语句截断去掉反引号、按字符截到 100 个并加省略号。全量测试（Windows 和 Linux -race）和容器测试都在打开 `interpolateParams` 的情况下通过。变异测试：改错 7 处（桶删一个、改回旧列表、挪动一个边界，截断的四种写错法），全部被抓住。验证：Windows 全量 428 个通过、4 个跳过；Linux 模拟 CI 430 个通过、2 个跳过、没有数据竞争；镜像 1516fb309942；隔离 Compose 真实浏览器验收通过；gostream-dev 只重建 api 和 worker：两个都打开了 `interpolateParams`，一次 `GET /feed` 后 API 账号的 Prepare 一个没多。

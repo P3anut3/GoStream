@@ -62,7 +62,8 @@ jobs:
           --health-timeout 10s
           --health-retries 30
     env:
-      GOSTREAM_TEST_MYSQL_DSN: "root@tcp(127.0.0.1:3306)/?parseTime=true"
+      # interpolateParams as in compose.yaml: the tests send queries the way the API does.
+      GOSTREAM_TEST_MYSQL_DSN: "root@tcp(127.0.0.1:3306)/?parseTime=true&interpolateParams=true"
       GOSTREAM_TEST_AMQP_URL: "amqp://test:test@127.0.0.1:5672/"
     steps:
       - uses: actions/checkout@v7

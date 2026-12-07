@@ -36,7 +36,7 @@ YAML 文件中的非敏感默认配置 → 环境变量覆盖 → 校验 → Con
 | --- | --- | --- |
 | HTTP 监听地址 | YAML 默认，GOSTREAM_HTTP_ADDR 覆盖 | 本地与容器需要不同的监听地址 |
 | 视频、封面目录 | YAML 默认，环境变量覆盖 | 本地目录与容器挂载路径可能不同 |
-| MySQL DSN | GOSTREAM_DSN，允许来自本地 .env | 包含密码，不写进受版本控制的 YAML |
+| MySQL DSN | GOSTREAM_DSN，允许来自本地 .env | 包含密码，不写进受版本控制的 YAML；建议带 `interpolateParams=true`（M6 第四步的后续：带参数的查询一次发出，Compose 里默认打开，`COMPOSE_MYSQL_INTERPOLATE_PARAMS=false` 关掉） |
 | JWT 密钥 | JWT_SECRET，允许来自本地 .env | 用于身份凭证签名与校验 |
 | Feed 游标密钥 | GOSTREAM_FEED_CURSOR_SECRET，允许来自本地 .env | 用于游标签名，与 JWT 密钥独立配置 |
 | 调试端口（M6 第三步） | YAML `debug.addr` 默认为空（关闭），GOSTREAM_DEBUG_ADDR 覆盖 | /metrics 和 pprof 只能开在本机或受信任的网络；写错格式、端口和 HTTP 相同都会启动失败 |
