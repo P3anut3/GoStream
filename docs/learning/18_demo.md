@@ -1,0 +1,114 @@
+# 演示流程
+
+一个约 10 分钟的演示，用两个账号走完“发布 → 浏览 → 互动 → 作者实时收到通知”，再看指标，最后（可选）跑一次缩短版的故障演练。每一步写了怎么操作、能看到什么、可以讲哪个技术点。下面的截图和数字来自 `scripts/demo-screenshots.sh` 在一次性环境里的真实运行（2026-12-07），它用 Playwright 把第 2～5 步自动走一遍，任何一步不通就失败，所以这份文档和代码是对得上的。
+
+## 准备（1 分钟）
+
+按 README 的“快速启动”起好 Compose 环境，然后打开两个浏览器窗口：一个普通窗口给作者 alice，一个无痕窗口给粉丝 bob（两个窗口的 Cookie 互不影响）。都打开 `http://127.0.0.1:19080/`。
+
+可以讲：一条 `docker compose up` 起五个服务（api、worker、mysql、redis、rabbitmq）；API 和 worker 是同一个镜像的两个入口；api 等 MySQL 和 Redis 健康以后才启动，自己的健康检查是 `/readyz`；端口只开在 127.0.0.1。架构图见[架构说明](17_architecture.md)。
+
+## 1. 作者发布视频（2 分钟）
+
+alice 点右上角“登录 / 注册”，注册（注册后自动登录），点“发布视频”，选一个 MP4，填标题，点“上传并发布”。发布成功后回到视频库，新视频在最前面。
+
+![作者在发布页选好文件、填好标题](images/demo-publish.png)
+
+可以讲：
+
+- 配了 Redis 时，页面走分片上传：先用 spark-md5 算整个文件的 MD5，建上传会话（服务端决定每片 5 MiB 和片数），3 片同时传，每片单独校验长度和 MD5，先写临时文件再改名；刷新页面后重新选同一个文件，只传缺的片；合并时拿带令牌、会过期的锁，同时到达的合并只做一次，合并时再校验大小、MD5 和 MP4 文件头。
+- 想演示续传，就选一个几十 MB 的视频，上传到一半刷新页面，再选同一个文件。
+- 发布时只接受本人上传过的文件：后端用文件名、当前用户和类型去查上传记录。
+
+## 2. 粉丝浏览（1 分钟）
+
+bob 注册，首页就是最新流，能看到 alice 的视频、作者名和点赞数；点标题进详情页，能播放。
+
+![粉丝看到的首页：最新流](images/demo-feed.png)
+
+可以讲：
+
+- 最新流按 (created_at, id) 倒序，游标里带位置并用单独的密钥签名，客户端改不了；有联合索引，EXPLAIN 验证过。
+- Redis 里缓存最新 500 条的顺序（有序集合）和公开字段（哈希），作者名和点赞数每次批量查 MySQL（一页两条查询，不是每条视频查一次）。发布或删除作品时整条时间线删掉，下一次读取时重建，同时只重建一次（singleflight）。
+- 详情页先查进程内缓存（5 秒），再查 Redis，都没有再查 MySQL；不存在的 ID 也缓存 30 秒。视频文件支持 Range 请求，所以能拖动进度条。
+
+## 3. 粉丝点赞、评论、关注（2 分钟）
+
+bob 在详情页点“点赞”，写一条评论发表，再点“关注”。
+
+![粉丝点赞、评论、关注之后的详情页](images/demo-detail.png)
+
+可以讲：
+
+- 每个请求带 access token（15 分钟），中间件验证签名后，还在 Redis 里确认这个登录会话还在，所以退出登录立刻生效。
+- 点赞、评论、关注这些写操作每个用户每分钟共 60 次，超过返回 429 和 `Retry-After`；计数放在 Redis 里供多个实例共用，Redis 出错时改用单机计数。
+- 点赞和一条发件箱事件在同一个 MySQL 事务里提交：要么都成功，要么都没有。重复点赞、给自己的视频点赞不产生事件；关注不产生通知。
+
+## 4. 作者不刷新就收到通知（2 分钟）
+
+切回 alice 的窗口，不要刷新：侧栏“通知”旁边在 1 秒左右出现 1，评论之后变成 2。点“通知”，能看到谁赞了、谁评论了哪个视频。
+
+![作者的页面：侧栏出现未读数 2](images/demo-unread.png)
+
+![作者的通知页](images/demo-notifications.png)
+
+可以讲：
+
+- 这条链路是：发件箱 → worker 的投递员（每秒领一批，发到 RabbitMQ，等发布确认后才标记已发送）→ 通知队列 → worker 的消费者（写成通知，写好才确认）→ Redis 发布订阅 → API 进程里的 Hub → 作者开着的 SSE 连接 → 页面重新取未读数。
+- 投递是“最少一次”：worker 崩溃、重连时可能重复投递，通知表的唯一键 (recipient_id, event_id) 让重复无害。故障演练里 RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞事件和通知都是一一对应。
+- 推送只是“有新东西”的提示，通知以 MySQL 为准；推送断了、页面在后台时退回每 60 秒查一次。截图里首页的点赞数还是 0：推送只更新通知，不刷新列表。
+- 实测：三次自动彩排里，从粉丝点赞（或评论）到作者页面出现未读数，用了 0.84～1.34 秒；主要是投递员每秒轮询一次的等待。
+
+## 5. 看指标（1 分钟）
+
+指标在只对本机开放的调试端口上，用 PowerShell 时把 `curl` 换成 `curl.exe`：
+
+```bash
+curl -s http://127.0.0.1:16060/metrics
+```
+
+一次自动彩排之后，里面有这些行（节选）：
+
+```text
+gostream_feed_timeline_reads_total{result="hit"} 4
+gostream_feed_timeline_reads_total{result="rebuilt"} 4
+gostream_http_requests_total{method="GET",route="/feed",status="200"} 8
+gostream_http_requests_total{method="POST",route="/uploads/sessions",status="201"} 3
+gostream_http_requests_total{method="POST",route="/videos/:id/comments",status="201"} 1
+gostream_http_requests_total{method="PUT",route="/videos/:id/like",status="204"} 1
+```
+
+可以讲：
+
+- 请求数、耗时直方图、正在处理的请求数（RED 方法）；`route` 用路由模板（`/videos/:id/like`），不用实际路径，否则每个视频一条时间序列。
+- 时间线重建了 4 次：第一次读取时建一次，之后每发布一个视频就整条失效、下一次读取时重建（发了 3 个）。
+- pprof 也在这个端口，比如看内存：`go tool pprof -top http://127.0.0.1:16060/debug/pprof/heap`。公开端口（19080）上这两类路径都是 404。
+
+## 6. 故障演练（可选，2～3 分钟）
+
+跑一个缩短版的演练，它在另一个一次性项目里进行，不影响上面的演示数据：
+
+```bash
+bash scripts/fault-drill.sh -quick -drills redis-stop
+```
+
+报告会说明 Redis 停掉期间首页、详情、`/me` 仍然 200，登录和开始分片上传明确返回 503，点赞照常，Redis 回来以后页面收到提示。可以接着讲完整演练的发现：客户端放弃的请求被记成 500、查询没有超时、Redis 卡住时提示会丢、没有熔断。详见[故障演练](15_fault_drills.md)。
+
+## 自动彩排
+
+演示前可以先自动走一遍第 1～4 步，顺便刷新上面的截图：
+
+```bash
+bash scripts/demo-screenshots.sh
+```
+
+它起一个随机名字的一次性 Compose 项目，用 Playwright 驱动 Chromium，两个账号各在自己的浏览器上下文里，发 3 个视频、点赞、评论、关注，检查作者的页面不刷新就出现未读数，截图存到 `docs/learning/images/demo-*.png`，最后打印几行指标；跑完连数据卷一起删掉，不碰开发环境。要先 `docker build -t gostream-api:dev .`、`npm --prefix frontend ci`，并装好 Playwright 的 Chromium（在 `frontend` 目录里运行 `npx playwright install chromium`）。本机一次约 30～60 秒。
+
+## 演示时可能遇到的问题
+
+- 作者页面没有出现未读数：看 worker 在不在跑（`docker compose --env-file .env.compose ps`），日志里有没有错误（`docker compose --env-file .env.compose logs worker`）。页面在后台时推送会断开，改成每 60 秒查一次，切回前台会马上重连。
+- 上传被拒：只接受 MP4。分片上传最大 1 GiB，没有 Redis 时的普通上传最大 100 MiB；首页横幅上写的“单个文件最大 100 MiB”是普通上传的上限，还没跟着分片上传改。
+- 登录返回 429：同一个 IP 每分钟最多 10 次登录，等一分钟。
+- 要从头再来：`docker compose --env-file .env.compose down -v` 会删掉全部数据卷（账号、视频、通知都没了），确认不要了再用。
+
+演示时要说清楚的限制：只在单机上测量和演练过，没有生产流量，也没有多实例部署；更多见[项目经历与面试准备](19_project_experience.md)。

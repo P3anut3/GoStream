@@ -1,0 +1,291 @@
+# 架构说明
+
+这份文档说明 GoStream 现在由哪些部分组成、关键请求怎么走、怎么部署、数据怎么存，以及几个主要的设计取舍。内容按 2026-12-07（M6 第六步）的代码写成，图里的名字（路由、表、队列、Redis 用途）都和源码核对过；以后代码改了，以源码为准。每一步当时为什么这么做、怎么验证的，见[开发记录](16_development_log.md)。
+
+## 1. 组件
+
+```mermaid
+flowchart TB
+    browser["浏览器：Vue 3 页面<br/>用 fetch 读 SSE 推送"]
+    subgraph api["API 进程（cmd/server）"]
+        mw["中间件：请求 ID → 访问日志 → 指标 → panic 恢复 → 请求体限制"]
+        handlers["接口：user、video、feed、follow、notification<br/>鉴权（JWT + 会话）、限流"]
+        hub["Hub：按用户登记推送连接"]
+        debug["调试端口：/metrics、/debug/pprof"]
+    end
+    subgraph worker["worker 进程（cmd/worker）"]
+        relay["投递员：每秒领取待发送事件"]
+        consumer["通知消费者：消息变成通知"]
+    end
+    mysql[("MySQL：8 张表<br/>含发件箱 outbox_events")]
+    redis[("Redis：详情缓存、时间线、限流计数<br/>登录会话、上传会话、通知频道")]
+    mq[("RabbitMQ：交换机 gostream.events<br/>队列 gostream.notifications 和死信队列")]
+    disk[("上传卷：videos、covers、chunks")]
+    browser --> mw --> handlers
+    handlers --> mysql
+    handlers --> redis
+    handlers --> disk
+    redis -- "订阅收到提示" --> hub
+    hub -- "推送提示" --> browser
+    relay -- "FOR UPDATE SKIP LOCKED" --> mysql
+    relay -- "发布并等确认" --> mq
+    mq --> consumer
+    consumer -- "写通知，唯一键去重" --> mysql
+    consumer -- "发布提示" --> redis
+```
+
+- **API**（`cmd/server`）：一个进程，按业务分包（`internal/user`、`video`、`feed`、`follow`、`notification`），大部分模块是 Handler → Service → Repository 三层。所有请求先经过 `internal/observe` 的中间件：给请求一个 ID（`X-Request-ID`）、请求结束时写一行 JSON 访问日志、记 Prometheus 指标、把 panic 变成 500，再限制请求体大小。需要登录的路由用 `internal/auth` 的中间件验证 JWT，并在 Redis 里确认这个登录会话还在；写操作再经过 `internal/ratelimit` 的限流。
+- **调试端口**：同一个进程的第二个监听地址，只提供 `/metrics` 和 `/debug/pprof`，用自己的路由表，公开端口上这两类路径是 404；Compose 里只映射到宿主机的 127.0.0.1。
+- **worker**（`cmd/worker`）：和 API 用同一个镜像、不同的入口，同时跑两件事。投递员（`internal/outbox`）每秒从发件箱领一批待发送事件发到 RabbitMQ；通知消费者（`internal/mq`、`internal/notification`）从通知队列取消息写成作者的通知，再经 Redis 发布订阅告诉 API。
+- **MySQL** 存全部业务数据，是唯一的事实来源。**Redis** 里是缓存、限流计数、登录会话、分片上传会话和通知提示这类能重建或重来的状态。**RabbitMQ** 只在 worker 内部用，API 不连它。
+
+## 2. 关键流程
+
+### 2.1 首页（最新流）
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant A as API
+    participant R as Redis
+    participant M as MySQL
+    B->>A: GET /feed?limit=10（游客或带 token）
+    opt 带了 token
+        A->>R: 确认登录会话还在（Redis 出错时只按签名放行）
+    end
+    A->>R: 读时间线：ZREVRANGE 取这一页的 ID，HMGET 取视频字段
+    alt 命中
+        R-->>A: 这一页的视频
+    else 时间线不存在
+        A->>M: 读最新的 501 条（singleflight，同时只重建一次）
+        A->>R: 写回时间线（ID 的有序集合和视频哈希）
+    else 超出 500 条的窗口，或 Redis 出错
+        A->>M: 按游标查视频
+    end
+    A->>M: 批量查作者名，批量聚合点赞数和自己有没有点过
+    A-->>B: 200，videos、签名的 next_cursor、has_more
+```
+
+- 游标用单独的密钥（`GOSTREAM_FEED_CURSOR_SECRET`）签名，客户端改不了；最新流和关注流的游标不能混用。
+- 时间线只缓存“最新 500 条的顺序和公开字段”，作者名和点赞数每次查 MySQL：点赞数变得快，放进缓存就要频繁失效。发布、删除作品时整条时间线删掉，下一次读取时重建（多读一条，判断窗口外还有没有更早的视频）。
+- 每个请求这一页从哪里来记在 `gostream_feed_timeline_reads_total{result}`（hit、rebuilt、fallback、error）。
+- 视频详情 `GET /videos/:id` 是另一套缓存：先查进程内缓存（go-cache，5 秒），再查 Redis，都没有时用 singleflight 合并同一个视频的并发回源；不存在的 ID 缓存 30 秒的“不存在”标记，防止反复打到 MySQL。
+
+### 2.2 点赞 → 通知 → 实时提醒
+
+```mermaid
+sequenceDiagram
+    participant F as 粉丝的浏览器
+    participant A as API
+    participant M as MySQL
+    participant W as worker
+    participant Q as RabbitMQ
+    participant R as Redis
+    participant U as 作者的浏览器
+    U->>A: GET /notifications/stream（一直开着）
+    F->>A: PUT /videos/7/like
+    A->>R: 确认会话，写操作限流计数
+    A->>M: 一个事务：写 video_likes，再写一条 outbox_events（like.created）
+    A-->>F: 204
+    loop 每秒
+        W->>M: 领取待发送事件（FOR UPDATE SKIP LOCKED，每批最多 100 条）
+        W->>Q: 发到 gostream.events，等发布确认
+        W->>M: 标记 published_at，提交
+    end
+    Q->>W: 投递到 gostream.notifications
+    W->>M: 写通知（这个事件已经写过就算成功）
+    W->>R: 发布提示（失败只记日志）
+    W->>Q: 确认消息
+    R->>A: 订阅收到提示
+    A-->>U: 推送一行 notification 事件
+    U->>A: GET /notifications/unread-count
+```
+
+- 点赞和发件箱事件在同一个事务里提交：要么都成功，要么都没有。重复点赞、给自己的视频点赞不写事件；评论也一样走这条路。
+- 投递员只有在 RabbitMQ 确认收到、而且没有因为无队列接收被退回时，才标记 `published_at`。RabbitMQ 不可用时事件留在发件箱，退避（1、2、4…最多 30 秒）后重试。
+- 消费者 prefetch 10，写好通知才确认；同一个事件只会有一条通知（唯一键 `(recipient_id, event_id)`），所以重复投递无害；事件本身有问题的消息进死信队列；数据库暂时不可用时原地退避重试，不退回队列。
+- 推送只是“有新东西”的提示，通知以 MySQL 为准。Hub 给每条连接一个容量为 1 的通道，满了就合并；每人最多 5 条推送连接；每 25 秒一行心跳，心跳时复查会话；API 重新订阅成功时给所有连接补发一个提示。页面在推送断开、在后台或服务端没有推送时，每 60 秒查一次。
+
+### 2.3 登录、刷新和退出
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant A as API
+    participant R as Redis
+    participant M as MySQL
+    B->>A: POST /login
+    A->>R: 登录限流计数（每个 IP 每分钟 10 次）
+    A->>M: 查用户，bcrypt 校验密码
+    A->>R: 建会话：哈希里存 refresh 密钥的 SHA-256，7 天过期
+    A-->>B: 200 access token（JWT，带会话 ID，15 分钟），Cookie gostream_refresh（HttpOnly，Path=/auth）
+    B->>A: 之后的请求带 Authorization
+    A->>R: 确认会话还在（退出后立刻 401）
+    B->>A: POST /auth/refresh（浏览器自动带上 Cookie）
+    A->>R: Lua 脚本：密钥对上就换新的，旧密钥再出现就删掉整个会话
+    A-->>B: 新的 access token 和新的 Cookie
+    B->>A: POST /auth/logout
+    A->>R: 删除会话
+    A-->>B: 204，清除 Cookie
+```
+
+- JWT 本身撤销不了，所以 token 里带会话 ID，每个请求查一次 Redis：退出、会话过期或被注销以后，已经签发的 token 立刻失效。
+- refresh token 是“会话 ID.密钥”，Redis 里只存密钥的哈希；每次刷新都换新的，并记住上一个。上一个密钥再被使用，说明它可能被偷了，整个会话删掉。Cookie 是 HttpOnly（页面脚本读不到）、SameSite=Strict、只发给 `/auth`；access token 只放在页面内存里。
+- Redis 故障时：已登录的请求只按签名放行（最多 15 分钟），登录和刷新返回 503。没有配置 Redis 时会话存在本进程内存。
+
+### 2.4 分片上传
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant A as API
+    participant R as Redis
+    participant D as 上传卷
+    participant M as MySQL
+    B->>B: spark-md5 算整个文件的 MD5
+    B->>A: POST /uploads/sessions（文件名、大小、MD5）
+    A->>R: Lua 脚本：没传完的不到 3 个才建会话，24 小时过期
+    A-->>B: 201 会话 ID、分片大小 5 MiB、片数
+    loop 每一片（页面同时传 3 片）
+        B->>A: PUT /uploads/sessions/ID/chunks/N，请求头带这一片的 MD5
+        A->>D: 先写临时文件，边写边算 MD5，对了再改名
+        A->>R: 会话还在接收时，记下这一片
+        A-->>B: 204
+    end
+    Note over B,A: 刷新页面后查会话，重新选同一个文件只传缺的片
+    B->>A: POST /uploads/sessions/ID/complete
+    A->>R: 拿合并锁（带令牌，会过期）
+    A->>D: 按顺序拼接，校验大小、MD5 和 MP4 文件头
+    A->>M: 写一条 pending 的上传记录
+    A->>D: 改名放进视频目录
+    A->>R: 会话标记为 completed
+    A-->>B: 200 play_url（再调用一次返回同样的结果）
+    B->>A: POST /videos 发布，和普通上传一样
+```
+
+- 同一片重传结果一样；取消上传会删掉会话、空出名额。
+- 合并不随请求取消：浏览器断开了也做完，下次调用直接拿到结果；合并好的视频从分片目录改名移进视频目录，所以两个目录要在同一个文件系统上（Compose 里在同一个卷）。
+- 取消、过期或合并后没删掉的分片目录，由手动的清理命令 `cmd/cleanup-uploads` 删除。没有配置 Redis 时不提供分片上传，页面退回一次传完的普通上传（100 MiB 以内）。
+
+## 3. 部署（Compose）
+
+```mermaid
+flowchart LR
+    subgraph host["宿主机，只监听 127.0.0.1"]
+        p1["19080 页面和 API"]
+        p2["16060 指标和 pprof"]
+        p3["15674 RabbitMQ 管理页"]
+    end
+    subgraph project["Compose 项目 gostream-dev"]
+        api["api<br/>健康检查 /readyz"]
+        worker["worker<br/>同一个镜像，没有端口"]
+        mysql[("mysql 8.4.9<br/>卷 mysql_data")]
+        redis[("redis 8<br/>AOF，卷 redis_data")]
+        mq[("rabbitmq 4.2<br/>卷 rabbitmq_data")]
+        uploads[("卷 uploads_data")]
+    end
+    p1 --> api
+    p2 --> api
+    p3 --> mq
+    api --> mysql
+    api --> redis
+    api --> uploads
+    worker --> mysql
+    worker --> mq
+    worker --> redis
+```
+
+- 镜像 `gostream-api:dev` 用多阶段构建：Node 构建前端，Go 编出 `gostream`、`gostream-worker`、`gostream-cleanup-uploads` 三个静态程序，最后放进 debian bookworm slim，用非 root 用户（10001）运行；API 同时提供前端的构建产物。
+- api 等 mysql 和 redis 健康以后才启动，worker 等 mysql、rabbitmq、redis；五个服务都是 `restart: unless-stopped`。api 和 worker 收到 SIGTERM 后优雅退出（Compose 最多等 10 秒）：API 先关掉推送连接再关 HTTP 服务，worker 没确认的消息随连接关闭回到队列。
+- MySQL 只在数据卷为空的第一次启动时执行 `scripts/schema.sql`；已有的卷要手动执行 `scripts/migrations/` 里新的迁移。
+- 宿主机上另外还开着 MySQL（13307）、Redis（16379）、AMQP（15673），都只在 127.0.0.1，方便本机工具连。密码都在 Git 忽略的 `.env.compose` 里。
+- 性能测量（`scripts/feed-benchmark.sh`）和故障演练（`scripts/fault-drill.sh`）各起一个随机名字的一次性项目，不碰这个开发环境。
+
+## 4. 数据表
+
+```mermaid
+erDiagram
+    USERS ||--o{ VIDEOS : "发布"
+    USERS ||--o{ UPLOADS : "上传"
+    USERS ||--o{ VIDEO_LIKES : "点赞"
+    VIDEOS ||--o{ VIDEO_LIKES : "被赞"
+    USERS ||--o{ VIDEO_COMMENTS : "评论"
+    VIDEOS ||--o{ VIDEO_COMMENTS : "下面的评论"
+    USERS ||--o{ FOLLOWS : "关注别人"
+    USERS ||--o{ FOLLOWS : "被关注"
+    USERS ||--o{ NOTIFICATIONS : "收到"
+    USERS ||--o{ NOTIFICATIONS : "触发"
+    VIDEOS ||--o{ NOTIFICATIONS : "关于"
+    USERS {
+        bigint id PK
+        varchar username UK
+        varchar password_hash "bcrypt"
+    }
+    VIDEOS {
+        bigint id PK
+        bigint author_id FK
+        varchar title
+        varchar play_url
+        varchar cover_url
+        timestamp created_at "和 id 组成索引，给最新流分页"
+    }
+    UPLOADS {
+        bigint id PK
+        bigint user_id FK
+        varchar saved_name UK
+        varchar file_type "video 或 cover"
+        varchar status "pending、published、deleting"
+    }
+    VIDEO_LIKES {
+        bigint user_id PK
+        bigint video_id PK
+    }
+    VIDEO_COMMENTS {
+        bigint id PK
+        bigint video_id FK
+        bigint user_id FK
+        varchar content
+    }
+    FOLLOWS {
+        bigint follower_id PK
+        bigint followee_id PK
+    }
+    OUTBOX_EVENTS {
+        bigint id PK
+        varchar event_type "like.created、comment.created"
+        json payload "只存 ID"
+        timestamp published_at "NULL 表示还没发出"
+    }
+    NOTIFICATIONS {
+        bigint id PK
+        bigint recipient_id FK
+        bigint actor_id FK
+        bigint event_id "和 recipient_id 唯一"
+        bigint video_id FK
+        bigint comment_id
+        timestamp read_at "NULL 表示未读"
+    }
+```
+
+- 删除视频时，它的点赞、评论和通知由外键级联删除；文件不删。
+- `video_likes`、`follows` 用联合主键防止重复，`follows` 还有“不能关注自己”的 CHECK 约束。
+- `outbox_events` 不和别的表建外键：它只是待发送的事件，发出满 7 天由投递员删除；`notifications.event_id` 也就不设外键，靠和 `recipient_id` 的唯一键去重。`notifications.comment_id` 不设外键，评论删了通知还在，页面显示“评论已删除”。
+- 只有 `scripts/schema.sql` 一个初始建表脚本，已有的库按 `scripts/migrations/` 的编号手动升级（目前到 009）。
+
+## 5. 主要的设计取舍
+
+| 决定 | 为什么 | 代价 | 记录在哪 |
+| --- | --- | --- | --- |
+| 点赞、评论和事件同一个事务写进发件箱，再由 worker 投递，而不是在请求里直接发 MQ | 点赞成功和“要发通知”要么都发生、要么都不发生；RabbitMQ 挂了也不影响点赞 | 通知至少晚一个轮询间隔（1 秒）；发件箱要定期清理 | 开发记录“事件发件箱（M4 第一步）”“投递员 worker（M4 第二步）” |
+| 最少一次投递，消费者靠唯一键做到幂等 | 投递员和消费者崩溃、重连时都可能重复，与其避免重复，不如让重复无害 | 每个消费者都要能安全地重复处理 | 开发记录“通知消费者（M4 第三步）”，[故障演练](15_fault_drills.md)演练 4 |
+| 实时提醒用 Redis 发布订阅加进程内 Hub，推送只是提示 | worker 和 API 是不同的进程，API 也可能有多个实例；数据以 MySQL 为准，提示丢了不丢数据 | 提示可能丢（Redis 卡住时实测会丢），页面靠重连和轮询补 | 开发记录“实时提醒（M4 第五步）”，故障演练演练 2 |
+| SSE 而不是 WebSocket | 只需要服务端到浏览器的单向提示，走普通 HTTP；用 fetch 带 Authorization，不把 token 放进 URL | HTTP/1.1 下每个标签页占一个连接，所以页面在后台时断开改轮询；每人最多 5 条 | 同上 |
+| 15 分钟的 JWT 加服务端会话 | 带会话 ID、每个请求查一次 Redis，退出立刻生效；refresh token 轮换，旧的再出现就注销整个会话 | 每个请求多一次 Redis 调用；Redis 故障时只能按签名放行 | 开发记录“登录会话：刷新与撤销” |
+| 时间线只缓存最新 500 条的顺序和公开字段 | 点赞数变得快，不缓存；发布、删除时整条失效，singleflight 防止同时重建 | 命中时仍要两条 MySQL 查询，实测单个请求不比不开缓存快，它的作用是给数据库减压 | 开发记录“最新流时间线缓存”，[缓存测量](14_feed_cache_benchmark.md) |
+| 详情两级缓存加空值缓存 | 热门视频在进程内留 5 秒，Redis 供多实例共用；不存在的 ID 缓存 30 秒，防止反复穿透 | 进程内缓存最多 5 秒不一致 | 开发记录“视频详情缓存” |
+| 固定窗口限流，计数放 Redis，故障时改单机计数 | 多实例共用额度；一个 MULTI 里 INCR、EXPIRE NX、PTTL，实现简单 | 窗口交界处可能放过约两倍的突发；Redis 故障时各实例各算各的 | 开发记录“限流” |
+| 分片上传：会话在 Redis，分片在磁盘，合并带锁 | 大文件能续传、能取消；同时到达的合并只做一次 | 依赖 Redis；要清理遗留的分片目录 | 开发记录 M5 的四节 |
+| 连接池参数和 `interpolateParams` 按实测来定 | 默认只留 2 个空闲连接，高并发时耗尽本地端口；参数一次发出少等一次回复 | 连接一直开着；只适用于 utf8mb4 这类安全的字符集 | 缓存测量第 10、11 节 |
+| 指标和 pprof 放在单独的调试端口 | 公开端口不暴露进程内部情况；只映射到 127.0.0.1 | 多一个端口和配置项 | 开发记录“指标与 pprof（M6 第三步）” |
+
+还没做的（见 README 的“已知问题和限制”）：请求和查询的超时、客户端取消的单独处理、Redis 的熔断、多实例部署、文件的回收和定时清理。
