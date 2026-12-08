@@ -33,7 +33,7 @@ flowchart LR
     worker -- "发布“有新通知”" --> redis
 ```
 
-API 是一个进程，按业务分包（用户、视频、Feed、关注、通知），每个请求依次经过请求 ID、访问日志、指标、panic 恢复、请求体限制等中间件。点赞成功时，点赞和一条发件箱事件在同一个 MySQL 事务里提交；worker 再把事件投递到 RabbitMQ、写成通知，写好以后经 Redis 发布订阅提示 API，API 推给作者开着的页面。业务数据都以 MySQL 为准，Redis 里是缓存、限流计数、登录和上传会话、通知提示这类能重建或重来的状态，Redis 出问题时读请求改查 MySQL。组件、四条关键流程的时序图、部署和数据表见[架构说明](docs/learning/17_architecture.md)。
+API 是一个进程，按业务分包（用户、视频、Feed、关注、通知），每个请求依次经过请求 ID、访问日志、指标、panic 恢复、截止时间（普通请求 10 秒）、请求体限制等中间件。点赞成功时，点赞和一条发件箱事件在同一个 MySQL 事务里提交；worker 再把事件投递到 RabbitMQ、写成通知，写好以后经 Redis 发布订阅提示 API，API 推给作者开着的页面。业务数据都以 MySQL 为准，Redis 里是缓存、限流计数、登录和上传会话、通知提示这类能重建或重来的状态，Redis 出问题时读请求改查 MySQL。组件、四条关键流程的时序图、部署和数据表见[架构说明](docs/learning/17_architecture.md)。
 
 ## 技术栈
 
@@ -79,7 +79,7 @@ docker compose --env-file .env.compose up -d --build --wait --wait-timeout 180
 都是单机 Docker Desktop（16 个 CPU）上的结果，不是生产数据；方法、完整数字和限制见链接。
 
 - Feed 首页（[缓存测量](docs/learning/14_feed_cache_benchmark.md)）：测出连接池用的是 `database/sql` 的默认值（只留 2 个空闲连接），设好参数以后，32 个并发时每秒成功的请求从 2983 提到 7290（不开缓存）、从 3748 提到 8521（缓存命中），失败从 6.89%、5.55% 降到 0；再让带参数的查询一次发出（`interpolateParams`），同一镜像前后对比又提高 30%～42%。缓存命中在 32 个并发时比不开缓存多成功 12%，每秒 200 个请求时反而慢约 0.1 毫秒：这个缓存的作用是给数据库减压。
-- 故障（[故障演练](docs/learning/15_fault_drills.md)）：6 个演练 53 项检查全部通过。停掉或卡住 Redis 时首页、详情仍然 200，登录明确返回 503；RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞和通知都不丢不重。
+- 故障（[故障演练](docs/learning/15_fault_drills.md)）：6 个演练 56 项检查全部通过（加固第一步以后）。停掉或卡住 Redis 时首页、详情仍然 200，登录明确返回 503；RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞和通知都不丢不重。演练发现的两个问题修好以后，同一个演练前后对比：表被锁住 15 秒时，客户端放弃的 32 个请求从记成 500 和 ERROR 变成 499 和 WARN，MySQL 里等锁的连接从一直累积到 33 个变成停在 20 个左右、解锁之前清零。
 
 ## 测试与验证
 
@@ -94,7 +94,7 @@ scripts/integration-test.sh
 
 ## 已知问题和限制
 
-- 故障演练发现、还没修的：客户端放弃的请求被记成 500 和 ERROR；查询没有超时，表被长时间锁住时，客户端放弃以后 MySQL 里的查询还在等；Redis 卡住（不是停掉）期间产生的通知，页面要等下一条通知或重新连接才看到；Redis 故障时没有熔断，每次调用最多等 1 秒。详见[故障演练](docs/learning/15_fault_drills.md)第 9 节。
+- 故障演练发现、还没修的：Redis 卡住（不是停掉）期间产生的通知，页面要等下一条通知或重新连接才看到；Redis 故障时没有熔断，每次调用最多等 1 秒；RabbitMQ 恢复以后，worker 最坏还要等约 30 秒才重试。已修的两条（客户端取消、查询超时）也有边界：`lock_wait_timeout` 只管表锁，行锁和本身很慢的查询在 MySQL 那边没有上限；MySQL 也察觉不到客户端已经走了，只是每个等锁的查询最多等 5 秒。详见[故障演练](docs/learning/15_fault_drills.md)第 9、10 节。
 - 只有单机上的测量和演练，没有生产流量，也没有多实例部署。
 - 删除作品只删数据库记录，不删文件；媒体文件公开可读，没发布的文件知道地址也能访问。
 - 过期上传和遗留分片的清理是手动命令，没有定时任务。
@@ -186,12 +186,14 @@ Copy-Item .env.example .env
 如果已有 `.env`，不要重复复制覆盖。编辑 `.env`：
 
 ```dotenv
-GOSTREAM_DSN="root:YOUR_PASSWORD@tcp(127.0.0.1:13306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=true"
+GOSTREAM_DSN="root:YOUR_PASSWORD@tcp(127.0.0.1:13306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=true&lock_wait_timeout=5"
 JWT_SECRET=REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES
 GOSTREAM_FEED_CURSOR_SECRET=REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_BYTES
 ```
 
 DSN 里的 `interpolateParams=true` 让驱动把查询的参数转义后拼进 SQL，一次发出去；不加时每条带参数的查询要在 MySQL 上准备、执行、关闭，多等一次回复。它要求 `charset=utf8mb4` 这类安全的字符集（GBK、Big5 等会被驱动拒绝）。已有的 `.env` 没有它也能用，只是慢一点。Compose 里默认打开，见[开发记录](docs/learning/16_development_log.md)的“查询参数和细桶（M6 第四步的后续）”。
+
+`lock_wait_timeout=5` 由驱动在每个连接上设成会话变量：查询等表锁（`LOCK TABLES`、DDL 造成的元数据锁）最多 5 秒，之后 MySQL 返回错误 1205；MySQL 的默认值是一年，而客户端走了 MySQL 也察觉不到，查询会一直等到锁放开。Compose 里的 API 和 worker 都带着它，见开发记录的“超时与客户端取消（加固第一步）”。
 
 可选：设置 `GOSTREAM_REDIS_ADDR`（例如 `127.0.0.1:16379`）和 `GOSTREAM_REDIS_PASSWORD` 启用 Redis：缓存、所有实例共用的限流计数和登录会话。不设置时缓存关闭、直接读写 MySQL，限流计数和登录会话只存在本进程内存（API 重启后需要重新登录）。Compose 中的 API 已配置为 `redis:6379`，密码取自 `.env.compose`。
 
@@ -427,7 +429,8 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `internal/user/password.go` | bcrypt 哈希生成和校验 |
 | `internal/database/mysql.go`、`gorm.go` | 创建 MySQL 连接池、检查连接并初始化 GORM |
 | `internal/httpx/http.go` | 完整请求体限制、multipart 临时文件清理和公开媒体访问 |
-| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`）、访问日志（`accesslog.go`）、panic 恢复（`recovery.go`）、HTTP 指标中间件（`metrics.go`）和调试端口的路由（`debug.go`），这六个文件由用户编写；JSON 日志器和日志级别（`logger.go`），带 Go 运行时和进程指标的指标仓库（`registry.go`），最新流时间线的两个计数器（`timeline_metrics.go`） |
+| `internal/httpx/timeout.go` | 请求截止时间中间件：给请求的 context 设截止时间，结束时把原来的请求放回去（用户编写；`cmd/server` 给普通请求 10 秒，推送、上传、合并和媒体文件跳过） |
+| `internal/observe/` | 请求 ID 中间件（`requestid.go`）、给日志加 `request_id` 的 slog Handler（`handler.go`，客户端断开的请求把 ERROR 降成 WARN）、访问日志（`accesslog.go`，客户端断开的 5xx 记成 499）、panic 恢复（`recovery.go`）、HTTP 指标中间件（`metrics.go`）和调试端口的路由（`debug.go`），这六个文件由用户编写；JSON 日志器和日志级别（`logger.go`），带 Go 运行时和进程指标的指标仓库（`registry.go`），最新流时间线的两个计数器（`timeline_metrics.go`） |
 | `internal/auth/jwt.go` | access token（JWT）签发和验证：带会话 ID，15 分钟有效 |
 | `internal/auth/session.go` | 登录会话：Redis 与进程内存两种存储，refresh token 轮换、重复使用检测和删除 |
 | `internal/auth/middleware.go` | Bearer token 鉴权中间件：验证签名后确认会话仍在，把用户 ID、会话 ID 和 token 过期时间放进上下文 |

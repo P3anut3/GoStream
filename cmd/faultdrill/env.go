@@ -50,13 +50,16 @@ type durations struct {
 	rabbitDown time.Duration // RabbitMQ stopped
 	workerDown time.Duration // from killing the worker to starting it
 	lockHold   time.Duration // tables locked
+	// lockRequests is the first part of the lock, in which clients give up on requests. It ends more
+	// than lockWaitTimeout before the unlock, so that MySQL's giving up shows before the unlock.
+	lockRequests time.Duration
 }
 
 var (
 	normalDurations = durations{before: 10 * time.Second, after: 20 * time.Second, redisDown: 30 * time.Second,
-		rabbitDown: 60 * time.Second, workerDown: 10 * time.Second, lockHold: 8 * time.Second}
+		rabbitDown: 60 * time.Second, workerDown: 10 * time.Second, lockHold: 15 * time.Second, lockRequests: 8 * time.Second}
 	quickDurations = durations{before: 3 * time.Second, after: 8 * time.Second, redisDown: 10 * time.Second,
-		rabbitDown: 15 * time.Second, workerDown: 5 * time.Second, lockHold: 4 * time.Second}
+		rabbitDown: 15 * time.Second, workerDown: 5 * time.Second, lockHold: 10 * time.Second, lockRequests: 3 * time.Second}
 )
 
 // account is a user the drills registered. Its token changes when it signs in again, possibly while

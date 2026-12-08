@@ -158,9 +158,10 @@ const (
 		"worker 的发送和消费各自从 1 秒开始翻倍重试，最长隔 30 秒，所以 RabbitMQ 回来后可能还要等最多约 30 秒。"
 	workerIntro = "粉丝每秒点赞 3 次，`docker compose kill --signal SIGKILL worker`（不给它收尾的机会，相当于进程崩溃或被 OOM 杀掉），过一会儿再启动。" +
 		"预期：没确认的消息回到队列，没标记已发送的事件留在发件箱，worker 重启后重新处理；同一事件投递两次会撞上通知表的唯一键，所以作者的每个点赞事件正好一条通知。"
-	lockIntro = "用 root 的一个连接执行 `LOCK TABLES videos WRITE, users WRITE, video_likes WRITE` 并保持一段时间，相当于长事务或 DDL 把表锁住：MySQL 活着、能连上，但读这些表的查询会一直等。" +
-		"期间每 250 毫秒发一个游客首页请求，客户端 300 毫秒就放弃（像用户等不及关掉页面）；另发一个愿意等 30 秒的请求，最后看就绪检查。" +
-		"这一项不跑背景请求。它主要是看清现状：API 没有给查询设超时，也没有区分“客户端主动断开”和“服务器出错”。"
+	lockIntro = "用 root 的一个连接执行 `LOCK TABLES videos WRITE, users WRITE, video_likes WRITE` 并保持一段时间，相当于长事务或 DDL 把表锁住：MySQL 活着、能连上，但读这些表的查询要等锁。" +
+		"开头一段时间里每 250 毫秒发一个游客首页请求，客户端 300 毫秒就放弃（像用户等不及关掉页面）；另发一个愿意等 30 秒的请求，再看就绪检查。这一项不跑背景请求。" +
+		"预期：放弃的请求记成 499、WARN，不算服务器出错；API 的 MySQL 会话设了 lock_wait_timeout=5，每个查询最多等 5 秒就放弃（错误 1205），" +
+		"所以 MySQL 里等锁的连接封顶在 20 个左右、解锁之前就清零，愿意等的请求在约 5 秒时收到 500，不再跟着锁一起等。"
 	sseIntro = "4 个用户各开 5 条推送连接（每人最多 5 条），再给作者开第 6 条，然后全部断开。" +
 		"预期：第 6 条返回 429；断开以后，“正在处理的请求数”和 goroutine 数回到打开之前，作者还能再开 5 条（hub 里的登记都删掉了）。不跑背景请求。"
 )
@@ -633,7 +634,7 @@ func (e *drillEnv) mysqlLock(ctx context.Context) drillResult {
 			return e.api.get(context.Background(), "/feed?limit=10", "", 30*time.Second)
 		})
 	}()
-	impatient := max(int((hold-3*time.Second)/(250*time.Millisecond)), 1)
+	impatient := max(int(e.d.lockRequests/(250*time.Millisecond)), 1)
 	for range impatient {
 		p.fire(kindImpatient, func() (int, error) {
 			return e.api.get(context.Background(), "/feed?limit=10", "", 300*time.Millisecond)
@@ -644,7 +645,8 @@ func (e *drillEnv) mysqlLock(ctx context.Context) drillResult {
 			return r
 		}
 	}
-	r.event(r.origin, "每 250 毫秒发一个 300 毫秒就放弃的游客首页请求，共 %d 个；另发一个等 30 秒的", impatient)
+	lastImpatient := time.Now()
+	r.event(r.origin, "前 %s每 250 毫秒发一个 300 毫秒就放弃的游客首页请求，共 %d 个；另发一个等 30 秒的", formatSeconds(e.d.lockRequests), impatient)
 	at := time.Now()
 	ready := p.once(kindReady, func() (int, error) { return e.api.get(context.Background(), "/readyz", "", 3*time.Second) })
 	live := p.once(kindLive, func() (int, error) { return e.api.get(context.Background(), "/healthz", "", 3*time.Second) })
@@ -685,11 +687,30 @@ func (e *drillEnv) mysqlLock(ctx context.Context) drillResult {
 	r.expectAll(kindImpatient, r.origin, unlocked, "超时", "锁住期间，放弃得快的请求都没等到响应（说明锁确实挡住了首页的查询）")
 	waited := between(r.samples, kindPatient, r.origin, unlocked)
 	seen := patientOutcome
+	var waitedFor time.Duration
 	if len(waited) == 1 {
-		seen = fmt.Sprintf("%s，用了 %s", patientOutcome, formatLatency(waited[0].latency))
+		waitedFor = waited[0].latency
+		seen = fmt.Sprintf("%s，用了 %s", patientOutcome, formatLatency(waitedFor))
 	}
-	r.expect(patientOutcome == "200", "愿意等的请求在解锁后成功", seen)
+	r.expect(patientOutcome == "500" && waitedFor >= lockWaitTimeout-time.Second && waitedFor <= lockWaitTimeout+3*time.Second,
+		"愿意等的请求在约 "+formatSeconds(lockWaitTimeout)+"时收到 500（MySQL 不再等锁），不跟着锁一直等", seen)
 	r.expect(after == "200", "解锁后游客首页恢复（200）", after)
+	feed499 := s1.value(metricRequests, "route", "/feed", "status", "499") - s0.value(metricRequests, "route", "/feed", "status", "499")
+	feed500 := s1.value(metricRequests, "route", "/feed", "status", "500") - s0.value(metricRequests, "route", "/feed", "status", "500")
+	r.expect(feed499 == float64(impatient) && feed500 <= 1, "放弃的请求在指标里记成 499，不算 500（500 只有等满的那一个）",
+		fmt.Sprintf("放弃了 %d 个；499 多了 %.0f 个，500 多了 %.0f 个", impatient, feed499, feed500))
+	top, _ := peak(points)
+	limit := int(lockWaitTimeout/(250*time.Millisecond)) + 3
+	r.expect(top.value <= limit, fmt.Sprintf("MySQL 里等锁的连接封顶在 %d 个以内（每个查询最多等 %s）", limit, formatSeconds(lockWaitTimeout)),
+		fmt.Sprintf("最多 %d 个", top.value))
+	zeroAt := time.Time{}
+	for _, p := range points {
+		if p.at.After(lastImpatient) && p.value == 0 {
+			zeroAt = p.at
+			break
+		}
+	}
+	r.expect(!zeroAt.IsZero() && zeroAt.Before(unlocked), "解锁之前，等锁的连接就清零了（MySQL 自己放弃等锁）", zeroState(zeroAt, unlocked, r.origin))
 	r.expect(clearErr == nil, "解锁后 10 秒内，MySQL 里不再有等锁的连接", clearState(cleared, unlocked, clearErr))
 
 	if ready == "200" {
@@ -697,27 +718,45 @@ func (e *drillEnv) mysqlLock(ctx context.Context) drillResult {
 	} else {
 		r.note("就绪检查 /readyz 在锁住期间返回 %s。", ready)
 	}
-	feed500 := s1.value(metricRequests, "route", "/feed", "status", "500") - s0.value(metricRequests, "route", "/feed", "status", "500")
-	if feed500 > 0 {
-		r.note("客户端放弃了 %d 个请求，API 的指标里 /feed 多了 %.0f 个 500（访问日志的级别见下面的日志）：用户主动断开被算成了服务器出错，会拉高 5xx 错误率、触发告警。",
-			impatient, feed500)
+	if feed500 > 1 {
+		r.note("客户端放弃了 %d 个请求，API 的指标里 /feed 多了 %.0f 个 500：用户主动断开被算成了服务器出错，会拉高 5xx 错误率、触发告警。", impatient, feed500)
 	} else {
-		r.note("客户端放弃了 %d 个请求，API 的指标里 /feed 没有多出 500。", impatient)
+		r.note("客户端放弃了 %d 个请求，API 的指标里 /feed 的 499 多了 %.0f 个、500 多了 %.0f 个；访问日志里放弃的请求是 WARN（见下面的日志）。", impatient, feed499, feed500)
 	}
-	top, _ := peak(points)
 	waiting := fmt.Sprintf("MySQL 里等锁的 API 连接（performance_schema.processlist，每 0.25 秒读一次）：最多 %d 个；%s。", top.value, formatPoints(points, r.origin, time.Second))
-	if top.value > 1 {
-		waiting += "等锁的连接不止那个愿意等的请求：客户端放弃以后，API 那边的请求结束了，MySQL 里的查询却还在等锁。"
+	if top.value > limit {
+		waiting += "客户端放弃以后，API 那边的请求结束了，MySQL 里的查询却还在等锁，越积越多，直到解锁。"
+	} else {
+		waiting += "每个查询最多等 " + formatSeconds(lockWaitTimeout) + "就放弃，客户端每秒放弃 4 个，所以停在这个数附近；不再有新请求以后，几秒内清零。"
 	}
 	r.note("%s", waiting)
 	r.note("锁住期间 API 的连接池（go_sql_*）：打开 %.0f 个，使用中 %.0f 个，空闲 %.0f 个；整个演练里等空闲连接 %.0f 次。",
 		during.value("go_sql_open_connections"), during.value("go_sql_in_use_connections"), during.value("go_sql_idle_connections"),
 		s1.value("go_sql_wait_count_total")-s0.value("go_sql_wait_count_total"))
-	if len(waited) == 1 && patientOutcome == "200" {
-		r.note("愿意等的请求用了 %s，锁住多久它就等多久：API 没有给查询设超时。", formatLatency(waited[0].latency))
+	switch {
+	case len(waited) == 1 && patientOutcome == "200":
+		r.note("愿意等的请求用了 %s，锁住多久它就等多久：查询没有超时。", formatLatency(waitedFor))
+	case len(waited) == 1 && patientOutcome == "500":
+		r.note("愿意等的请求在 %s 时收到 500：MySQL 等锁到 lock_wait_timeout 就放弃（错误 1205），请求不再跟着锁一起等。", formatLatency(waitedFor))
 	}
 	e.addLogs(ctx, &r, false)
 	return r
+}
+
+// lockWaitTimeout is the lock_wait_timeout that compose.yaml gives the MySQL sessions of the API: a
+// query waits at most this long for a table lock, then fails with error 1205.
+const lockWaitTimeout = 5 * time.Second
+
+// zeroState says when the waiting connections went down to none, relative to origin, and whether that
+// was before the unlock.
+func zeroState(zeroAt, unlocked, origin time.Time) string {
+	if zeroAt.IsZero() {
+		return "没有清零"
+	}
+	if !zeroAt.Before(unlocked) {
+		return fmt.Sprintf("解锁（%s）以后才清零", offset(unlocked, origin))
+	}
+	return fmt.Sprintf("在 %s 清零，%s 才解锁", offset(zeroAt, origin), offset(unlocked, origin))
 }
 
 func clearState(cleared, since time.Time, err error) string {

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"gostream/internal/testutil/mysqltest"
 )
 
@@ -66,5 +68,49 @@ func TestOpenGORMUsesThePool(t *testing.T) {
 	var one int
 	if err := db.Raw("SELECT 1").Scan(&one).Error; err != nil || one != 1 {
 		t.Fatalf("GORM answers through it: %d, %v", one, err)
+	}
+}
+
+// TestLockWaitTimeoutFromTheDSN checks what compose.yaml relies on: a lock_wait_timeout parameter in
+// the DSN becomes a session variable of every connection (the driver sets unknown parameters as
+// system variables), and a query that waits for a table lock (LOCK TABLES, DDL) then gives up after
+// that many seconds with error 1205, while the lock is still held.
+func TestLockWaitTimeoutFromTheDSN(t *testing.T) {
+	db := mysqltest.New(t)
+	ctx := context.Background()
+	holder, err := db.DB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if _, err := holder.ExecContext(ctx, "LOCK TABLES users WRITE"); err != nil {
+		t.Fatal(err)
+	}
+	defer holder.ExecContext(ctx, "UNLOCK TABLES")
+
+	config, err := mysql.ParseDSN(db.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Params = map[string]string{"lock_wait_timeout": "1"}
+	pool, err := OpenDB(config.FormatDSN(), Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var seconds int
+	if err := pool.QueryRowContext(ctx, "SELECT @@SESSION.lock_wait_timeout").Scan(&seconds); err != nil || seconds != 1 {
+		t.Fatalf("the session's lock_wait_timeout is %d (%v), want 1 from the DSN", seconds, err)
+	}
+	start := time.Now()
+	var n int
+	err = pool.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&n)
+	elapsed := time.Since(start)
+	var mysqlErr *mysql.MySQLError
+	if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1205 {
+		t.Fatalf("a query on the locked table returned %v, want error 1205 (lock wait timeout)", err)
+	}
+	if elapsed < 900*time.Millisecond || elapsed > 5*time.Second {
+		t.Fatalf("the query gave up after %v, want about a second", elapsed)
 	}
 }

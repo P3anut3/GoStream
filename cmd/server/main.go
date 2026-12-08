@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -209,6 +210,26 @@ func newRedisClient(addr, password string) *redis.Client {
 	})
 }
 
+// requestTimeout 是普通请求的截止时间。正常情况下这些请求几毫秒就完成，碰到 10 秒只会是依赖卡住了：
+// 到点放弃，占着的数据库连接和 goroutine 就放开了，不会越积越多。
+const requestTimeout = 10 * time.Second
+
+// longRequests 是不设截止时间的路由：推送连接要一直开着；上传要等客户端把文件传完，慢的网络上会超过 10 秒；
+// 合并有自己的超时（video.ChunkMergeTimeout），而且故意不随请求取消。
+var longRequests = map[string]bool{
+	"/notifications/stream":               true,
+	"/uploads/videos":                     true,
+	"/uploads/covers":                     true,
+	"/uploads/sessions/:id/chunks/:index": true,
+	"/uploads/sessions/:id/complete":      true,
+}
+
+// longRequest 说明一个请求要不要跳过截止时间：上面这些路由，以及 /media 下的视频、封面文件（大文件下载可能很久）。
+func longRequest(c *gin.Context) bool {
+	route := c.FullPath()
+	return longRequests[route] || strings.HasPrefix(route, "/media/")
+}
+
 // newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询；
 // metrics 为 nil（多数测试）时不记指标。/metrics 和 /debug/pprof 不在这里：它们只在调试端口上。
 func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, metrics *appMetrics) *gin.Engine {
@@ -226,6 +247,9 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	router.Use(observe.Recovery(logger))
 	router.SetTrustedProxies(nil)
 	router.MaxMultipartMemory = 8 * 1024 * 1024
+	// 截止时间要在请求体限制外面：Timeout 在请求结束时把原来的请求放回去，BodyLimit 要在这之前，
+	// 用它看到的那个请求删掉 multipart 的临时文件。
+	router.Use(httpx.Timeout(requestTimeout, longRequest))
 	router.Use(httpx.BodyLimit(101 * 1024 * 1024))
 
 	// 登录会话：有 Redis 时存进 Redis（所有实例共用，重启不丢）；没有 Redis 时存在本进程内存（重启后要重新登录）。

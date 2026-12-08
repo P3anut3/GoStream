@@ -15,7 +15,7 @@ function find() { if (/^[1-9][0-9]*$/.test(lookup.value)) void router.push(`/vid
 </script>
 <template>
   <section class="intro"><div><span class="eyebrow">YOUR VIDEO SPACE</span><h1>每一个片段，都值得分享<span class="orange">。</span></h1><p>上传、整理和播放，把你的故事留在这里。</p></div><RouterLink class="button primary" to="/publish">＋ 发布视频</RouterLink></section>
-  <section class="feature-strip"><span class="strip-icon">↗</span><div><strong>从灵感，到你的第一支视频</strong><p>选择一个 MP4，添加标题，即可开始。单个文件最大 100 MiB。</p></div><RouterLink class="text-button" to="/publish">开始上传 →</RouterLink></section>
+  <section class="feature-strip"><span class="strip-icon">↗</span><div><strong>从灵感，到你的第一支视频</strong><p>选择一个 MP4，添加标题，即可开始；大文件会分片上传，最大 1 GiB。</p></div><RouterLink class="text-button" to="/publish">开始上传 →</RouterLink></section>
   <section aria-labelledby="library-title">
     <div class="toolbar"><div class="heading"><h2 id="library-title">{{ mine ? '我的视频' : following ? '关注' : '视频库' }}</h2><span class="badge">{{ mine ? '本页' : '已加载' }} {{ library.videos.length }} 条</span></div><div class="tools"><form class="lookup" @submit.prevent="find"><label class="sr-only" for="lookup-id">按视频 ID 查找</label><input id="lookup-id" v-model="lookup" inputmode="numeric" pattern="[1-9][0-9]*" required placeholder="输入视频 ID" /><button aria-label="查找视频">↗</button></form><button class="icon-button" aria-label="刷新列表" @click="library.load()">↻</button></div></div>
     <p v-if="library.error" class="form-message" role="alert">{{ library.error }} <button class="text-button" @click="library.load()">刷新重试</button></p>

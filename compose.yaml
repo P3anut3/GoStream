@@ -68,7 +68,10 @@ services:
       # interpolateParams: the driver escapes a query's arguments into the SQL and sends one statement,
       # instead of preparing, executing and closing it on the server. utf8mb4 is a charset for which
       # that is safe. COMPOSE_MYSQL_INTERPOLATE_PARAMS=false turns it off, to measure the difference.
-      GOSTREAM_DSN: "gostream:${COMPOSE_MYSQL_PASSWORD:?Run scripts/init-compose-env.ps1 first}@tcp(mysql:3306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=${COMPOSE_MYSQL_INTERPOLATE_PARAMS:-true}"
+      # lock_wait_timeout: the driver sets it on every connection, and a query then waits at most 5
+      # seconds for a table lock (LOCK TABLES, DDL) before MySQL gives up with error 1205. Without it a
+      # query waits for a year by default, also after the client has gone (see scripts/fault-drill.sh).
+      GOSTREAM_DSN: "gostream:${COMPOSE_MYSQL_PASSWORD:?Run scripts/init-compose-env.ps1 first}@tcp(mysql:3306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=${COMPOSE_MYSQL_INTERPOLATE_PARAMS:-true}&lock_wait_timeout=5"
       JWT_SECRET: ${JWT_SECRET:?Run scripts/init-compose-env.ps1 first}
       GOSTREAM_FEED_CURSOR_SECRET: ${GOSTREAM_FEED_CURSOR_SECRET:?Run scripts/init-compose-env.ps1 first}
       GOSTREAM_REDIS_ADDR: redis:6379
@@ -112,7 +115,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 10s
     environment:
-      GOSTREAM_DSN: "gostream:${COMPOSE_MYSQL_PASSWORD:?Run scripts/init-compose-env.ps1 first}@tcp(mysql:3306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=${COMPOSE_MYSQL_INTERPOLATE_PARAMS:-true}"
+      GOSTREAM_DSN: "gostream:${COMPOSE_MYSQL_PASSWORD:?Run scripts/init-compose-env.ps1 first}@tcp(mysql:3306)/gostream?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=${COMPOSE_MYSQL_INTERPOLATE_PARAMS:-true}&lock_wait_timeout=5"
       GOSTREAM_AMQP_URL: "amqp://${COMPOSE_RABBITMQ_USER:-gostream}:${COMPOSE_RABBITMQ_PASSWORD:?Run scripts/init-compose-env.ps1 first}@rabbitmq:5672/"
       GOSTREAM_REDIS_ADDR: redis:6379
       GOSTREAM_REDIS_PASSWORD: ${COMPOSE_REDIS_PASSWORD:?Run scripts/init-compose-env.ps1 first}

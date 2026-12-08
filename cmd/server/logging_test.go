@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"gostream/internal/database"
+	"gostream/internal/httpx"
 	"gostream/internal/observe"
 
 	"github.com/gin-gonic/gin"
@@ -37,13 +39,17 @@ func TestRouterLogsEachRequestWithItsID(t *testing.T) {
 	router := newRouter(database.WrapSQL(pool), []byte("router-logging-test-secret-at-least-32b"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil)
 
 	// The chain starts with the request ID, then the access log, then Recovery: each layer needs the
-	// ones outside it (gin.Default would put its own text logger and recovery first instead).
-	if len(router.Handlers) < 3 {
+	// ones outside it (gin.Default would put its own text logger and recovery first instead). The
+	// deadline comes before the body limit, which removes multipart files through the request it saw.
+	// Handlers are compared by name: when the compiler inlines a small constructor such as BodyLimit,
+	// each call site gets its own copy of the closure, with the same name but another address.
+	if len(router.Handlers) < 5 {
 		t.Fatalf("the router has %d global middleware", len(router.Handlers))
 	}
-	for i, want := range []gin.HandlerFunc{observe.RequestID(), observe.AccessLog(logger), observe.Recovery(logger)} {
-		if reflect.ValueOf(router.Handlers[i]).Pointer() != reflect.ValueOf(want).Pointer() {
-			t.Fatalf("global middleware %d is not the expected one", i)
+	for i, want := range []gin.HandlerFunc{observe.RequestID(), observe.AccessLog(logger), observe.Recovery(logger),
+		httpx.Timeout(requestTimeout, longRequest), httpx.BodyLimit(1)} {
+		if got, want := funcName(router.Handlers[i]), funcName(want); got != want {
+			t.Fatalf("global middleware %d is %s, want %s", i, got, want)
 		}
 	}
 
@@ -107,4 +113,9 @@ func decodeLogLines(t *testing.T, buf *bytes.Buffer) []map[string]any {
 		lines = append(lines, fields)
 	}
 	return lines
+}
+
+// funcName names a handler, for failure messages.
+func funcName(handler gin.HandlerFunc) string {
+	return runtime.FuncForPC(reflect.ValueOf(handler).Pointer()).Name()
 }

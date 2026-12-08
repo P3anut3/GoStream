@@ -619,4 +619,21 @@ bash scripts/fault-drill.sh
 - 演示彩排：`scripts/demo-screenshots.sh` 起一个随机名字的一次性 Compose 项目，`frontend/scripts/demo-screenshots.mjs` 用 Playwright 让两个账号在各自的浏览器上下文里走一遍演示（发 3 个视频、点赞、评论、关注，检查作者的页面不刷新就出现未读数），截图存到 `docs/learning/images/demo-*.png`，最后打印几行指标；跑完连数据卷一起删掉。三次运行，从点赞或评论到作者页面出现未读数用了 0.84～1.34 秒。
 - 检查：README 和文档里的 10 张 Mermaid 图用 mermaid 11 渲染，没有语法错误；全部 82 个相对链接和图片都存在；文档里的命令、端口、路径和数字逐条和代码、报告核对过。演示里推荐的缩短版故障演练（`-quick -drills redis-stop`）重跑一次，13 项检查全部通过。前端单元测试 79 个通过，类型检查通过。
 
-已知：首页横幅写的“单个文件最大 100 MiB”是普通上传的上限，分片上传最大 1 GiB，页面文案还没跟着改；演示文档里写明了。
+已知：首页横幅写的“单个文件最大 100 MiB”是普通上传的上限，分片上传最大 1 GiB，页面文案还没跟着改；演示文档里写明了。（下一节已改。）
+
+### 超时与客户端取消（加固第一步）
+
+修故障演练发现的前两条问题：客户端放弃的请求被记成 500 和 ERROR；查询没有超时，客户端走了以后 MySQL 里的查询还在等锁。没有数据库迁移，接口不变（499 只出现在日志和指标里，客户端已经断开，收不到）。
+
+- 截止时间：`internal/httpx/timeout.go` 的 `Timeout(d, skip)` 用 `context.WithTimeout` 给请求的 context 设截止时间，`c.Next()` 返回以后（panic 时也一样，用 defer）把原来的 `c.Request` 放回去：派生的 context 在中间件结束时被 cancel，外层的访问日志和指标如果看它，每个 5xx 都会像客户端断开。`cmd/server` 里普通请求 10 秒（`requestTimeout`），`longRequests` 列出跳过的路由：推送连接、普通上传的视频和封面、上传分片、合并（有自己的 `video.ChunkMergeTimeout`，故意不随请求取消），另外 `/media/` 下的文件也跳过。中间件顺序：请求 ID → 访问日志 → 指标 → panic 恢复 → 截止时间 → 请求体限制。截止时间放在请求体限制外面：BodyLimit 用它看到的请求删 multipart 的临时文件，要在 Timeout 把请求换回去之前做完。
+- 499：`observe.ClientClosed(ctx)` 看 context 的错误是不是 `context.Canceled`（客户端断开）；截止时间到了是 `DeadlineExceeded`，不算。访问日志和指标在状态是 5xx、客户端又已经断开时记成 499（`observe.StatusClientClosedRequest`），访问日志用 WARN；客户端断开的请求不管什么状态，访问日志都加 `client_closed: true`。给日志加 `request_id` 的 Handler 遇到这样的 context，把 ERROR 降成 WARN、加同一个字段，所以请求路径上 47 处 `ErrorContext` 不用逐个改。
+- `lock_wait_timeout=5`：加在 `compose.yaml` 里 api 和 worker 的 DSN、`.env.example` 的 DSN 上。go-sql-driver/mysql 把不认识的 DSN 参数当成会话变量，在每个新连接上设好。MySQL 里等表锁（元数据锁）的查询最多等 5 秒，返回错误 1205；默认值是一年。
+- 演练工具：演练 5 改成锁 15 秒、前 8 秒发 32 个放弃得快的请求，检查从 4 项变成 7 项（愿意等的请求从“解锁后成功”改成“约 5 秒收到 500”；新增放弃的请求记成 499、500 最多多 1 个，等锁的连接封顶在 23 个以内，解锁之前清零）；客户端等响应头的上限从 10 秒改成 35 秒，要比最长的 30 秒请求长。
+- 顺带：首页横幅的“单个文件最大 100 MiB”改成“大文件会分片上传，最大 1 GiB”。
+- 代码：`timeout.go` 和 `accesslog.go`、`metrics.go`、`handler.go` 的改动由用户编写，逻辑与参考实现一致；审查时按用户的意思删掉了 `timeout.go` 里文档注释和函数之间的空行（有空行时注释不算这个函数的文档）。`main.go` 的装配、测试、Compose 和 `.env.example`、演练工具和文档由我完成。
+
+前后对比（同一个演练 5，修之前镜像 1516fb309942，修之后 00a7ce89ed84）：放弃的 32 个请求从 32 个 500、32 行 ERROR 变成 32 个 499、WARN；愿意等的请求从 15.00 秒后 200（锁多久等多久）变成 5.00 秒后 500（错误 1205）；MySQL 里等锁的连接从一直涨到 33 个、解锁才清零，变成停在 20 个（最多 21 个）、解锁前 2.2 秒清零。全部六个演练 56 项检查都通过，其余五个的结论不变。要说清楚的一点：MySQL 仍然不知道客户端走了，只是每个等锁的查询最多等 5 秒，所以等锁的线程数大约是“每秒放弃的请求数 × 5 秒”。详见[故障演练](15_fault_drills.md)第 10 节。
+
+已知限制：`lock_wait_timeout` 只管表锁，行锁（`innodb_lock_wait_timeout`，默认 50 秒）和本身很慢的查询在服务端没有上限，截止时间只能让 Go 这边先放弃；截止时间固定 10 秒、不分接口；客户端断开以后这个请求的所有 ERROR 都降成 WARN，包括 panic（按 `client_closed` 还能查到）；修之前、修之后各跑一次。
+
+默认测试覆盖：`Timeout` 设截止时间、跳过、d ≤ 0 时不设、慢的处理拿到 `DeadlineExceeded`、外层中间件拿回原来的请求（panic 时也是）、结束时派生的 context 已取消、客户端取消照样传进来；`ClientClosed` 对正常、取消、截止时间到和 nil 的 context；访问日志的状态、级别和 `client_closed`（断开且 5xx、断开但不是 5xx、截止时间到、正常 5xx）；Handler 降级、不降级和字段只加一次；指标里 499、200、500 的计数；`longRequests` 里都是真实注册的路由，长请求没有截止时间、普通请求有，整个路由把断开的请求记成 499；中间件顺序（按函数名比较：编译器内联以后同一个闭包的地址会不同）；一次性 MySQL 上用 DSN 设 `lock_wait_timeout=1`，会话变量是 1，被 `LOCK TABLES` 挡住的 SELECT 约 1 秒后返回错误 1205；faultdrill 判断“解锁之前清零”的说法（正好在解锁那一刻不算）。变异测试：改错 22 处，全部被抓住。验证：Windows 全量（一次性 MySQL 和 RabbitMQ）483 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）485 个通过、2 个跳过、没有数据竞争；前端 79 个单元测试和类型检查通过；镜像 00a7ce89ed84 的隔离 Compose 真实浏览器验收通过；gostream-dev 只重建 api 和 worker，API 账号的 MySQL 会话 `lock_wait_timeout` 是 5。

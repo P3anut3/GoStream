@@ -96,3 +96,20 @@ func TestStates(t *testing.T) {
 		t.Errorf("cleanupState = %q", got)
 	}
 }
+
+func TestZeroState(t *testing.T) {
+	cases := []struct {
+		zeroAt time.Time
+		want   string
+	}{
+		{time.Time{}, "没有清零"},
+		{at(16), "解锁（+15.0 s）以后才清零"},
+		{at(15), "解锁（+15.0 s）以后才清零"}, // at the unlock itself is not before it
+		{at(13.5), "在 +13.5 s 清零，+15.0 s 才解锁"},
+	}
+	for _, c := range cases {
+		if got := zeroState(c.zeroAt, at(15), at(0)); got != c.want {
+			t.Errorf("zeroState(%v) = %q, want %q", c.zeroAt, got, c.want)
+		}
+	}
+}

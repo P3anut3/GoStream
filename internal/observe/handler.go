@@ -17,9 +17,16 @@ func NewContextHandler(next slog.Handler) *ContextHandler {
 }
 
 // Handle 先加上 request_id，再交给下一层输出。
+// 客户端已经断开时，请求里的操作多半是因为 context 被取消才失败的，不是服务器出了错：
+// 这时把 ERROR 降成 WARN，并加上 client_closed，免得用户关掉页面也触发错误告警。
+// 截止时间到了（context.DeadlineExceeded）仍记 ERROR：那是服务器太慢，要告警。
 func (h *ContextHandler) Handle(ctx context.Context, record slog.Record) error {
 	if id := RequestIDFrom(ctx); id != "" {
 		record.AddAttrs(slog.String("request_id", id))
+	}
+	if record.Level >= slog.LevelError && ClientClosed(ctx) {
+		record.Level = slog.LevelWarn
+		record.AddAttrs(slog.Bool("client_closed", true))
 	}
 	return h.Handler.Handle(ctx, record)
 }

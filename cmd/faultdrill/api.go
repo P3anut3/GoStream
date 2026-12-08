@@ -28,11 +28,13 @@ type apiClient struct {
 
 func newAPIClient(base string) *apiClient {
 	transport := &http.Transport{
-		Proxy:                 nil, // straight to the published port, whatever HTTP_PROXY says
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   256,
-		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		Proxy:               nil, // straight to the published port, whatever HTTP_PROXY says
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 256,
+		IdleConnTimeout:     30 * time.Second,
+		// Opening a notification stream has no deadline of its own until the headers arrive; this bounds
+		// it. It must be longer than every request timeout of the drills (30 seconds at most).
+		ResponseHeaderTimeout: 35 * time.Second,
 	}
 	return &apiClient{base: strings.TrimRight(base, "/"), client: &http.Client{Transport: transport}}
 }

@@ -49,6 +49,7 @@ func NewHTTPMetrics(reg prometheus.Registerer) *HTTPMetrics {
 // 标签值必须只有有限的几种：每种标签组合都是一条时间序列，Prometheus 要为每一条占内存。
 // 所以 route 用路由模板（/videos/:id）而不是实际路径（/videos/42）；method 由客户端决定，
 // 标准方法以外的一律记成 OTHER，否则有人换着花样发请求，就能让时间序列无限增长。
+// 客户端已经断开、处理失败（5xx）的请求记成 499（和访问日志一样），不算进服务器的错误率。
 func Metrics(m *HTTPMetrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		m.inFlight.Inc()
@@ -59,8 +60,12 @@ func Metrics(m *HTTPMetrics) gin.HandlerFunc {
 		if route == "" {
 			route = unmatchedRoute
 		}
+		status := c.Writer.Status()
+		if status >= 500 && ClientClosed(c.Request.Context()) {
+			status = StatusClientClosedRequest
+		}
 		method := metricMethod(c.Request.Method)
-		m.requests.WithLabelValues(method, route, strconv.Itoa(c.Writer.Status())).Inc()
+		m.requests.WithLabelValues(method, route, strconv.Itoa(status)).Inc()
 		m.duration.WithLabelValues(method, route).Observe(time.Since(start).Seconds())
 	}
 }
