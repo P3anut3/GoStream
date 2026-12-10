@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/redis/go-redis/v9"
+	"gostream/internal/breaker"
 	"gostream/internal/config"
 	"gostream/internal/database"
 	"gostream/internal/mq"
@@ -153,6 +155,36 @@ func TestNewSignals(t *testing.T) {
 	message, err := subscription.ReceiveMessage(ctx)
 	if err != nil || message.Payload != `{"recipient_id":9}` {
 		t.Fatalf("the API's channel must get the signal for user 9, got %v, %v", message, err)
+	}
+}
+
+// TestSignalsStopTryingWhileRedisIsDown: the worker's Redis client has the breaker, so once Redis
+// failed often enough a signal fails at once with breaker.ErrOpen, and the consumer does not wait for
+// Redis on every notification.
+func TestSignalsStopTryingWhileRedisIsDown(t *testing.T) {
+	writer := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(writer) })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close() // nothing listens on addr any more
+	signals, done := newSignals(config.RedisConfig{Addr: addr})
+	defer done()
+	ctx := context.Background()
+	for i := range redisBreakerFailures {
+		if err := signals.Publish(ctx, 9); err == nil || errors.Is(err, breaker.ErrOpen) {
+			t.Fatalf("signal %d: %v, want the refused connection", i+1, err)
+		}
+	}
+	start := time.Now()
+	if err := signals.Publish(ctx, 9); !errors.Is(err, breaker.ErrOpen) {
+		t.Fatalf("after %d failures: %v, want breaker.ErrOpen", redisBreakerFailures, err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("an open breaker must fail at once, took %v", elapsed)
 	}
 }
 

@@ -1,11 +1,95 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestSlowRequests(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	samples := []sample{
+		{kind: kindGuestFeed, start: at(1), latency: ms(2)},
+		{kind: kindGuestFeed, start: at(2), latency: ms(300)},
+		{kind: kindGuestFeed, start: at(3), latency: ms(250)},
+		{kind: kindGuestFeed, start: at(9), latency: ms(900)}, // after the window
+		{kind: kindDetail, start: at(4), latency: ms(249)},
+	}
+	got := slowRequests(samples, []string{kindGuestFeed, kindDetail, kindMe}, at(0), at(5), ms(250))
+	if want := "游客首页 2/3、视频详情 0/1、我的信息 /me 0/0"; got != want {
+		t.Errorf("slowRequests = %q, want %q", got, want)
+	}
+}
+
+func TestCloseState(t *testing.T) {
+	for _, c := range []struct {
+		with     bool
+		closedAt time.Time
+		err      error
+		want     string
+	}{
+		{false, time.Time{}, nil, "API 没有熔断的指标"},
+		{true, time.Time{}, errors.New("not within 10s"), "没有关闭（not within 10s）"},
+		{true, at(32.5), nil, "Redis 回来后 2.5 秒关闭"},
+		{true, at(29), nil, "Redis 回来后 0.0 秒关闭"}, // closed before the drill saw Redis back
+	} {
+		if got := closeState(c.with, c.closedAt, at(30), c.err); got != c.want {
+			t.Errorf("closeState(%v, %v, %v) = %q, want %q", c.with, c.closedAt, c.err, got, c.want)
+		}
+	}
+}
+
+// breakerMetrics is /metrics with the breaker in state.
+func breakerMetrics(state string) string {
+	text := "# TYPE gostream_redis_breaker_state gauge\n"
+	for _, s := range []string{"closed", "open", "half_open"} {
+		value := 0
+		if s == state {
+			value = 1
+		}
+		text += fmt.Sprintf("gostream_redis_breaker_state{state=%q} %d\n", s, value)
+	}
+	return text
+}
+
+// metricsEnv returns a drill environment whose /metrics answers with what body returns.
+func metricsEnv(t *testing.T, body func() string) *drillEnv {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body()) }))
+	t.Cleanup(server.Close)
+	return &drillEnv{metrics: &metricsClient{url: server.URL, client: server.Client()}}
+}
+
+func TestWaitBreakerClosed(t *testing.T) {
+	ctx := context.Background()
+	var reads atomic.Int32
+	opening := metricsEnv(t, func() string {
+		if reads.Add(1) <= 3 {
+			return breakerMetrics("open")
+		}
+		return breakerMetrics("closed")
+	})
+	closedAt, with, err := opening.waitBreakerClosed(ctx, 5*time.Second)
+	if !with || err != nil || closedAt.IsZero() || reads.Load() != 4 {
+		t.Fatalf("got %v, %v, %v after %d reads, want the moment it closed, on the 4th read", closedAt, with, err, reads.Load())
+	}
+
+	old := metricsEnv(t, func() string { return metricsBefore })
+	if closedAt, with, err := old.waitBreakerClosed(ctx, 5*time.Second); with || err != nil || !closedAt.IsZero() {
+		t.Fatalf("an API without a breaker: %v, %v, %v", closedAt, with, err)
+	}
+
+	stuck := metricsEnv(t, func() string { return breakerMetrics("half_open") })
+	if _, with, err := stuck.waitBreakerClosed(ctx, 300*time.Millisecond); !with || err == nil {
+		t.Fatalf("a breaker that stays half open: %v, %v, want a timeout", with, err)
+	}
+}
 
 func TestExpectAll(t *testing.T) {
 	r := drillResult{samples: []sample{

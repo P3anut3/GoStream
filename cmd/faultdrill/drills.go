@@ -148,9 +148,11 @@ const (
 		"故障中粉丝每 2 秒点赞一次，并各试一次登录和开始分片上传。" +
 		"预期：首页、详情、/me 改查 MySQL，仍然 200；登录和开始分片上传明确返回 503；点赞照常（限流改用本机计数）；" +
 		"Redis 回来后，API 重新订阅通知频道并提醒所有推送连接，页面会去取未读数。" +
-		"API 和 worker 的每次 Redis 调用建连最多等 1 秒、读写最多等 300 毫秒，这一项也看实际慢了多少。"
+		"API 和 worker 的每次 Redis 调用建连最多等 1 秒、读写最多等 300 毫秒；连续 5 次调用失败以后熔断打开，5 秒内不再访问 Redis、直接降级，之后放一个调用去试探。" +
+		"这一项也看实际慢了多少、熔断在 Redis 回来后多久关上。"
 	redisPauseIntro = "`docker compose pause redis`：进程被冻结，TCP 连接还在、新连接也能建立，但不会有任何应答，相当于 Redis 卡住（比如机器过载）。" +
-		"API 和 worker 的每次 Redis 调用最多等 300 毫秒的读超时（建连最多 1 秒），所以预期结果和停止时一样，只是用到 Redis 的请求都慢下来，不会一直挂着。" +
+		"每次 Redis 调用最多等 300 毫秒的读超时（建连最多 1 秒），连续 5 次失败以后熔断打开，所以预期结果和停止时一样：" +
+		"熔断打开以前的几个请求和每次试探要等满超时，其余的请求不再等 Redis。" +
 		"这一项还要看：卡住期间产生的通知，作者的页面能不能及时知道。"
 	rabbitIntro = "粉丝每秒点赞一次，`docker compose stop rabbitmq`，停一段时间再启动。" +
 		"点赞只写 MySQL：点赞和发件箱事件在同一个事务里，不碰 RabbitMQ。" +
@@ -235,6 +237,19 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 	}
 	r.phases = append(r.phases, phase{name: "恢复后", start: back})
 	s2 := e.metrics.scrape(ctx)
+	// The breaker stays open for up to a cooldown after Redis is back: logging in before it closes
+	// would still get a 503, so the drill waits for it (logins are limited, so it does not retry them).
+	closedAt, withBreaker, closeErr := e.waitBreakerClosed(ctx, breakerCloseTimeout)
+	if err := ctx.Err(); err != nil {
+		return u.abort(err)
+	}
+	if withBreaker {
+		at := time.Now()
+		if closeErr == nil {
+			at = closedAt
+		}
+		r.event(at, "API 的 Redis 熔断：%s", closeState(true, closedAt, back, closeErr))
+	}
 	if err := sleepUntil(ctx, back.Add(2*time.Second)); err != nil {
 		return u.abort(err)
 	}
@@ -270,9 +285,19 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 		r.expect(!first.IsZero() && first.Sub(back) < 10*time.Second,
 			"Redis 恢复后 10 秒内，作者的推送连接收到提示（API 重新订阅以后提醒所有连接）", eventDelay(first, restart)+"（从开始启动算）")
 	}
-
+	opened := s2.value(metricBreakerTransitions, "to", "open") - s1.value(metricBreakerTransitions, "to", "open")
+	r.expect(opened >= 1, "故障中 API 的 Redis 熔断打开过（之后不再每次都等 Redis）", breakerChanges(s1, s2))
 	guest := latencies(between(r.samples, kindGuestFeed, r.origin, restart))
 	detail := latencies(between(r.samples, kindDetail, r.origin, restart))
+	r.expect(percentile(guest, 0.5) < fastMedian && percentile(detail, 0.5) < fastMedian,
+		fmt.Sprintf("故障中游客首页和视频详情的中位数都在 %d 毫秒以内（熔断以后不用等 Redis 的超时）", fastMedian.Milliseconds()),
+		fmt.Sprintf("游客首页 %s，视频详情 %s", formatLatency(percentile(guest, 0.5)), formatLatency(percentile(detail, 0.5))))
+	r.expect(withBreaker && closeErr == nil, "Redis 回来后 "+formatSeconds(breakerCloseTimeout)+"内熔断关闭，重新访问 Redis",
+		closeState(withBreaker, closedAt, back, closeErr))
+
+	r.note("故障中（不含恢复中）用时 %d 毫秒以上的请求（等过 Redis 的超时）：%s。", slowRequest.Milliseconds(),
+		slowRequests(r.samples, background, r.origin, restart, slowRequest))
+	r.note("API 的 Redis 熔断（gostream_redis_breaker_* 的增量）：故障中和恢复中 %s；恢复后 %s。", breakerChanges(s1, s2), breakerChanges(s2, s3))
 	r.note("故障中（不含恢复中）的耗时：游客首页中位数 %s、p99 %s、最长 %s；视频详情中位数 %s、最长 %s。故障前都只要几毫秒。",
 		formatLatency(percentile(guest, 0.5)), formatLatency(percentile(guest, 0.99)), formatLatency(percentile(guest, 1)),
 		formatLatency(percentile(detail, 0.5)), formatLatency(percentile(detail, 1)))
@@ -285,6 +310,59 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 		u.stream.eventsBetween(restart, back), u.stream.eventsBetween(back, r.end.Add(time.Second)), eventDelay(first, restart))
 	e.addLogs(ctx, &r, true)
 	return r
+}
+
+const (
+	// breakerCloseTimeout is how long a Redis drill waits, once Redis is back, for the API's breaker to
+	// close: a cooldown of 5 seconds, a probe, and time for the next request to make it.
+	breakerCloseTimeout = 10 * time.Second
+	// fastMedian is the median that the requests of a Redis drill stay under while Redis is down: with
+	// the breaker open they no longer wait for Redis's timeouts (300 ms to read, 1 second to dial).
+	fastMedian = 50 * time.Millisecond
+	// slowRequest is the latency from which a request counts as one that waited for a Redis timeout.
+	slowRequest = 250 * time.Millisecond
+)
+
+// waitBreakerClosed waits until the API's Redis breaker is closed, reading /metrics every 200 ms for
+// at most timeout. It returns when it saw it closed, and whether the API has a breaker at all: when
+// it has none (an image from before the breaker), it returns at once.
+func (e *drillEnv) waitBreakerClosed(ctx context.Context, timeout time.Duration) (time.Time, bool, error) {
+	if s := e.metrics.scrape(ctx); s.err == nil && !hasBreaker(s) {
+		return time.Time{}, false, nil
+	}
+	at, err := waitFor(ctx, timeout, 200*time.Millisecond, func(ctx context.Context) bool {
+		return breakerState(e.metrics.scrape(ctx)) == "closed"
+	})
+	return at, true, err
+}
+
+// closeState says when the API's Redis breaker closed after Redis came back.
+func closeState(withBreaker bool, closedAt, back time.Time, err error) string {
+	switch {
+	case !withBreaker:
+		return "API 没有熔断的指标"
+	case err != nil:
+		return "没有关闭（" + err.Error() + "）"
+	default:
+		return fmt.Sprintf("Redis 回来后 %s关闭", formatSeconds(max(closedAt.Sub(back), 0)))
+	}
+}
+
+// slowRequests counts, for each kind, the requests that started in [from, to) and took at least
+// limit, out of all of them: "游客首页 7/300、视频详情 9/150".
+func slowRequests(samples []sample, kinds []string, from, to time.Time, limit time.Duration) string {
+	parts := make([]string, 0, len(kinds))
+	for _, kind := range kinds {
+		list := between(samples, kind, from, to)
+		slow := 0
+		for _, s := range list {
+			if s.latency >= limit {
+				slow++
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s %d/%d", kind, slow, len(list)))
+	}
+	return strings.Join(parts, "、")
 }
 
 // streamState says whether a stream is still open, or when and how the server ended it.

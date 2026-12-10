@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"gostream/internal/auth"
+	"gostream/internal/breaker"
 	"gostream/internal/database"
 	"gostream/internal/feed"
 	"gostream/internal/follow"
@@ -64,16 +65,16 @@ func main() {
 	}
 	sqlDB, _ := db.DB()
 	defer sqlDB.Close()
-	redisClient := openRedis(cfg.Redis)
+	// 本进程的指标仓库：HTTP 指标由路由上的 Metrics 中间件记录，最新流时间线的指标由 Feed 服务记录，
+	// Redis 熔断器、连接池、Go 运行时和进程的指标由仓库自己收集，都从调试端口的 /metrics 读出去。
+	registry := observe.NewRegistry()
+	redisClient := openRedis(cfg.Redis, registry)
 	if redisClient != nil {
 		defer redisClient.Close()
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hub := newHub(ctx, redisClient)
-	// 本进程的指标仓库：HTTP 指标由路由上的 Metrics 中间件记录，最新流时间线的指标由 Feed 服务记录，
-	// 连接池、Go 运行时和进程的指标由仓库自己收集，都从调试端口的 /metrics 读出去。
-	registry := observe.NewRegistry()
 	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, newAppMetrics(registry, sqlDB))
 	server := newServer(cfg.HTTP.Addr, router, hub)
 	debugServer, err := startDebugServer(cfg.Debug.Addr, observe.NewDebugHandler(registry))
@@ -179,12 +180,14 @@ func newServer(addr string, handler http.Handler, hub *notification.Hub) *http.S
 
 // openRedis 创建可选的 Redis 客户端（缓存、限流计数、登录会话、新通知提示和分片上传会话）：未配置时返回 nil，限流和会话改存本进程内存；
 // 连不上只记录日志，之后各功能分别降级：缓存直接读 MySQL，限流单机计数，登录、刷新和分片上传返回 503，新通知等 Redis 恢复后补发提示。
-func openRedis(cfg config.RedisConfig) *redis.Client {
+// 客户端装了熔断器（指标注册在 reg 上）：Redis 连续出错以后，一段时间内不再访问它，请求不用每次都等满超时。
+func openRedis(cfg config.RedisConfig, reg prometheus.Registerer) *redis.Client {
 	if cfg.Addr == "" {
 		log.Printf("未配置 Redis：缓存关闭，限流计数和登录会话只存在本进程内存里（API 重启后需要重新登录），新通知不实时推送，没有分片上传")
 		return nil
 	}
 	client := newRedisClient(cfg.Addr, cfg.Password)
+	client.AddHook(breaker.RedisHook{Breaker: newRedisBreaker(reg)})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {

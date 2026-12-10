@@ -45,7 +45,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 6. `scripts/schema.sql`、`scripts/migrations/`：八张现有表及 001～009 迁移。
 7. 改 Feed 或关注流前读 `internal/feed/{entity,cursor,service,repository,handler}.go`。
 
-其他记录：07 为 M0 验收，08 配置，09 健康检查，10 Docker，12 Compose，14 Feed 首页缓存测量（M6 第四步的方法、结果和发现），15 故障演练（M6 第五步的方法、结果和发现，第 10 节是加固第一步的前后对比），16 开发记录（M1～M6 和加固逐步的记录，原来在 README 里），17 架构说明，18 演示流程，19 项目经历与面试准备（M6 第六步）。较早文档记录的是当时实现；最新现状以源码和 00/11/13 为准。
+其他记录：07 为 M0 验收，08 配置，09 健康检查，10 Docker，12 Compose，14 Feed 首页缓存测量（M6 第四步的方法、结果和发现），15 故障演练（M6 第五步的方法、结果和发现，第 10、11 节是加固第一、二步的前后对比），16 开发记录（M1～M6 和加固逐步的记录，原来在 README 里），17 架构说明，18 演示流程，19 项目经历与面试准备（M6 第六步）。较早文档记录的是当时实现；最新现状以源码和 00/11/13 为准。
 
 ## 4. 已完成的模块
 
@@ -73,9 +73,10 @@ https://github.com/LeoninCS/feedsystem_video_go
 | Feed 缓存测量 | 时间线计数器 `gostream_feed_timeline_reads_total{result}`（hit、rebuilt、fallback、error）和 `gostream_feed_timeline_rebuilds_total{result}`（ok、error，singleflight 里每次真正重建只记一次）；一次性 Compose 项目里实测不开缓存、命中、未命中、并发冷启动和闭环吞吐（M6 第四步） | `internal/feed/service.go`（`TimelineMetrics` 接口，传 nil 不记）、`internal/observe/timeline_metrics.go`；`cmd/feedbench`（`seed` 造数据、`run` 跑场景出报告）、`scripts/feed-benchmark.sh`、`compose.bench.yaml`；报告在 `bench-results/`（Git 忽略）；结果和分析见 `docs/learning/14_feed_cache_benchmark.md`。发现的问题：连接池用 `database/sql` 默认值（2 个空闲连接），32 个并发时不停新建连接，TIME_WAIT 占满 28232 个本地端口后 2.3%～2.6% 的请求 500（已在下一行修掉）；每条参数化查询是三个命令、等两次回复（Close 不等回复；当时写成“三次往返”不准确）、耗时直方图 1～10 毫秒的桶太粗，这两项在后面一步改掉（DSN 加 `interpolateParams=true`、21 个桶） |
 | 数据库连接池 | `database.Pool{MaxOpen, MaxIdle, MaxLifetime, MaxIdleTime}`，`OpenDB(dsn, pool)` 在第一次 Ping 前设好，零值沿用 `database/sql` 默认值；API 和清理命令按 `config.yaml` 的 `database` 一节（50/50/3m/1m，`GOSTREAM_DB_*` 覆盖），worker 固定 10/10/3m/1m；调试端口导出 `go_sql_*{db_name="gostream"}`（M6 第四步的后续） | `internal/database/mysql.go`、`gorm.go`（用户编写）；`internal/config` 的 `DatabaseConfig` 和 `defaultDatabase()`；`cmd/server` 的 `databasePool`、`newAppMetrics(reg, db)`；同一镜像前后对比：32 并发吞吐 2983/3748 → 7290/8521 请求/秒，失败 5%～7% → 0，MySQL 新连接 252617 → 322，同时连着最多 53 → 84；测试调用传 `database.Pool{}`（和原来一样） |
 | 查询参数与细桶 | DSN 加 `interpolateParams=true`：带参数的查询由驱动转义后拼进 SQL，一个命令、等一次回复（原来 Prepare、Execute、Close 三个命令、等两次回复）；耗时直方图 21 个桶（M6 第四步的后续） | `compose.yaml` 的 api 和 worker DSN 用 `COMPOSE_MYSQL_INTERPOLATE_PARAMS` 控制（默认 true，测量时设 false 对比）；CI、`scripts/integration-test.sh`、容器测试的 DSN 也打开；结果走文本协议，`Scan` 都要扫进有类型的变量；同一镜像前后对比：32 并发吞吐 7781/9558 → 11077/12446，每请求 MySQL 时间少 35%～39%；打开以后每秒 200 个时缓存命中比不开缓存慢约 0.1 毫秒（命中路径 2 次 Redis + 2 次 MySQL 往返），32 并发时命中仍多 12%；`internal/observe/metrics.go` 的桶由用户让我直接改 |
-| 故障演练 | 一次性 Compose 项目里依次停掉、卡住 Redis，停掉 RabbitMQ，SIGKILL worker，锁住首页要读的表，开 20 条推送连接再断开；期间持续发请求，检查降级、恢复和数据不丢不重，观察耗时、日志和指标（M6 第五步） | `cmd/faultdrill`（在宿主机上运行，用 `docker compose` 注入故障，经 127.0.0.1 的端口访问 API、调试端口和 MySQL；只接受 `gostream-drill-` 开头的项目）、`scripts/fault-drill.sh`；报告在 `drill-results/`（Git 忽略）；结果和发现见 `docs/learning/15_fault_drills.md`。发现的问题（客户端放弃的请求记成 500 和 ERROR、查询没有超时且取消后仍在 MySQL 里等锁、Redis 卡住时通知提示丢失、Redis 故障没有熔断、RabbitMQ 恢复后最坏多等约 30 秒）第五步只记录；前两项在加固第一步修好（见“超时与客户端取消”一行），其余还没修 |
+| 故障演练 | 一次性 Compose 项目里依次停掉、卡住 Redis，停掉 RabbitMQ，SIGKILL worker，锁住首页要读的表，开 20 条推送连接再断开；期间持续发请求，检查降级、恢复和数据不丢不重，观察耗时、日志和指标（M6 第五步） | `cmd/faultdrill`（在宿主机上运行，用 `docker compose` 注入故障，经 127.0.0.1 的端口访问 API、调试端口和 MySQL；只接受 `gostream-drill-` 开头的项目）、`scripts/fault-drill.sh`；报告在 `drill-results/`（Git 忽略）；结果和发现见 `docs/learning/15_fault_drills.md`。发现的问题（客户端放弃的请求记成 500 和 ERROR、查询没有超时且取消后仍在 MySQL 里等锁、Redis 卡住时通知提示丢失、Redis 故障没有熔断、RabbitMQ 恢复后最坏多等约 30 秒）第五步只记录；前两项在加固第一步修好（见“超时与客户端取消”一行），没有熔断这一项在加固第二步修好（见“Redis 熔断”一行），其余还没修 |
 | 交付材料 | README 改成首页加开发参考，逐步的记录搬进开发记录；架构说明（Mermaid 组件图、四张时序图、部署、表关系、设计取舍）、演示流程（带截图）、项目经历与面试准备；演示的自动彩排（M6 第六步） | `README.md`、`docs/learning/16_development_log.md`～`19_project_experience.md`；`scripts/demo-screenshots.sh` 加 `frontend/scripts/demo-screenshots.mjs`（Playwright，两个账号，一次性 Compose 项目），截图在 `docs/learning/images/demo-*.png`。项目经历文档写明了分工：业务代码用户写，测试、前端、部署、CI、压测和演练工具由 AI 助手写、用户审查 |
 | 超时与客户端取消 | 普通请求 10 秒截止时间（推送连接、上传、上传分片、合并和 `/media/` 跳过）；客户端断开造成的 5xx 在访问日志和指标里记成 499、日志降成 WARN 并带 `client_closed`，截止时间到了仍是 500；API 和 worker 的 MySQL 会话 `lock_wait_timeout=5`（加固第一步） | `internal/httpx/timeout.go`，`internal/observe` 的 `accesslog.go`（`ClientClosed`、`StatusClientClosedRequest`）、`metrics.go`、`handler.go`（用户编写）；`cmd/server/main.go` 的 `requestTimeout`、`longRequests`、中间件顺序；`compose.yaml` 和 `.env.example` 的 DSN；锁表演练前后对比：放弃的 32 个请求 500 → 499，愿意等的请求 15 秒 200 → 5 秒 500（错误 1205），MySQL 里等锁的连接最多 33 个、解锁才清零 → 最多 21 个、解锁前清零（`docs/learning/15_fault_drills.md` 第 10 节）；`lock_wait_timeout` 只管表锁，MySQL 仍察觉不到客户端断开 |
+| Redis 熔断 | API 和 worker 的 Redis 客户端装熔断器（go-redis 的 Hook，命令、管道和 MULTI 都先问它）：连续 5 次调用失败打开，5 秒内的调用直接返回 `breaker.ErrOpen`、各功能照常降级，之后放一个调用试探，成功关闭、失败再打开；Redis 回了错误（含 `redis.Nil`）算成功，`context.Canceled` 不计，调用中途用完截止时间算失败；新连接的初始化命令（HELLO、AUTH、SELECT、CLIENT）直接放行（加固第二步） | `internal/breaker/breaker.go`、`redis.go`（用户编写）；`cmd/server/redis_breaker.go`（参数、日志、三个指标 `gostream_redis_breaker_state{state}`、`_rejected_total`、`_transitions_total{to}`）、`openRedis(cfg, reg)`；worker 的 `newSignals`（只有日志）；Redis 演练前后对比：卡住 30 秒时首页中位数 303 ms → 2.1 ms，等过超时的背景请求 478/540 → 15/540，登录 503 从 1.24 s 到 41 ms；Redis 回来后 2.5～3.3 秒熔断关闭（`docs/learning/15_fault_drills.md` 第 11 节）；只按连续失败跳闸，被拒绝的调用照样各记一行 WARN |
 | 前端 | Vue/TS/Pinia/Router/Vite；注册登录、发布播放、Feed、我的作品、点赞评论、作者删除 | `frontend/src`；迁移及真实浏览器验收已完成 |
 | 容器 | 多阶段前后端构建、非 root、五服务 Compose（api、worker、mysql、redis、rabbitmq）、命名卷、健康依赖 | `Dockerfile`、`compose.yaml`；镜像里有 `gostream` 和 `gostream-worker` 两个程序，worker 服务用自己的 entrypoint；环境和持久化已验收 |
 | CI | 四个任务：backend（Go 格式/vet/race/构建）、frontend（测试/类型检查/构建/Chromium 夹具测试）、integration（一次性 MySQL 和 RabbitMQ 服务容器上的全部 Go 测试，M6 第一步）、compose（镜像、容器和整套 Compose 加真实浏览器，只在 main 和手动触发时，M6 第一步） | `.github/workflows/ci.yml`；2026-11-02 GitHub Actions 首次运行（#1，cdf4a69）通过 |
@@ -92,7 +93,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 - 媒体公开可读；未发布文件知道地址也能访问。前端隐藏按钮不等于后端授权。
 - 退出会删除服务端会话，已签发的 access token 立刻失效；但 Redis 故障期间中间件只按签名放行，已退出的 token 最多还能用 15 分钟。
 - 性能数据只有 M6 第四步和它的两个后续（连接池参数、`interpolateParams`，都是同一镜像前后对比）在单机 Docker Desktop 上的 Feed 首页测量（`docs/learning/14_feed_cache_benchmark.md`），没有生产规模数据；引用数字时带上环境和条件，不要杜撰 QPS、性能提升百分比或上线成绩。
-- 故障行为有 M6 第五步的单机演练（`docs/learning/15_fault_drills.md`，每个演练跑一次）：Redis 停掉或卡住时读请求降级、登录和分片上传返回 503、点赞照常；RabbitMQ 停 60 秒、worker 被 SIGKILL 都不丢不重。演练发现的前两个问题（客户端放弃的请求被记成 500 和 ERROR；查询没有超时，取消后 MySQL 里的查询还在等锁）在加固第一步修好，2026-12-08 复测 6 个演练 56 项检查全部通过；还没修的：Redis 卡住期间的通知页面收不到提示；Redis 故障没有熔断，每次调用最多等 1 秒；RabbitMQ 恢复后最坏多等约 30 秒；`/readyz` 只 ping MySQL；行锁和慢查询在 MySQL 那边没有超时。
+- 故障行为有 M6 第五步的单机演练（`docs/learning/15_fault_drills.md`，每个演练跑一次）：Redis 停掉或卡住时读请求降级、登录和分片上传返回 503、点赞照常；RabbitMQ 停 60 秒、worker 被 SIGKILL 都不丢不重。演练发现的前两个问题（客户端放弃的请求被记成 500 和 ERROR；查询没有超时，取消后 MySQL 里的查询还在等锁）在加固第一步修好；Redis 故障时没有熔断在加固第二步修好（API 和 worker 的 Redis 客户端都装了熔断器），2026-12-10 复测 6 个演练 62 项检查全部通过。还没修的：Redis 卡住期间的通知页面收不到提示；RabbitMQ 恢复后最坏多等约 30 秒；`/readyz` 只 ping MySQL；行锁和慢查询在 MySQL 那边没有超时；熔断按连续失败跳闸，Redis 回来后要到下一次试探成功（几秒）才重新用上。
 
 ## 5. 当前目录与关键装配
 
@@ -112,6 +113,7 @@ GoStream/
 │   ├── video/                  # 发布、上传、互动、清理
 │   ├── follow/                 # 关注关系
 │   ├── ratelimit/              # 固定窗口限流
+│   ├── breaker/                # 熔断器状态机和 go-redis 的 Hook
 │   ├── outbox/                 # 事件发件箱与投递员
 │   ├── mq/                     # RabbitMQ 拓扑、带确认的发布器、消费者
 │   ├── notification/           # 事件转成通知；通知列表、未读数、已读接口
@@ -128,7 +130,7 @@ GoStream/
 └── .github/workflows/ci.yml
 ```
 
-`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec，按配置的连接池打开 GORM（`database.OpenGORM(dsn, databasePool(cfg.Database))`）→ `observe.NewRegistry()`（指标仓库）→ `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Metrics`、`Recovery`、`Timeout`（`requestTimeout` 10 秒，`longRequest` 跳过长请求）、`BodyLimit`；最后一个参数是 `*appMetrics`，即 `newAppMetrics(registry, sqlDB)` 建的 HTTP 指标和最新流时间线指标，后者传给 `feed.NewService`，同时把连接池的统计 `go_sql_*{db_name="gostream"}` 注册进仓库；测试多传 nil）→ HTTP Server，`GOSTREAM_DEBUG_ADDR` 非空时另开调试端口（`startDebugServer`：先 Listen，失败就退出）→ 捕获 os.Interrupt/syscall.SIGTERM，先关 HTTP 再关调试端口。worker 启动时同样设置 JSON 日志器，没有调试端口。
+`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec，按配置的连接池打开 GORM（`database.OpenGORM(dsn, databasePool(cfg.Database))`）→ `observe.NewRegistry()`（指标仓库）→ `openRedis(cfg.Redis, registry)`（配置了地址才创建客户端，装上 Redis 熔断器 `breaker.RedisHook`，熔断器的三个指标注册在仓库上）→ `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Metrics`、`Recovery`、`Timeout`（`requestTimeout` 10 秒，`longRequest` 跳过长请求）、`BodyLimit`；最后一个参数是 `*appMetrics`，即 `newAppMetrics(registry, sqlDB)` 建的 HTTP 指标和最新流时间线指标，后者传给 `feed.NewService`，同时把连接池的统计 `go_sql_*{db_name="gostream"}` 注册进仓库；测试多传 nil）→ HTTP Server，`GOSTREAM_DEBUG_ADDR` 非空时另开调试端口（`startDebugServer`：先 Listen，失败就退出）→ 捕获 os.Interrupt/syscall.SIGTERM，先关 HTTP 再关调试端口。worker 启动时同样设置 JSON 日志器，没有调试端口。
 
 用户、Feed、点赞、评论通过具体 Repository 实现接口注入 Service，再注入 Handler。视频发布等仍有 Handler 使用 DB 的代码。后续按业务演进提取，不要再开启一轮全项目统一分层。
 
@@ -270,6 +272,8 @@ Feed 首页缓存测量（M6 第四步）：先构建 `gostream-api:dev`，再�
 
 加固第一步（超时与客户端取消）合并后：Windows 全量 483 个通过、4 个跳过，Linux 模拟 CI（-race）485 个通过、2 个跳过、没有数据竞争，22 处变异全部被抓住，前端 79 个单元测试和类型检查通过，镜像 00a7ce89ed84 的隔离 Compose 真实浏览器验收通过；gostream-dev 只重建了 api 和 worker（API 账号的 MySQL 会话 `lock_wait_timeout` 是 5）。锁表演练前后对比：修之前（旧镜像 1516fb309942）`drill-results/drill-20261207-114543.md`（只跑演练 5，7 项检查 3 项通过），修之后 `drill-results/drill-20261208-022800.md`（6 个演练 56 项检查全部通过），见 `docs/learning/15_fault_drills.md` 第 10 节。只跑锁表演练：`bash scripts/fault-drill.sh -drills mysql-lock`。同一天用新镜像重跑了演示彩排，`docs/learning/images/demo-*.png` 已更新（首页横幅的新文案）。
 
+加固第二步（Redis 熔断）合并后：Windows 全量 512 个通过、4 个跳过，Linux 模拟 CI（-race）514 个通过、2 个跳过、没有数据竞争，45 处变异全部被抓住，镜像 f8c6c796c0c6 的隔离 Compose 真实浏览器验收通过（新增：API 的熔断器在、关闭、没有拒绝过调用）；gostream-dev 只重建了 api 和 worker（调试端口上熔断器是关闭的）。Redis 演练前后对比：修之前（旧镜像 00a7ce89ed84）`drill-results/drill-20261210-043521.md`（只跑演练 1、2，停止 14/16、卡住 12/15），修之后 `drill-results/drill-20261210-044056.md`（6 个演练 62 项检查全部通过），见 `docs/learning/15_fault_drills.md` 第 11 节。只跑两个 Redis 演练：`bash scripts/fault-drill.sh -drills redis-stop,redis-pause`。
+
 演示彩排（M6 第六步）：先构建 `gostream-api:dev`、`npm --prefix frontend ci`、在 `frontend` 里 `npx playwright install chromium`，再运行 `bash scripts/demo-screenshots.sh`。约 30～60 秒，在随机名字的一次性 Compose 项目里用 Playwright 让两个账号走一遍 `docs/learning/18_demo.md` 的第 1～4 步，任何一步不通就失败；会覆盖 `docs/learning/images/demo-*.png`（README 和演示文档用的截图），打印从点赞到作者页面出现未读数的时间和几行指标。
 
 普通测试默认跳过外部依赖。MySQL、RabbitMQ 集成测试由 GOSTREAM_TEST_MYSQL_DSN、GOSTREAM_TEST_AMQP_URL 打开，只连一次性服务：`scripts/integration-test.sh` 起容器跑完删掉，每个 MySQL 测试用 `internal/testutil/mysqltest` 建自己的临时库（全部表，测完删除），不读 .env、不碰项目库。M6 第一步起 CI 的 integration 任务每次 push 都在服务容器上跑全部 Go 测试（-race、-p 1），compose 任务在 main 和手动触发时构建镜像、跑容器和 Compose 验收（带真实浏览器）。M6 第二步（请求 ID 与结构化日志）合并后：Windows 全量 362 个通过、4 个跳过，Linux 模拟 CI（-race）364 个通过、2 个跳过，38 处变异全部被抓住，隔离 Compose 真实浏览器验收通过（新增日志检查），gostream-dev 只重建了 api 和 worker。M6 第三步（指标与 pprof）合并后：Windows 全量 380 个通过、4 个跳过，Linux 模拟 CI（-race）382 个通过、2 个跳过，36 处变异全部被抓住，隔离 Compose 真实浏览器验收通过（新增调试端口检查），gostream-dev 只重建了 api 和 worker（调试端口 127.0.0.1:16060）。Compose/容器测试使用随机临时项目、凭证、端口/网络和数据，不读本机业务凭证。
@@ -355,7 +359,7 @@ M4 第五步（2026-11-14）：SSE 实时提醒已完成，M4 完成。`GET /not
 | M4 | 已完成：同事务 Outbox、投递员（独立 worker 发到 RabbitMQ）、通知消费者（幂等/ACK/原地重试/死信）、通知列表与已读（接口、侧栏未读数、通知页）、鉴权 SSE 实时提醒（Redis 发布订阅 + 进程内 Hub） |
 | M5 | 已完成：第一步 Redis 上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与前端 spark-md5 分片上传（续传、取消）、第四步遗留分片清理（清理命令按 Redis 里的会话删除分片目录） |
 | M6 | 六步都已完成：第一步测试分层与 CI、第二步请求 ID 与结构化日志、第三步指标与 pprof、第四步 Feed 首页缓存测量和它的两个后续（连接池参数；`interpolateParams` 和直方图细桶，都有前后对比）、第五步故障演练（发现的问题还没修）、第六步交付材料（README 首页、架构说明、演示流程和自动彩排、项目经历）已完成 |
-| 加固 | 第一步已完成：请求截止时间、客户端断开记 499、MySQL 会话 `lock_wait_timeout=5`，锁表演练前后对比。后面做不做、先做哪个由用户决定：Redis 熔断（比如 go-redis 的 Hook）、Redis 卡住后补发通知提示、RabbitMQ 重试的退避上限 |
+| 加固 | 第一步已完成：请求截止时间、客户端断开记 499、MySQL 会话 `lock_wait_timeout=5`，锁表演练前后对比。第二步的 Redis 熔断已完成（go-redis 的 Hook，Redis 演练前后对比）。后面做不做、先做哪个由用户决定：Redis 卡住后补发通知提示（第二步的后一半）、RabbitMQ 重试的退避上限 |
 
 已确定的异步方向：第一阶段保留点赞/评论的同步 MySQL 成功语义；事务中写待投递事件，再异步通知。不要为了“使用 MQ”直接把核心写入改成未知结果的异步落库。
 

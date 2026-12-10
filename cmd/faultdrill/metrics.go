@@ -113,11 +113,45 @@ func hasLabels(labels map[string]string, match []string) bool {
 }
 
 const (
-	metricRequests      = "gostream_http_requests_total"
-	metricInFlight      = "gostream_http_requests_in_flight"
-	metricTimelineReads = "gostream_feed_timeline_reads_total"
-	metricGoroutines    = "go_goroutines"
+	metricRequests           = "gostream_http_requests_total"
+	metricInFlight           = "gostream_http_requests_in_flight"
+	metricTimelineReads      = "gostream_feed_timeline_reads_total"
+	metricGoroutines         = "go_goroutines"
+	metricBreakerState       = "gostream_redis_breaker_state"
+	metricBreakerRejected    = "gostream_redis_breaker_rejected_total"
+	metricBreakerTransitions = "gostream_redis_breaker_transitions_total"
 )
+
+// breakerState says which state the API's Redis breaker is in ("closed", "open" or "half_open"), or
+// "" when the snapshot has none.
+func breakerState(s snapshot) string {
+	for _, one := range s.series(metricBreakerState) {
+		if one.value == 1 {
+			return one.labels["state"]
+		}
+	}
+	return ""
+}
+
+// hasBreaker says whether the API exports its Redis breaker; images from before it do not.
+func hasBreaker(s snapshot) bool {
+	return len(s.series(metricBreakerState)) > 0
+}
+
+// breakerChanges says how often the API's Redis breaker opened, went half open and closed between two
+// snapshots, and how many calls it rejected.
+func breakerChanges(a, b snapshot) string {
+	if a.err != nil || b.err != nil {
+		return "没读到指标"
+	}
+	if !hasBreaker(b) {
+		return "API 没有熔断的指标"
+	}
+	delta := func(name string, match ...string) float64 { return b.value(name, match...) - a.value(name, match...) }
+	return fmt.Sprintf("打开 %.0f 次、半开 %.0f 次、关闭 %.0f 次，拒绝 %.0f 次调用",
+		delta(metricBreakerTransitions, "to", "open"), delta(metricBreakerTransitions, "to", "half_open"),
+		delta(metricBreakerTransitions, "to", "closed"), delta(metricBreakerRejected))
+}
 
 // timelineResults are the labels of gostream_feed_timeline_reads_total: where each page came from.
 var timelineResults = []string{"hit", "rebuilt", "fallback", "error"}

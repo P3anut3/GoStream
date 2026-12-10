@@ -370,6 +370,11 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		!strings.Contains(metricsText, "\ngo_sql_max_idle_closed_total{db_name=\"gostream\"} ") {
 		t.Fatal("the debug port's /metrics must show the API's connection pool, limited to 50 by config.yaml")
 	}
+	// The API's Redis client has the breaker, and with Redis up it is closed and has rejected nothing.
+	if !strings.Contains(metricsText, "\ngostream_redis_breaker_state{state=\"closed\"} 1\n") ||
+		!strings.Contains(metricsText, "\ngostream_redis_breaker_rejected_total 0\n") {
+		t.Fatal("the debug port's /metrics must show the API's Redis breaker, closed")
+	}
 	if heap := request(debugBase, "GET", "/debug/pprof/heap", "", nil, "", 200, false); len(heap) < 2 || heap[0] != 0x1f || heap[1] != 0x8b {
 		t.Fatal("the debug port must serve a gzipped heap profile")
 	}

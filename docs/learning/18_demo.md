@@ -92,7 +92,7 @@ gostream_http_requests_total{method="PUT",route="/videos/:id/like",status="204"}
 bash scripts/fault-drill.sh -quick -drills redis-stop
 ```
 
-报告会说明 Redis 停掉期间首页、详情、`/me` 仍然 200，登录和开始分片上传明确返回 503，点赞照常，Redis 回来以后页面收到提示。可以接着讲完整演练的发现和修复：客户端放弃的请求被记成 500、查询没有超时，这两条在加固第一步修好，锁表演练前后对比（放弃的请求从 500 变成 499，MySQL 里等锁的连接从一直累积变成封顶、解锁前清零）；还没修的是 Redis 卡住时提示会丢、没有熔断。详见[故障演练](15_fault_drills.md)第 9、10 节。想现场演示修复，可以只跑锁表演练（正常时长）：`bash scripts/fault-drill.sh -drills mysql-lock`。
+报告会说明 Redis 停掉期间首页、详情、`/me` 仍然 200，登录和开始分片上传明确返回 503，点赞照常；API 的 Redis 熔断很快打开，Redis 回来几秒以后关闭；页面收到提示。可以接着讲完整演练的发现和修复：客户端放弃的请求被记成 500、查询没有超时，这两条在加固第一步修好，锁表演练前后对比（放弃的请求从 500 变成 499，MySQL 里等锁的连接从一直累积变成封顶、解锁前清零）；加固第二步加了 Redis 熔断（Redis 卡住 30 秒时首页中位数从 303 毫秒回到 2.1 毫秒）；还没修的是 Redis 卡住时提示会丢。详见[故障演练](15_fault_drills.md)第 9～11 节。想现场演示修复，可以只跑锁表演练（正常时长）：`bash scripts/fault-drill.sh -drills mysql-lock`。
 
 ## 自动彩排
 

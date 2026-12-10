@@ -70,6 +70,39 @@ func TestSnapshotValueMatchesLabels(t *testing.T) {
 	}
 }
 
+func TestBreakerMetrics(t *testing.T) {
+	before := mustSnapshot(t, breakerMetrics("closed")+`# TYPE gostream_redis_breaker_rejected_total counter
+gostream_redis_breaker_rejected_total 10
+# TYPE gostream_redis_breaker_transitions_total counter
+gostream_redis_breaker_transitions_total{to="closed"} 1
+gostream_redis_breaker_transitions_total{to="half_open"} 1
+gostream_redis_breaker_transitions_total{to="open"} 1
+`)
+	after := mustSnapshot(t, breakerMetrics("open")+`# TYPE gostream_redis_breaker_rejected_total counter
+gostream_redis_breaker_rejected_total 250
+# TYPE gostream_redis_breaker_transitions_total counter
+gostream_redis_breaker_transitions_total{to="closed"} 1
+gostream_redis_breaker_transitions_total{to="half_open"} 6
+gostream_redis_breaker_transitions_total{to="open"} 7
+`)
+	if breakerState(before) != "closed" || breakerState(after) != "open" || !hasBreaker(after) {
+		t.Fatalf("states %q, %q", breakerState(before), breakerState(after))
+	}
+	if got, want := breakerChanges(before, after), "打开 6 次、半开 5 次、关闭 0 次，拒绝 240 次调用"; got != want {
+		t.Errorf("breakerChanges = %q, want %q", got, want)
+	}
+	old := mustSnapshot(t, metricsBefore)
+	if hasBreaker(old) || breakerState(old) != "" {
+		t.Error("an API without a breaker has no breaker state")
+	}
+	if got := breakerChanges(old, old); got != "API 没有熔断的指标" {
+		t.Errorf("without a breaker: %q", got)
+	}
+	if got := breakerChanges(snapshot{err: errors.New("refused")}, after); got != "没读到指标" {
+		t.Errorf("failed read: %q", got)
+	}
+}
+
 func TestDeltasBetweenSnapshots(t *testing.T) {
 	a, b := mustSnapshot(t, metricsBefore), mustSnapshot(t, metricsAfter)
 	if got, want := timelineReads(a, b), "hit 50、rebuilt 1、fallback 0、error 250"; got != want {

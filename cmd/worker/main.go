@@ -17,6 +17,7 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
+	"gostream/internal/breaker"
 	"gostream/internal/config"
 	"gostream/internal/database"
 	"gostream/internal/mq"
@@ -90,7 +91,38 @@ func newSignals(cfg config.RedisConfig) (signaler, func()) {
 		return nil, func() {}
 	}
 	client := newRedisClient(cfg)
+	client.AddHook(breaker.RedisHook{Breaker: newRedisBreaker()})
 	return &notification.RedisSignals{Client: client}, func() { client.Close() }
+}
+
+// worker 的 Redis 熔断器参数和 API 的一样：连续 5 次调用失败就打开，5 秒后放一个调用去试探。
+// worker 只用 Redis 发提示；熔断打开时提示直接失败（只记日志），消费者不用每条通知都等满超时。
+const (
+	redisBreakerFailures = 5
+	redisBreakerCooldown = 5 * time.Second
+)
+
+// newRedisBreaker 创建 worker 的 Redis 熔断器。worker 没有指标端口，状态变化只记日志：
+// 打开是 WARN，其余是 INFO。
+func newRedisBreaker() *breaker.Breaker {
+	return breaker.New(breaker.Settings{
+		Failures: redisBreakerFailures,
+		Cooldown: redisBreakerCooldown,
+		OnChange: func(from, to breaker.State) {
+			switch to {
+			case breaker.Open:
+				reason := fmt.Sprintf("连续 %d 次调用失败", redisBreakerFailures)
+				if from == breaker.HalfOpen {
+					reason = "试探失败"
+				}
+				slog.Warn("Redis 熔断打开：暂时不发新通知的提示", "reason", reason, "cooldown", redisBreakerCooldown.String())
+			case breaker.HalfOpen:
+				slog.Info("Redis 熔断半开：放一个调用去试探")
+			case breaker.Closed:
+				slog.Info("Redis 熔断关闭：试探成功，恢复发提示")
+			}
+		},
+	})
 }
 
 // newRedisClient 和 API 的配置原则一样：提示只是锦上添花，超时要短、失败不重试，不能拖慢消费。
