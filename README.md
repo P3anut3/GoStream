@@ -33,7 +33,7 @@ flowchart LR
     worker -- "发布“有新通知”" --> redis
 ```
 
-API 是一个进程，按业务分包（用户、视频、Feed、关注、通知），每个请求依次经过请求 ID、访问日志、指标、panic 恢复、截止时间（普通请求 10 秒）、请求体限制等中间件。点赞成功时，点赞和一条发件箱事件在同一个 MySQL 事务里提交；worker 再把事件投递到 RabbitMQ、写成通知，写好以后经 Redis 发布订阅提示 API，API 推给作者开着的页面。业务数据都以 MySQL 为准，Redis 里是缓存、限流计数、登录和上传会话、通知提示这类能重建或重来的状态，Redis 出问题时读请求改查 MySQL；Redis 客户端装了熔断器，连续出错以后暂时不再访问它，请求不用每次都等满超时。组件、四条关键流程的时序图、部署和数据表见[架构说明](docs/learning/17_architecture.md)。
+API 是一个进程，按业务分包（用户、视频、Feed、关注、通知），每个请求依次经过请求 ID、访问日志、指标、panic 恢复、截止时间（普通请求 10 秒）、请求体限制等中间件。点赞成功时，点赞和一条发件箱事件在同一个 MySQL 事务里提交；worker 再把事件投递到 RabbitMQ、写成通知，写好以后经 Redis 发布订阅提示 API（发不出去就记下来，Redis 恢复后补发），API 推给作者开着的页面。业务数据都以 MySQL 为准，Redis 里是缓存、限流计数、登录和上传会话、通知提示这类能重建或重来的状态，Redis 出问题时读请求改查 MySQL；Redis 客户端装了熔断器，连续出错以后暂时不再访问它，请求不用每次都等满超时。组件、四条关键流程的时序图、部署和数据表见[架构说明](docs/learning/17_architecture.md)。
 
 ## 技术栈
 
@@ -79,7 +79,7 @@ docker compose --env-file .env.compose up -d --build --wait --wait-timeout 180
 都是单机 Docker Desktop（16 个 CPU）上的结果，不是生产数据；方法、完整数字和限制见链接。
 
 - Feed 首页（[缓存测量](docs/learning/14_feed_cache_benchmark.md)）：测出连接池用的是 `database/sql` 的默认值（只留 2 个空闲连接），设好参数以后，32 个并发时每秒成功的请求从 2983 提到 7290（不开缓存）、从 3748 提到 8521（缓存命中），失败从 6.89%、5.55% 降到 0；再让带参数的查询一次发出（`interpolateParams`），同一镜像前后对比又提高 30%～42%。缓存命中在 32 个并发时比不开缓存多成功 12%，每秒 200 个请求时反而慢约 0.1 毫秒：这个缓存的作用是给数据库减压。
-- 故障（[故障演练](docs/learning/15_fault_drills.md)）：6 个演练 62 项检查全部通过（加固第二步以后）。停掉或卡住 Redis 时首页、详情仍然 200，登录明确返回 503；RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞和通知都不丢不重。演练发现的问题修好以后，同一个演练前后对比：表被锁住 15 秒时，客户端放弃的 32 个请求从记成 500 和 ERROR 变成 499 和 WARN，MySQL 里等锁的连接从一直累积到 33 个变成停在 20 个左右、解锁之前清零；加了 Redis 熔断以后，Redis 卡住 30 秒时首页中位数从 303 毫秒回到 2.1 毫秒，等过超时的请求从 478 个降到 15 个（共 540 个）。
+- 故障（[故障演练](docs/learning/15_fault_drills.md)）：6 个演练 63 项检查全部通过（补发提示以后）。停掉或卡住 Redis 时首页、详情仍然 200，登录明确返回 503；RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞和通知都不丢不重。演练发现的问题修好以后，同一个演练前后对比：表被锁住 15 秒时，客户端放弃的 32 个请求从记成 500 和 ERROR 变成 499 和 WARN，MySQL 里等锁的连接从一直累积到 33 个变成停在 20 个左右、解锁之前清零；加了 Redis 熔断以后，Redis 卡住 30 秒时首页中位数从 303 毫秒回到 2.1 毫秒，等过超时的请求从 478 个降到 15 个（共 540 个）；worker 补发没发出去的提示以后，Redis 卡住期间的通知，作者的页面在解冻后 0.1 秒收到提示（这次赶巧，按设计最晚约 6 秒；原来一次都收不到）。
 
 ## 测试与验证
 
@@ -94,7 +94,7 @@ scripts/integration-test.sh
 
 ## 已知问题和限制
 
-- 故障演练发现、还没修的：Redis 卡住（不是停掉）期间产生的通知，页面要等下一条通知或重新连接才看到；RabbitMQ 恢复以后，worker 最坏还要等约 30 秒才重试。已修的也有边界：`lock_wait_timeout` 只管表锁，行锁和本身很慢的查询在 MySQL 那边没有上限，MySQL 也察觉不到客户端已经走了，只是每个等锁的查询最多等 5 秒；Redis 熔断按连续失败跳闸（部分失败时可能不跳），每 5 秒的试探仍要等满超时，Redis 回来以后要到下一次试探成功才重新用上（演练里 2.5～3.3 秒）。详见[故障演练](docs/learning/15_fault_drills.md)第 9～11 节。
+- 故障演练发现、还没修的：RabbitMQ 恢复以后，worker 最坏还要等约 30 秒才重试。已修的也有边界：`lock_wait_timeout` 只管表锁，行锁和本身很慢的查询在 MySQL 那边没有上限，MySQL 也察觉不到客户端已经走了，只是每个等锁的查询最多等 5 秒；Redis 熔断按连续失败跳闸（部分失败时可能不跳），每 5 秒的试探仍要等满超时，Redis 回来以后要到下一次试探成功才重新用上（演练里 2.5～3.3 秒）；没发出去的通知提示只记在 worker 的内存里，worker 重启就没了，API 订阅提示的连接卡住时也不会自己重连。详见[故障演练](docs/learning/15_fault_drills.md)第 9～12 节。
 - 只有单机上的测量和演练，没有生产流量，也没有多实例部署。
 - 删除作品只删数据库记录，不删文件；媒体文件公开可读，没发布的文件知道地址也能访问。
 - 过期上传和遗留分片的清理是手动命令，没有定时任务。
@@ -447,8 +447,8 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `internal/ratelimit/` | 固定窗口限流：Redis 计数、单机计数、Redis 故障时的降级包装和 Gin 中间件 |
 | `internal/outbox/` | 事件发件箱：事件类型和内容（`events.go`），在调用方的事务里写一行待发送事件（`outbox.go`），投递员领取、发送、标记和清理（`relay.go`） |
 | `internal/mq/` | RabbitMQ：声明交换机、通知队列和死信队列（`topology.go`），带发布确认和 mandatory 的发布器，断线后重连（`publisher.go`），手动确认、拒绝进死信、原地重试的消费者（`consumer.go`） |
-| `internal/notification/` | 通知：事件转换成通知、列表条目和分页结构（`notification.go`），读写 `notifications` 表并翻译数据库错误（`repository.go`），处理事件、分页和已读（`service.go`），列表、未读数、已读接口（`handler.go`），按用户登记推送连接、提示合并、关闭时结束所有连接的 Hub（`hub.go`），SSE 推送连接（`stream.go`），经 Redis 发布订阅传“有新通知”的提示（`signal.go`） |
-| `cmd/worker/` | 后台进程：读取 worker 配置（`internal/config/worker.go`），同时运行发件箱投递员和通知消费者，写好通知后经 Redis 提示 API（可选），收到 SIGTERM 后退出 |
+| `internal/notification/` | 通知：事件转换成通知、列表条目和分页结构（`notification.go`），读写 `notifications` 表并翻译数据库错误（`repository.go`），处理事件、分页和已读（`service.go`），列表、未读数、已读接口（`handler.go`），按用户登记推送连接、提示合并、关闭时结束所有连接的 Hub（`hub.go`），SSE 推送连接（`stream.go`），经 Redis 发布订阅传“有新通知”的提示（`signal.go`），提示发不出去时记下接收者、每秒补发一轮（`retry.go`，worker 用；按分工该由用户写，这个文件用户让 AI 助手直接写入） |
+| `cmd/worker/` | 后台进程：读取 worker 配置（`internal/config/worker.go`），同时运行发件箱投递员和通知消费者，写好通知后经 Redis 提示 API（可选，发不出去的提示在 Redis 恢复后补发），收到 SIGTERM 后退出 |
 | `frontend/` | Vue/TS 源码、状态、路由、Vite 构建和前端测试；分片上传在 `src/lib/chunked-upload.ts` |
 | `web/dist/` | 可重建的前端产物，Git 忽略；旧 web 文件仅作迁移对照 |
 | `internal/httpx/web.go` | 只提供构建产物，未知 API 保持 404 |

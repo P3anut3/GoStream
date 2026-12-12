@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,7 +72,30 @@ var (
 	credentials = regexp.MustCompile(`://[^@/\s]+@`)
 	// eventID is the ID of an outbox event in the worker's messages.
 	eventID = regexp.MustCompile(`事件 \d+`)
+	// resentLine is what the worker logs after a round that resent signals.
+	resentLine = regexp.MustCompile(`^补发了 (\d+) 个新通知的提示$`)
 )
+
+// resentSignals adds up the worker's resend rounds logged in [from, to): how many rounds resent
+// something, how many signals they resent, and when the first of them was logged.
+func resentSignals(entries []logEntry, from, to time.Time) (rounds, signals int, first time.Time) {
+	for _, e := range entries {
+		if e.at.Before(from) || !e.at.Before(to) {
+			continue
+		}
+		m := resentLine.FindStringSubmatch(e.msg)
+		if m == nil {
+			continue
+		}
+		n, _ := strconv.Atoi(m[1]) // the pattern only matches digits
+		if rounds == 0 {
+			first = e.at
+		}
+		rounds++
+		signals += n
+	}
+	return rounds, signals, first
+}
 
 // normalize makes lines that say the same thing equal: it hides the client port of a connection and
 // an event's ID, and it hides credentials.

@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,7 +129,9 @@ func TestNewSignals(t *testing.T) {
 	writer := log.Writer()
 	log.SetOutput(io.Discard)
 	t.Cleanup(func() { log.SetOutput(writer) })
-	signals, done := newSignals(config.RedisConfig{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	signals, done := newSignals(ctx, config.RedisConfig{})
 	done()
 	if signals != nil {
 		t.Fatalf("without Redis handleEvent must get a nil signaler, got %T", signals)
@@ -137,14 +139,12 @@ func TestNewSignals(t *testing.T) {
 	server := miniredis.RunT(t)
 	listener := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { listener.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	subscription := listener.Subscribe(ctx, notification.SignalChannel)
 	t.Cleanup(func() { subscription.Close() })
 	if _, err := subscription.Receive(ctx); err != nil {
 		t.Fatal(err)
 	}
-	signals, done = newSignals(config.RedisConfig{Addr: server.Addr()})
+	signals, done = newSignals(ctx, config.RedisConfig{Addr: server.Addr()})
 	defer done()
 	if signals == nil {
 		t.Fatal("with Redis there must be a signaler")
@@ -158,33 +158,118 @@ func TestNewSignals(t *testing.T) {
 	}
 }
 
-// TestSignalsStopTryingWhileRedisIsDown: the worker's Redis client has the breaker, so once Redis
+// lockedWriter keeps what the log package writes; the retrier writes from its own goroutine.
+type lockedWriter struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *lockedWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+// TestSignalsAreResentOnceRedisIsBack: the worker's Redis client has the breaker, so once Redis
 // failed often enough a signal fails at once with breaker.ErrOpen, and the consumer does not wait for
-// Redis on every notification.
-func TestSignalsStopTryingWhileRedisIsDown(t *testing.T) {
+// Redis on every notification. The signals that failed are remembered, one per recipient; once Redis
+// is back and the cooldown is over, the retrier's round is the breaker's probe and resends them,
+// without any new notification.
+func TestSignalsAreResentOnceRedisIsBack(t *testing.T) {
+	logs := &lockedWriter{}
 	writer := log.Writer()
-	log.SetOutput(io.Discard)
+	log.SetOutput(logs)
 	t.Cleanup(func() { log.SetOutput(writer) })
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	listener.Close() // nothing listens on addr any more
-	signals, done := newSignals(config.RedisConfig{Addr: addr})
-	defer done()
-	ctx := context.Background()
-	for i := range redisBreakerFailures {
-		if err := signals.Publish(ctx, 9); err == nil || errors.Is(err, breaker.ErrOpen) {
-			t.Fatalf("signal %d: %v, want the refused connection", i+1, err)
+	server := miniredis.RunT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	signals, done := newSignals(ctx, config.RedisConfig{Addr: server.Addr()})
+	stopped := false
+	defer func() {
+		if !stopped {
+			done()
 		}
+	}()
+	retrier, ok := signals.(*notification.Retrier)
+	if !ok {
+		t.Fatalf("the signals must go through the retrier, got %T", signals)
+	}
+
+	// Redis goes down. Signals for users 9 and 10 fail until the breaker opens; the retrier's own
+	// rounds count as calls too, so it may open before the test's fifth failure.
+	server.Close()
+	failures := 0
+	for recipient := uint64(9); ; recipient = 19 - recipient {
+		err := signals.Publish(ctx, recipient)
+		if errors.Is(err, breaker.ErrOpen) {
+			break
+		}
+		if err == nil {
+			t.Fatal("a signal must fail while Redis is down")
+		}
+		if failures++; failures > redisBreakerFailures {
+			t.Fatalf("the breaker did not open after %d failures", failures)
+		}
+	}
+	if failures < 2 {
+		t.Fatalf("only %d signal failed before the breaker opened, want both users'", failures)
 	}
 	start := time.Now()
 	if err := signals.Publish(ctx, 9); !errors.Is(err, breaker.ErrOpen) {
-		t.Fatalf("after %d failures: %v, want breaker.ErrOpen", redisBreakerFailures, err)
+		t.Fatalf("while the breaker is open: %v, want breaker.ErrOpen", err)
 	}
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
 		t.Fatalf("an open breaker must fail at once, took %v", elapsed)
+	}
+	if got := retrier.Pending(); got != 2 {
+		t.Fatalf("%d recipients waiting, want users 9 and 10", got)
+	}
+
+	// Redis comes back. The breaker stays open for the rest of its cooldown, so the signals cannot
+	// go out before the listener has subscribed.
+	if err := server.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	listener := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { listener.Close() })
+	subscription := listener.Subscribe(ctx, notification.SignalChannel)
+	t.Cleanup(func() { subscription.Close() })
+	if _, err := subscription.Receive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	messages := subscription.Channel()
+	var got []string
+	timeout := time.After(redisBreakerCooldown + 5*time.Second)
+	for len(got) < 2 {
+		select {
+		case m := <-messages:
+			got = append(got, m.Payload)
+		case <-timeout:
+			t.Fatalf("the failed signals were not resent once Redis was back, got %v", got)
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{`{"recipient_id":10}`, `{"recipient_id":9}`}) {
+		t.Fatalf("resent %v, want one signal for each of users 9 and 10", got)
+	}
+	done()
+	stopped = true
+	if n := retrier.Pending(); n != 0 {
+		t.Fatalf("%d recipients still waiting after the resend", n)
+	}
+	select {
+	case m := <-messages:
+		t.Fatalf("one signal per recipient, but %s came again", m.Payload)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if text := logs.String(); !strings.Contains(text, "补发了") || !strings.Contains(text, "Redis 熔断关闭") {
+		t.Fatalf("the resend and the closing breaker must be logged: %q", text)
 	}
 }
 

@@ -1,6 +1,7 @@
 // cmd/worker 是和 API 分开运行的后台进程，同时做两件事：
 //   - 投递员：把点赞、评论写进发件箱的事件发到 RabbitMQ；
-//   - 消费者：从通知队列取出事件，写成视频作者的通知，再经 Redis 提示 API "这个作者有新通知"。
+//   - 消费者：从通知队列取出事件，写成视频作者的通知，再经 Redis 提示 API "这个作者有新通知"；
+//     提示发不出去时记下来，Redis 恢复后补发。
 package main
 
 import (
@@ -66,7 +67,7 @@ func run(ctx context.Context, cfg config.WorkerConfig, tune func(*outbox.Relay, 
 	defer publisher.Close()
 	relay := outbox.NewRelay(db, publisher)
 	notifications := notification.NewService(&notification.GORMRepository{DB: db})
-	signals, closeSignals := newSignals(cfg.Redis)
+	signals, closeSignals := newSignals(ctx, cfg.Redis)
 	defer closeSignals()
 	consumer := &mq.Consumer{URL: cfg.AMQPURL, Handler: handleEvent(notifications, signals)}
 	if tune != nil {
@@ -82,21 +83,37 @@ func run(ctx context.Context, cfg config.WorkerConfig, tune func(*outbox.Relay, 
 	return nil
 }
 
-// newSignals 返回给 API 发"有新通知"提示的工具，和用完以后关闭它的函数。
+// newSignals 返回给 API 发"有新通知"提示的工具，和用完以后关闭它的函数。发不出去的提示由补发器记下，
+// 补发器在后台每秒补发一轮，直到 ctx 结束；关闭函数先等补发停下，再关掉 Redis 客户端。
 // 没配置 Redis 时返回无类型的 nil 接口：把 nil 指针装进接口的话，signals != nil 也会成立，
 // handleEvent 就会去用一个不存在的客户端。
-func newSignals(cfg config.RedisConfig) (signaler, func()) {
+func newSignals(ctx context.Context, cfg config.RedisConfig) (signaler, func()) {
 	if cfg.Addr == "" {
 		log.Printf("未配置 Redis：通知照常写入，但不提示 API，页面要等下一次轮询（最多 60 秒）才看到")
 		return nil, func() {}
 	}
 	client := newRedisClient(cfg)
 	client.AddHook(breaker.RedisHook{Breaker: newRedisBreaker()})
-	return &notification.RedisSignals{Client: client}, func() { client.Close() }
+	retrier := notification.NewRetrier(&notification.RedisSignals{Client: client}, signalRetryInterval, signalRetryLimit)
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { retrier.Run(ctx) })
+	return retrier, func() {
+		cancel()
+		wg.Wait()
+		client.Close()
+	}
 }
 
+// 补发提示每秒一轮：熔断打开时补发会被立刻拒绝，不碰网络；冷却时间一到，补发的那次调用就是试探，
+// 所以 Redis 恢复后最多大约一个冷却期加一秒，作者就能收到提示。最多记 1 万个接收者，这么大的集合大约占 300 KB 内存。
+const (
+	signalRetryInterval = time.Second
+	signalRetryLimit    = 10000
+)
+
 // worker 的 Redis 熔断器参数和 API 的一样：连续 5 次调用失败就打开，5 秒后放一个调用去试探。
-// worker 只用 Redis 发提示；熔断打开时提示直接失败（只记日志），消费者不用每条通知都等满超时。
+// worker 只用 Redis 发提示；熔断打开时提示直接失败（记下来等补发），消费者不用每条通知都等满超时。
 const (
 	redisBreakerFailures = 5
 	redisBreakerCooldown = 5 * time.Second
@@ -164,7 +181,7 @@ func handleEvent(s *notification.Service, signals signaler) mq.Handler {
 }
 
 // notify 告诉 API：这个事件的接收者有新通知了。通知已经写进数据库，所以发送失败只记日志、照常确认消息：
-// 重试也只会重复写同一条通知；页面下一次轮询或重新连接时一样能看到它。
+// 重新处理这条消息也只会重复写同一条通知。发不出去的提示由补发器记下，Redis 恢复后补发。
 func notify(ctx context.Context, signals signaler, e outbox.Event) {
 	n, err := notification.FromEvent(e)
 	if err != nil {
@@ -173,6 +190,6 @@ func notify(ctx context.Context, signals signaler, e outbox.Event) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if err := signals.Publish(ctx, n.RecipientID); err != nil {
-		log.Printf("提示 API 有新通知失败（页面会在下一次轮询或重连时看到）: %v", err)
+		log.Printf("提示 API 有新通知失败，等 Redis 恢复后补发: %v", err)
 	}
 }

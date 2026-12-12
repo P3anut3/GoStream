@@ -147,13 +147,14 @@ const (
 	redisStopIntro = "`docker compose stop redis`：Redis 进程退出，它的服务名也从 Docker 的 DNS 里消失，相当于 Redis 宕机。" +
 		"故障中粉丝每 2 秒点赞一次，并各试一次登录和开始分片上传。" +
 		"预期：首页、详情、/me 改查 MySQL，仍然 200；登录和开始分片上传明确返回 503；点赞照常（限流改用本机计数）；" +
-		"Redis 回来后，API 重新订阅通知频道并提醒所有推送连接，页面会去取未读数。" +
+		"Redis 回来后，API 重新订阅通知频道并提醒所有推送连接，页面会去取未读数（worker 也会补发停止期间没发出去的提示）。" +
 		"API 和 worker 的每次 Redis 调用建连最多等 1 秒、读写最多等 300 毫秒；连续 5 次调用失败以后熔断打开，5 秒内不再访问 Redis、直接降级，之后放一个调用去试探。" +
 		"这一项也看实际慢了多少、熔断在 Redis 回来后多久关上。"
 	redisPauseIntro = "`docker compose pause redis`：进程被冻结，TCP 连接还在、新连接也能建立，但不会有任何应答，相当于 Redis 卡住（比如机器过载）。" +
 		"每次 Redis 调用最多等 300 毫秒的读超时（建连最多 1 秒），连续 5 次失败以后熔断打开，所以预期结果和停止时一样：" +
 		"熔断打开以前的几个请求和每次试探要等满超时，其余的请求不再等 Redis。" +
-		"这一项还要看：卡住期间产生的通知，作者的页面能不能及时知道。"
+		"这一项还要看：卡住期间产生的通知，作者的页面能不能及时知道。API 订阅提示的连接一直没断，解冻后不会重新订阅、也就不会提醒所有推送连接；" +
+		"worker 把卡住期间发不出去的提示记下来，每秒补发一轮，熔断的冷却时间一到，补发就是试探，所以预期解冻后几秒内（最多约一个冷却期加一秒）作者的推送连接收到提示。"
 	rabbitIntro = "粉丝每秒点赞一次，`docker compose stop rabbitmq`，停一段时间再启动。" +
 		"点赞只写 MySQL：点赞和发件箱事件在同一个事务里，不碰 RabbitMQ。" +
 		"预期：点赞照常 204，事件留在发件箱；RabbitMQ 回来后 worker 把积压发完，作者的每个点赞事件正好一条通知。" +
@@ -281,9 +282,13 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 	endedAt, endedBy := u.stream.ended()
 	r.expect(endedAt.IsZero(), "作者的推送连接一直开着", streamState(endedAt, endedBy, r.origin))
 	first := u.stream.firstEventAfter(restart)
-	if !pause {
-		r.expect(!first.IsZero() && first.Sub(back) < 10*time.Second,
-			"Redis 恢复后 10 秒内，作者的推送连接收到提示（API 重新订阅以后提醒所有连接）", eventDelay(first, restart)+"（从开始启动算）")
+	heard := !first.IsZero() && first.Sub(back) < hintTimeout
+	if pause {
+		r.expect(heard, "Redis 解冻后 "+formatSeconds(hintTimeout)+"内，作者的推送连接收到提示（worker 补发卡住期间没发出去的提示）",
+			eventDelay(first, restart)+"（从开始解冻算）")
+	} else {
+		r.expect(heard, "Redis 恢复后 "+formatSeconds(hintTimeout)+"内，作者的推送连接收到提示（API 重新订阅以后提醒所有连接）",
+			eventDelay(first, restart)+"（从开始启动算）")
 	}
 	opened := s2.value(metricBreakerTransitions, "to", "open") - s1.value(metricBreakerTransitions, "to", "open")
 	r.expect(opened >= 1, "故障中 API 的 Redis 熔断打开过（之后不再每次都等 Redis）", breakerChanges(s1, s2))
@@ -308,11 +313,30 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 	r.note("作者的推送连接收到提示：故障前 %d 次，故障中 %d 次，恢复中 %d 次，恢复后 %d 次；开始恢复以后，第一次%s。",
 		u.stream.eventsBetween(r.start, r.origin), u.stream.eventsBetween(r.origin, restart),
 		u.stream.eventsBetween(restart, back), u.stream.eventsBetween(back, r.end.Add(time.Second)), eventDelay(first, restart))
+	workerLog, logErr := e.readLog(ctx, "worker")
+	r.note("worker 补发的提示（日志里的“补发了 N 个新通知的提示”）：%s。", resentState(workerLog, logErr, r.origin, r.end))
 	e.addLogs(ctx, &r, true)
 	return r
 }
 
+// resentState says, from the worker's log, how many signals it resent between origin and to: "2 轮共
+// 3 个，第一轮在 +33.2 s".
+func resentState(entries []logEntry, err error, origin, to time.Time) string {
+	if err != nil {
+		return "日志没读到：" + err.Error()
+	}
+	rounds, signals, first := resentSignals(entries, origin, to)
+	if rounds == 0 {
+		return "没有"
+	}
+	return fmt.Sprintf("%d 轮共 %d 个，第一轮在 %s", rounds, signals, offset(first, origin))
+}
+
 const (
+	// hintTimeout is how long after Redis is back the author's stream must hear a signal: once the API
+	// subscribed again, or once the worker's breaker let a resend through (a cooldown of 5 seconds, and a
+	// round every second).
+	hintTimeout = 10 * time.Second
 	// breakerCloseTimeout is how long a Redis drill waits, once Redis is back, for the API's breaker to
 	// close: a cooldown of 5 seconds, a probe, and time for the next request to make it.
 	breakerCloseTimeout = 10 * time.Second

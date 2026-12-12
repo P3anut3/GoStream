@@ -121,6 +121,25 @@ func TestTimelineLinesMergesRepeats(t *testing.T) {
 	}
 }
 
+func TestResentSignals(t *testing.T) {
+	entries := []logEntry{
+		{at: at(-1), level: "INFO", msg: "补发了 9 个新通知的提示"}, // before the window
+		{at: at(1), level: "INFO", msg: "提示 API 有新通知失败，等 Redis 恢复后补发: 熔断中：这次没有访问 Redis"},
+		{at: at(33.2), level: "INFO", msg: "补发了 1 个新通知的提示"},
+		{at: at(34), level: "INFO", msg: "又补发了 5 个新通知的提示"},
+		{at: at(34.5), level: "INFO", msg: "补发了 6 个新通知的提示吗"},
+		{at: at(35), level: "INFO", msg: "补发了 12 个新通知的提示"},
+		{at: at(50), level: "INFO", msg: "补发了 7 个新通知的提示"}, // at the end of the window
+	}
+	rounds, signals, first := resentSignals(entries, at(0), at(50))
+	if rounds != 2 || signals != 13 || !first.Equal(at(33.2)) {
+		t.Errorf("resentSignals = %d rounds, %d signals, first at %v; want 2, 13, %v", rounds, signals, first, at(33.2))
+	}
+	if rounds, signals, first := resentSignals(entries, at(0), at(30)); rounds != 0 || signals != 0 || !first.IsZero() {
+		t.Errorf("without resends: %d rounds, %d signals, first at %v", rounds, signals, first)
+	}
+}
+
 func TestOffset(t *testing.T) {
 	if got := offset(at(1.25), at(0)); got != "+1.2 s" && got != "+1.3 s" {
 		t.Errorf("offset = %q", got)

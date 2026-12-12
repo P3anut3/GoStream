@@ -45,6 +45,26 @@ func TestCloseState(t *testing.T) {
 	}
 }
 
+func TestResentState(t *testing.T) {
+	entries := []logEntry{
+		{at: at(33.2), level: "INFO", msg: "补发了 1 个新通知的提示"},
+		{at: at(40), level: "INFO", msg: "补发了 2 个新通知的提示"},
+	}
+	for _, c := range []struct {
+		entries []logEntry
+		err     error
+		want    string
+	}{
+		{entries, nil, "2 轮共 3 个，第一轮在 +33.2 s"},
+		{nil, nil, "没有"},
+		{nil, errors.New("docker compose logs failed"), "日志没读到：docker compose logs failed"},
+	} {
+		if got := resentState(c.entries, c.err, at(0), at(50)); got != c.want {
+			t.Errorf("resentState(%v, %v) = %q, want %q", c.entries, c.err, got, c.want)
+		}
+	}
+}
+
 // breakerMetrics is /metrics with the breaker in state.
 func breakerMetrics(state string) string {
 	text := "# TYPE gostream_redis_breaker_state gauge\n"
