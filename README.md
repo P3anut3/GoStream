@@ -79,6 +79,8 @@ docker compose --env-file .env.compose up -d --build --wait --wait-timeout 180
 都是单机 Docker Desktop（16 个 CPU）上的结果，不是生产数据；方法、完整数字和限制见链接。
 
 - Feed 首页（[缓存测量](docs/learning/14_feed_cache_benchmark.md)）：测出连接池用的是 `database/sql` 的默认值（只留 2 个空闲连接），设好参数以后，32 个并发时每秒成功的请求从 2983 提到 7290（不开缓存）、从 3748 提到 8521（缓存命中），失败从 6.89%、5.55% 降到 0；再让带参数的查询一次发出（`interpolateParams`），同一镜像前后对比又提高 30%～42%。缓存命中在 32 个并发时比不开缓存多成功 12%，每秒 200 个请求时反而慢约 0.1 毫秒：这个缓存的作用是给数据库减压。
+- 热点视频（[热点视频测量](docs/learning/20_hot_video_benchmark.md)）：一个视频一分钟 10 万个赞（每秒 1667 个）全部写进去，p99 49 毫秒；同一个视频每秒最多写进约 2250 个赞，卡在连接池和提交落盘上，不在锁上（行锁等待 0 次）。先出问题的是读：点赞数每次现数，10 万个赞时首页一个请求在 MySQL 里要 8.7 毫秒 CPU，32 个并发时每秒最多 724 个请求，比没有赞时少 94%。最慢的是通知：一个 worker 每秒写约 83 条，10 万条约要 20 分钟（按 10 分钟的速度推算）。
+- 容量（[容量测量](docs/learning/21_capacity_benchmark.md)）：开环逐级加压，一次压一个接口，p99 不超过 100 毫秒时：首页最新流每秒约 14000 个，视频详情测到 20000 个还没到顶（进程内缓存），点赞每秒 1500 个（上限约 2300 个，卡在连接池和提交落盘），关注流只有 250～500 个、750 个时崩溃；按读多写少的比例混在一起，读请求在每秒 3000 个以内满足 100 毫秒，5000 个时崩溃。关注流崩溃的原因是 MySQL 的 `time_zone=SYSTEM`：按 TIMESTAMP 排序时每一行都要调 C 库的 `localtime_r`，里面有一把进程共用的锁；换成 `'+08:00'`（同一个时间）以后，同样的 SQL 在 16 个并发时每秒从 257 次到 5963 次，关注流每秒 3000 个时 p99 仍在 20 毫秒以内，混合负载测到每秒 12000 个也没崩。2026-12-16 已经把 Compose 里 MySQL 的时区改成 `'+08:00'`。
 - 故障（[故障演练](docs/learning/15_fault_drills.md)）：6 个演练 63 项检查全部通过（补发提示以后）。停掉或卡住 Redis 时首页、详情仍然 200，登录明确返回 503；RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞和通知都不丢不重。演练发现的问题修好以后，同一个演练前后对比：表被锁住 15 秒时，客户端放弃的 32 个请求从记成 500 和 ERROR 变成 499 和 WARN，MySQL 里等锁的连接从一直累积到 33 个变成停在 20 个左右、解锁之前清零；加了 Redis 熔断以后，Redis 卡住 30 秒时首页中位数从 303 毫秒回到 2.1 毫秒，等过超时的请求从 478 个降到 15 个（共 540 个）；worker 补发没发出去的提示以后，Redis 卡住期间的通知，作者的页面在解冻后 0.1 秒收到提示（这次赶巧，按设计最晚约 6 秒；原来一次都收不到）。
 
 ## 测试与验证
@@ -90,11 +92,13 @@ go test ./...
 scripts/integration-test.sh
 ```
 
-第一条只跑单元测试；第二条（bash，Windows 上用 Git Bash）先起一次性的 MySQL 和 RabbitMQ 再跑全部测试，跑完删掉。性能测量和故障演练各一条命令：`bash scripts/feed-benchmark.sh`、`bash scripts/fault-drill.sh`（要先 `docker build -t gostream-api:dev .`）。GitHub Actions 每次 push 跑 Go 检查（gofmt、vet、-race）、前端检查和集成测试，push 到 main 时还跑容器和整套 Compose 加真实浏览器。
+第一条只跑单元测试；第二条（bash，Windows 上用 Git Bash）先起一次性的 MySQL 和 RabbitMQ 再跑全部测试，跑完删掉。性能测量和故障演练各一条命令：`bash scripts/feed-benchmark.sh`（首页缓存）、`bash scripts/hot-benchmark.sh`（热点视频，约 25 分钟）、`bash scripts/capacity-benchmark.sh`（容量，约 15 分钟）、`bash scripts/timezone-experiment.sh`（关注流和 MySQL 时区的实验，约 5 分钟）、`bash scripts/fault-drill.sh`（都要先 `docker build -t gostream-api:dev .`）。GitHub Actions 每次 push 跑 Go 检查（gofmt、vet、-race）、前端检查和集成测试，push 到 main 时还跑容器和整套 Compose 加真实浏览器。
 
 ## 已知问题和限制
 
 - 故障演练发现、还没修的：RabbitMQ 恢复以后，worker 最坏还要等约 30 秒才重试。已修的也有边界：`lock_wait_timeout` 只管表锁，行锁和本身很慢的查询在 MySQL 那边没有上限，MySQL 也察觉不到客户端已经走了，只是每个等锁的查询最多等 5 秒；Redis 熔断按连续失败跳闸（部分失败时可能不跳），每 5 秒的试探仍要等满超时，Redis 回来以后要到下一次试探成功才重新用上（演练里 2.5～3.3 秒）；没发出去的通知提示只记在 worker 的内存里，worker 重启就没了，API 订阅提示的连接卡住时也不会自己重连。详见[故障演练](docs/learning/15_fault_drills.md)第 9～12 节。
+- 热点视频测出来的、还没改的：点赞数每次用 `COUNT(*)` 现数，成本和这个视频的赞数成正比，热点视频会拖慢首页和详情页；worker 一条一条写通知、每条单独提交，在测量的机器上每秒约 83 条，积压时别人的通知也排在后面；一个热点视频的赞一条一条通知，没有合并。详见[热点视频测量](docs/learning/20_hot_video_benchmark.md)第 4、7 节。
+- 容量测量发现、还没改的：关注流每次把关注的作者的全部视频读出来、按发布时间排序取前 10 个，关注的人和作者的视频越多越贵（时区那一半已经修好，见上面的实测数据）；混合负载每秒 2000 个请求时，一个 worker 就跟不上通知了。详见[容量测量](docs/learning/21_capacity_benchmark.md)第 4、5 节。
 - 只有单机上的测量和演练，没有生产流量，也没有多实例部署。
 - 删除作品只删数据库记录，不删文件；媒体文件公开可读，没发布的文件知道地址也能访问。
 - 过期上传和遗留分片的清理是手动命令，没有定时任务。
@@ -108,7 +112,8 @@ scripts/integration-test.sh
 | [项目经历与面试准备](docs/learning/19_project_experience.md) | 简历条目、口头介绍、常见追问，以及不能说的话 |
 | [项目主线与阶段计划](docs/learning/00_project_roadmap.md) | M0～M6 的计划和每一步的进度 |
 | [开发记录](docs/learning/16_development_log.md) | 每一步做了什么、怎么验证（原来写在 README 里） |
-| [Feed 首页缓存测量](docs/learning/14_feed_cache_benchmark.md)、[故障演练](docs/learning/15_fault_drills.md) | 实测的方法、结果和发现 |
+| [Feed 首页缓存测量](docs/learning/14_feed_cache_benchmark.md)、[热点视频测量](docs/learning/20_hot_video_benchmark.md)、[容量测量](docs/learning/21_capacity_benchmark.md)、[故障演练](docs/learning/15_fault_drills.md) | 实测的方法、结果和发现 |
+| [容量测量新手版](docs/learning/22_capacity_for_beginners.md) | QPS、p99 这些名词是什么意思，测出来的数字怎么看，面试时怎么说 |
 | [Compose 开发环境](docs/learning/12_compose_environment.md)、[配置](docs/learning/08_config_management.md)、[健康检查](docs/learning/09_health_checks.md)、[API 镜像](docs/learning/10_container_basics.md) | 环境和运维 |
 | [Feed 设计](docs/learning/03_feed_design.md)、[模块设计与数据流](docs/learning/04_module_design.md)、[Vue 迁移](docs/learning/13_vue_migration.md) | 较早阶段的设计和验收记录 |
 | [frontend/README.md](frontend/README.md) | 前端开发和测试 |
@@ -157,7 +162,7 @@ scripts/integration-test.sh -run '^TestCleanupCommandE2E$' -v ./cmd/cleanup-uplo
 
 ## 环境与启动
 
-这一节是不用 Compose、直接在本机运行 Go 的方式，要自己准备 MySQL 8.4；Redis 可选（不配时缓存、分片上传和实时提醒都关闭，限流计数和登录会话只在本进程内存里），RabbitMQ 只有 worker 用。开发时用的是 Windows 和 Go 1.27.1（`go.mod` 声明的版本），其他环境组合没有验证过。下面的例子假设 MySQL 在 `127.0.0.1:13306`，按自己的地址改。
+这一节是不用 Compose、直接在本机运行 Go 的方式，要自己准备 MySQL 8.4（建议和 Compose 一样用固定时区启动，比如 `--default-time-zone=+08:00`：默认的 SYSTEM 在高并发时会让关注流崩溃，见[容量测量](docs/learning/21_capacity_benchmark.md)第 4 节）；Redis 可选（不配时缓存、分片上传和实时提醒都关闭，限流计数和登录会话只在本进程内存里），RabbitMQ 只有 worker 用。开发时用的是 Windows 和 Go 1.27.1（`go.mod` 声明的版本），其他环境组合没有验证过。下面的例子假设 MySQL 在 `127.0.0.1:13306`，按自己的地址改。
 
 ### 1. 初始化数据库
 
@@ -414,7 +419,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 
 删除权限集成测试 `TestDeleteIntegration` 在进程内构造 HTTP 请求，连接一次性 MySQL 上它自己的库，创建两个临时账号和测试视频。联调场景覆盖评论删除及评论作者/视频作者区分、评论分页、空数组及视频隔离、发表评论、字符边界、身份防伪和评论级联清理、取消点赞及双账号、双视频隔离、点赞及联合主键去重、删除视频级联清理点赞、双账号个人列表隔离、公共列表、封面上传及类型记录、默认及本人封面发布、封面归属和地址校验、发布权限、本站路径校验、文件类型限制，以及缺少/无效 token、非法/零 ID、他人不能删除、越权尝试后记录保留、作者删除、删除后查询和重复删除。本人上传及发布也在准备测试数据时验证；数据库查询失败通过独立测试模拟。
 
-关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查、整条 Gin + GORM 链路、打开连接池时设好参数（`internal/database`），以及测量程序 feedbench 的造数据和语句统计，这些 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
+关注关系、关注流、视频详情缓存、最新流时间线、登录会话、事件发件箱与通知、上传记录的过期领取、Feed 索引迁移、健康检查、整条 Gin + GORM 链路、打开连接池时设好参数（`internal/database`），以及测量程序 feedbench 的造数据、语句统计、热点视频测量的准备、清空、扫描行数和落盘统计，容量测量的准备（访客、关注和评论只加一次，每次重新登录）、每一级只算自己的请求和语句，以及对着假 API 逐级加压（到第一个撑不住的一级就停、点赞不重复、混合负载里某一类太慢也算撑不住），这些 MySQL 测试都用上面的一次性库（缓存测试使用进程内的 miniredis，不需要真实 Redis）。投递员、RabbitMQ 发布器、消费者和 worker 的测试还要 `GOSTREAM_TEST_AMQP_URL`（`TestRelayMySQLIntegration` 和 `TestWorkerTurnsEventsIntoNotifications` 两个变量都要）。M6 第一步之前，有 10 个测试读 `.env` 里的项目数据库，Windows MySQL 停用以后一直被跳过：8 个已改成用一次性库，2 个要人工配合的工具（要先手动起服务的点赞 HTTP 测试、手动浏览器环境）已删除，它们的检查由现有的测试和 Compose 验收覆盖。
 
 当前环境可能打印 Sonic 不支持该 Go 版本并回退到 `encoding/json` 的警告；已观察到现有测试可通过，不表示已完成依赖兼容性验证。
 
@@ -456,6 +461,9 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `scripts/schema.sql` | 数据库初始建表脚本 |
 | `scripts/integration-test.sh` | 本机起一次性 MySQL 和 RabbitMQ 跑集成测试，跑完删掉容器 |
 | `scripts/feed-benchmark.sh`、`compose.bench.yaml`、`cmd/feedbench/` | Feed 首页缓存测量：脚本起一个隔离的 Compose 项目（`compose.bench.yaml` 多一个不配 Redis 的 API），测量期间每秒采样容器里的 TIME_WAIT，测完归类 API 日志里的错误；`feedbench` 造数据、跑各个场景、读 `/metrics` 和 MySQL 的 performance_schema、按错误内容归类失败、输出 Markdown 报告到 `bench-results/`（Git 忽略） |
+| `scripts/hot-benchmark.sh`、`cmd/feedbench/` 的 `hot`、`drain` | 热点视频测量：脚本起一个隔离的 Compose 项目，宿主机约每 2 秒读一次 docker stats；`feedbench hot` 加 10 万个粉丝和一个热点视频，像登录接口一样建会话、签 token，依次测读（赞从 0 到 10 万）、写（并发 16、64、256）和一分钟 10 万个赞的回放，记下每条语句扫描的行数和 CPU、行锁等待、redo 和 binlog 的落盘、连接池等待；`feedbench drain` 在启动 RabbitMQ 和 worker 以后计时通知积压，超时就按速度推算并标明。报告写到 `bench-results/hot-时间.md`（Git 忽略） |
+| `scripts/capacity-benchmark.sh`、`cmd/feedbench/` 的 `ramp`、`mix` | 容量测量：脚本起一个隔离的 Compose 项目，宿主机约每 2 秒读一次 docker stats；`feedbench ramp` 加 1 万个访客（每人关注 20 个作者）和评论，像登录接口一样建会话、签 token，一次压一个接口（首页、关注流、视频详情、点赞），开环逐级加压，到第一个撑不住的一级就停，算出满足 p99 ≤ 20、100 毫秒的最大 QPS，每级记下每请求的 MySQL 时间、扫描的行、连接池等待、goroutine、内存、GC 和 CPU；`feedbench mix` 在启动 RabbitMQ 和 worker 以后把十种请求按比例混在一起逐级加压，读请求和写请求的延迟目标分开算，每级记下通知积压。报告写到 `bench-results/capacity-时间.md`（Git 忽略） |
+| `scripts/timezone-experiment.sh` | 关注流为什么崩的实验：在隔离的 Compose 项目里让 1～32 个 mysql 客户端同时跑关注流的查询（还有两个对照写法），MySQL 的 `time_zone` 分别是 `SYSTEM` 和 `'+08:00'`，比较每秒能完成多少次、每次的 CPU，并核对两种设置读出的时间一样。报告写到 `bench-results/timezone-时间.md`（Git 忽略） |
 | `scripts/fault-drill.sh`、`cmd/faultdrill/` | 故障演练：脚本起一个隔离的 Compose 项目、跑完删掉；`faultdrill` 在宿主机上用 `docker compose` 停掉、卡住、杀掉服务，锁表、开推送连接，期间持续发请求，检查降级和恢复、数据不丢不重，输出 Markdown 报告到 `drill-results/`（Git 忽略） |
 | `internal/testutil/` | 测试辅助：进程内 HTTP 请求（`http.go`），给每个 MySQL 集成测试建一个带全部表、测完删除的临时库（`mysqltest/`） |
 

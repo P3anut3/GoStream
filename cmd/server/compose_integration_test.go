@@ -286,6 +286,17 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Helper()
 		return run(true, "exec", "-T", "mysql", "sh", "-c", `MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" "$MYSQL_DATABASE" -N -e "`+query+`"`)
 	}
+	// MySQL converts TIMESTAMPs with compose.yaml's fixed +08:00, not with its default SYSTEM, which asks
+	// the C library for every conversion and takes a lock of the whole process (the following feed
+	// collapsed under it). Both are the same clock here: the same local time is the same instant.
+	if zone := mysqlValue("SELECT CONCAT(@@global.time_zone, ' ', @@session.time_zone)"); zone != "+08:00 +08:00" {
+		t.Fatalf("MySQL's time zone must be +08:00, got %q", zone)
+	}
+	instants := strings.Fields(mysqlValue("SELECT UNIX_TIMESTAMP('2026-12-16 12:00:00'); SET time_zone = 'SYSTEM'; SELECT UNIX_TIMESTAMP('2026-12-16 12:00:00')"))
+	if len(instants) != 2 || instants[0] != instants[1] {
+		t.Fatalf("+08:00 and the system's time zone must be the same clock, got %q", instants)
+	}
+	t.Log("MySQL converts TIMESTAMPs with +08:00, the same clock as the system's time zone")
 	pendingEvents := func() string {
 		t.Helper()
 		return mysqlValue("SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL")

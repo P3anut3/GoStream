@@ -1,9 +1,12 @@
-# Only for scripts/feed-benchmark.sh, on top of compose.yaml: a second API from the same image and
-# with the same settings, except that it has no Redis, so its latest feed always comes from MySQL.
-# It publishes no ports; the benchmark reaches it (and its debug port) on the project's network.
+# Only for the benchmark scripts, on top of compose.yaml. scripts/feed-benchmark.sh also starts a
+# second API from the same image and with the same settings, except that it has no Redis, so its
+# latest feed always comes from MySQL; scripts/hot-benchmark.sh does not start it. That API publishes
+# no ports; the benchmark reaches it (and its debug port) on the project's network.
 services:
   # compose.yaml's MySQL health check connects as the APIs' user every 5 seconds; as root, its
-  # connections and statements stay out of what the benchmark counts for that user.
+  # connections and statements stay out of what the benchmark counts for that user. The server's
+  # time zone comes from compose.yaml: +08:00, unless the shell sets COMPOSE_MYSQL_TIME_ZONE (SYSTEM
+  # measures MySQL's default, before the change of docs/learning/21_capacity_benchmark.md, part 4).
   mysql:
     healthcheck:
       test: ["CMD-SHELL", 'MYSQL_PWD="$${MYSQL_ROOT_PASSWORD}" mysql --protocol=tcp -h127.0.0.1 -uroot -e "SELECT 1 FROM $${MYSQL_DATABASE}.users LIMIT 0"']

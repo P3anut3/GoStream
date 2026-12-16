@@ -1,9 +1,16 @@
 name: gostream-dev
 
 services:
+  # The server's time zone is a fixed +08:00: the same clock as TZ (Shanghai has no daylight saving
+  # time), so TIMESTAMPs read back exactly as before. MySQL's default, SYSTEM, asks the C library
+  # (localtime_r, which takes a lock of the whole process) for every TIMESTAMP it converts; sorting
+  # the following feed by created_at then made the feed collapse at a few hundred requests a second
+  # (docs/learning/21_capacity_benchmark.md, part 4). COMPOSE_MYSQL_TIME_ZONE=SYSTEM brings the old
+  # setting back, to measure the difference.
   mysql:
     image: mysql:8.4.9
     restart: unless-stopped
+    command: ["--default-time-zone=${COMPOSE_MYSQL_TIME_ZONE:-+08:00}"]
     environment:
       MYSQL_DATABASE: gostream
       MYSQL_USER: gostream

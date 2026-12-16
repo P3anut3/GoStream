@@ -1,13 +1,23 @@
-// Command feedbench measures the latest feed (GET /feed) of two APIs, one with the Redis timeline and
-// one without, and prints a Markdown report. scripts/feed-benchmark.sh runs it on a disposable Compose
-// project; it is not meant for the dev stack, since "seed" writes thousands of rows and "run" deletes
-// the timeline over and over.
+// Command feedbench measures the API and prints Markdown reports. "run" compares the latest feed
+// (GET /feed) of two APIs, one with the Redis timeline and one without (scripts/feed-benchmark.sh).
+// "hot" measures one hot video: how its growing likes slow the pages that count them, how many likes
+// per second it takes, and a minute of 100,000 likes; "drain" then times the worker catching up with
+// the notifications (scripts/hot-benchmark.sh). "ramp" raises the load on one endpoint at a time,
+// step by step, until it is more than the endpoint can take, and "mix" does the same with many kinds of
+// request mixed (scripts/capacity-benchmark.sh): the most requests per second within a latency
+// objective. The scripts run it on disposable Compose projects; it is not meant for the dev stack,
+// since it writes many rows and deletes the timeline, likes and events.
 //
 //	feedbench seed [-users 1000 -authors 200 -videos 10000 -likes 30000 ...]
 //	feedbench run -api http://api:8080 -nocache http://api-nocache:8080 [-rate 200 ...]
+//	feedbench hot -api http://api:8080 -redis redis:6379 [-fans 100000 -levels 0,1000,10000,100000 ...]
+//	feedbench drain [-timeout 20m ...]
+//	feedbench ramp -api http://api:8080 -redis redis:6379 [-endpoints feed,following,detail,like ...]
+//	feedbench mix -api http://api:8080 -redis redis:6379 [-steps 1000,2000,4000 ...]
 //
 // Secrets come from the environment, never from flags: FEEDBENCH_MYSQL_DSN (a root DSN without a
-// database, for seeding and for performance_schema) and FEEDBENCH_REDIS_PASSWORD.
+// database, for seeding and for performance_schema), FEEDBENCH_REDIS_PASSWORD and, for "hot", "ramp"
+// and "mix", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
 package main
 
 import (
@@ -27,8 +37,9 @@ import (
 )
 
 func main() {
+	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix [flags]"
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: feedbench seed|run [flags]")
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	var err error
@@ -37,8 +48,16 @@ func main() {
 		err = runSeed(os.Args[2:])
 	case "run":
 		err = runBenchmark(os.Args[2:])
+	case "hot":
+		err = runHot(os.Args[2:])
+	case "drain":
+		err = runDrain(os.Args[2:])
+	case "ramp":
+		err = runRamp(os.Args[2:])
+	case "mix":
+		err = runMix(os.Args[2:])
 	default:
-		fmt.Fprintln(os.Stderr, "usage: feedbench seed|run [flags]")
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	if err != nil {
