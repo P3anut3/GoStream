@@ -288,7 +288,7 @@ Feed 首页缓存测量（M6 第四步）：先构建 `gostream-api:dev`，再�
 
 热点视频测量（2026-12-15）合并后：Windows 全量 536 个通过、4 个跳过，Linux 模拟 CI（-race）538 个通过、2 个跳过、没有数据竞争，37 处变异全部被抓住；没有改业务代码，镜像不变（e6f292cf7137），gostream-dev 没动。正式报告 `bench-results/hot-20261215-034738.md`，见 `docs/learning/20_hot_video_benchmark.md`。
 
-首页时间线增量更新（2026-12-16）合并后：Windows 全量 585 个通过、4 个跳过，Linux 模拟 CI（-race）587 个通过、2 个跳过、没有数据竞争；时间线 26 处变异、竞态修补 28 处变异全部被抓住，新的 Lua 脚本另外在一次性真 Redis 8.10.3 上跑过（临时测试）；两种做法的极限各测三遍（报告 `bench-results/churn-limits-20261216-*.md`，结论见 `docs/learning/23_timeline_incremental_updates.md`）。gostream-dev 没换镜像（仍是 e6f292cf7137），压测用的三个镜像测完已删。
+首页时间线增量更新（2026-12-16）合并后：Windows 全量 585 个通过、4 个跳过，Linux 模拟 CI（-race）587 个通过、2 个跳过、没有数据竞争；时间线 26 处变异、竞态修补 28 处变异全部被抓住，新的 Lua 脚本另外在一次性真 Redis 8.10.3 上跑过（临时测试）；两种做法的极限各测三遍（报告 `bench-results/churn-limits-20261216-*.md`，结论见 `docs/learning/23_timeline_incremental_updates.md`）。压测用的三个镜像测完已删。2026-12-17 推送（12d1861）以后，gostream-dev 换上了新镜像 a5afc20f49e3，只重建了 api 和 worker（无迁移，compose.yaml 没改）：游客首页换前换后逐字节相同，第一次读由新的 Lua 重建脚本重建、第二次命中，没有 ERROR、WARN。
 
 容量测量（2026-12-15）和 MySQL 时区（2026-12-16）合并后：Windows 全量 556 个通过、4 个跳过，Linux 模拟 CI（-race）558 个通过、2 个跳过、没有数据竞争，75 处变异全部被抓住（7 处第一次的写法没编译过，改写后重跑），隔离 Compose 真实浏览器验收通过（新增：MySQL 的全局和会话时区都是 +08:00；默认值临时改回 SYSTEM 时这一项失败）；镜像不变（e6f292cf7137）；gostream-dev 只重建了 mysql 容器（`docker compose --env-file .env.compose up -d --wait mysql`，数据卷保留），前后 8 张表的行数、视频和通知的时间、`GET /feed` 的 JSON 都一样。
 
