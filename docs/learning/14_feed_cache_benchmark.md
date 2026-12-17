@@ -284,3 +284,7 @@ COMPOSE_MYSQL_INTERPOLATE_PARAMS=false bash scripts/feed-benchmark.sh
 ```bash
 bash scripts/feed-benchmark.sh
 ```
+
+## 12. 后续：发布时增量更新（2026-12-16）
+
+第 4.2 节测的“每次都要重建”，正是原来“发布、删除时整份删掉时间线”在发布频繁时的样子。2026-12-16 模拟面试里被追问到这一点，时间线改成了发布、删除时增量更新，并测了两种做法在边发布边读时各自的极限：见 [时间线增量更新](23_timeline_incremental_updates.md)。

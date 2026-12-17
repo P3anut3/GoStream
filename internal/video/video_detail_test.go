@@ -115,12 +115,12 @@ func TestVideoDeleteHandler(t *testing.T) {
 			}
 			_, _, _, deletes := cache.counts()
 			if tc.wantStatus == http.StatusNoContent {
-				if response.Body.Len() != 0 || deletes != 1 || latest.calls != 1 {
-					t.Fatalf("204 must have no body and must invalidate the caches (deletes %d, latest feed %d)", deletes, latest.calls)
+				if response.Body.Len() != 0 || deletes != 1 || len(latest.deleted) != 1 || latest.deleted[0] != 42 {
+					t.Fatalf("204 must have no body, must invalidate the cache and remove video 42 from the latest feed (deletes %d, latest feed %v)", deletes, latest.deleted)
 				}
 				return
 			}
-			if deletes != 0 || latest.calls != 0 {
+			if deletes != 0 || len(latest.deleted) != 0 || len(latest.published) != 0 {
 				t.Fatal("a failed delete must not invalidate the caches")
 			}
 			var body map[string]string

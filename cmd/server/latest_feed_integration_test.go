@@ -248,7 +248,8 @@ func TestLatestFeedTimelineHTTPIntegration(t *testing.T) {
 		t.Fatal("the viewer's liked state must differ from the guest's")
 	}
 
-	// 3. Publishing invalidates the timeline; the next read rebuilds it with the new video on top.
+	// 3. Publishing adds the video to the timeline in place: the next read shows it on top without a rebuild,
+	// and with the publish time MySQL stored, so the cached page is byte for byte the MySQL page.
 	var form bytes.Buffer
 	writer := multipart.NewWriter(&form)
 	part, err := writer.CreateFormFile("file", "timeline.mp4")
@@ -277,15 +278,15 @@ func TestLatestFeedTimelineHTTPIntegration(t *testing.T) {
 	if status != http.StatusCreated || json.Unmarshal(data, &published) != nil || published.ID == 0 {
 		t.Fatalf("publish: %d %s", status, data)
 	}
-	if redisServer.Exists(timelineKey) {
-		t.Fatal("publishing must invalidate the timeline")
+	if !redisServer.Exists(timelineKey) {
+		t.Fatal("publishing must update the timeline, not drop it")
 	}
 	firstPage := func(step string, wantFirst uint64) {
 		t.Helper()
 		before := videoQueries.Load()
 		_, cachedFirst := send(cached, http.MethodGet, "/feed?limit=2", "", "", nil)
-		if used := videoQueries.Load() - before; used != 1 {
-			t.Fatalf("%s: the next read must rebuild the timeline with one query, got %d", step, used)
+		if used := videoQueries.Load() - before; used != 0 {
+			t.Fatalf("%s: the updated timeline must answer without querying the videos table, got %d queries", step, used)
 		}
 		_, directFirst := send(direct, http.MethodGet, "/feed?limit=2", "", "", nil)
 		compare(step, []string{string(cachedFirst)}, []string{string(directFirst)})
@@ -295,12 +296,12 @@ func TestLatestFeedTimelineHTTPIntegration(t *testing.T) {
 	}
 	firstPage("after publish", published.ID)
 
-	// 4. Deleting invalidates it again, so the deleted video is gone from the next read.
+	// 4. Deleting removes that one video in place, so it is gone from the next read, again without a rebuild.
 	if status, data := send(cached, http.MethodDelete, fmt.Sprintf("/videos/%d", published.ID), author.Cached, "", nil); status != http.StatusNoContent {
 		t.Fatalf("delete: %d %s", status, data)
 	}
-	if redisServer.Exists(timelineKey) {
-		t.Fatal("deleting must invalidate the timeline")
+	if !redisServer.Exists(timelineKey) {
+		t.Fatal("deleting must update the timeline, not drop it")
 	}
 	firstPage("after delete", 6)
 

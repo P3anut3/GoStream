@@ -22,6 +22,22 @@ type fakeTimeline struct {
 	pageErr, rebuildErr, invalidateErr error
 	pages, rebuilds, invalidations     int
 	rebuiltWith                        []FeedItem
+	addErr, removeErr                  error
+	added                              []FeedItem
+	removed                            []uint64
+	updates                            []updateContext // what Add and Remove saw of their context, in call order
+}
+
+// updateContext is what an Add or Remove call saw of its context when it ran.
+type updateContext struct {
+	err      error         // ctx.Err() at the call
+	deadline bool          // whether it had a deadline
+	left     time.Duration // the time left until that deadline
+}
+
+func observeContext(ctx context.Context) updateContext {
+	deadline, ok := ctx.Deadline()
+	return updateContext{err: ctx.Err(), deadline: ok, left: time.Until(deadline)}
 }
 
 func (f *fakeTimeline) Page(_ context.Context, _ *Position, n int) ([]FeedItem, PageState, error) {
@@ -57,6 +73,22 @@ func (f *fakeTimeline) Rebuild(_ context.Context, newest []FeedItem) error {
 	}
 	f.built = !f.stayMissing
 	return nil
+}
+
+func (f *fakeTimeline) Add(ctx context.Context, item FeedItem) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.added = append(f.added, item)
+	f.updates = append(f.updates, observeContext(ctx))
+	return f.addErr
+}
+
+func (f *fakeTimeline) Remove(ctx context.Context, id uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed = append(f.removed, id)
+	f.updates = append(f.updates, observeContext(ctx))
+	return f.removeErr
 }
 
 func (f *fakeTimeline) Invalidate(context.Context) error {
@@ -231,6 +263,80 @@ func TestInvalidateLatest(t *testing.T) {
 	timeline.invalidateErr = errors.New("redis down")
 	service.InvalidateLatest(context.Background())
 	NewService(&latestRepository{}, testCursorCodec(t), nil, nil).InvalidateLatest(context.Background())
+}
+
+// expectLiveUpdate checks that an Add or Remove ran with a context of its own: not cancelled with the
+// request that triggered it, and bounded by updateTimeout.
+func expectLiveUpdate(t *testing.T, seen updateContext) {
+	t.Helper()
+	if seen.err != nil {
+		t.Fatalf("the update must not inherit the caller's cancellation, got %v", seen.err)
+	}
+	if !seen.deadline || seen.left <= 0 || seen.left > updateTimeout {
+		t.Fatalf("the update must have its own deadline of at most %v, got %v (set %v)", updateTimeout, seen.left, seen.deadline)
+	}
+}
+
+func TestAddLatest(t *testing.T) {
+	video := FeedItem{ID: 7, AuthorID: 3, Title: "new", PlayURL: "/media/videos/a.mp4", CoverURL: "/cover.svg",
+		CreatedAt: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	timeline := &fakeTimeline{window: 500}
+	service := NewService(&latestRepository{}, testCursorCodec(t), timeline, nil)
+	// The client may be gone already: the video is published, so the timeline must still follow it.
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	service.AddLatest(gone, video)
+	if !slices.Equal(timeline.added, []FeedItem{video}) {
+		t.Fatalf("publishing must add the video to the timeline as it is, got %+v", timeline.added)
+	}
+	expectLiveUpdate(t, timeline.updates[0])
+	if _, _, invalidations := timeline.counts(); invalidations != 0 {
+		t.Fatalf("a video added in place must not drop the timeline, got %d invalidations", invalidations)
+	}
+
+	// Without its publish time the video cannot be placed: drop the whole timeline instead.
+	for _, unplaced := range []FeedItem{{ID: 8, AuthorID: 3, Title: "no time"}, {CreatedAt: video.CreatedAt}} {
+		service.AddLatest(context.Background(), unplaced)
+	}
+	if _, _, invalidations := timeline.counts(); len(timeline.added) != 1 || invalidations != 2 {
+		t.Fatalf("a video without an ID or a publish time must drop the timeline, not be added: added %d, invalidations %d", len(timeline.added), invalidations)
+	}
+
+	// An add that fails falls back to dropping the whole timeline as well.
+	timeline.addErr = errors.New("redis down")
+	service.AddLatest(context.Background(), video)
+	if _, _, invalidations := timeline.counts(); len(timeline.added) != 2 || invalidations != 3 {
+		t.Fatalf("a failed add must drop the timeline: added %d, invalidations %d", len(timeline.added), invalidations)
+	}
+	// Even dropping it may fail: that is only logged, the publish already succeeded.
+	timeline.invalidateErr = errors.New("redis down")
+	service.AddLatest(context.Background(), video)
+
+	// Without a timeline there is nothing to update.
+	NewService(&latestRepository{}, testCursorCodec(t), nil, nil).AddLatest(context.Background(), video)
+}
+
+func TestRemoveLatest(t *testing.T) {
+	timeline := &fakeTimeline{window: 500}
+	service := NewService(&latestRepository{}, testCursorCodec(t), timeline, nil)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	service.RemoveLatest(gone, 42)
+	if !slices.Equal(timeline.removed, []uint64{42}) {
+		t.Fatalf("deleting must remove that one video from the timeline, got %v", timeline.removed)
+	}
+	expectLiveUpdate(t, timeline.updates[0])
+	if _, _, invalidations := timeline.counts(); invalidations != 0 {
+		t.Fatalf("a video removed in place must not drop the timeline, got %d invalidations", invalidations)
+	}
+
+	timeline.removeErr = errors.New("redis down")
+	service.RemoveLatest(context.Background(), 43)
+	if _, _, invalidations := timeline.counts(); !slices.Equal(timeline.removed, []uint64{42, 43}) || invalidations != 1 {
+		t.Fatalf("a failed remove must drop the timeline: removed %v, invalidations %d", timeline.removed, invalidations)
+	}
+
+	NewService(&latestRepository{}, testCursorCodec(t), nil, nil).RemoveLatest(context.Background(), 42)
 }
 
 // The concurrency tests run in a synctest bubble: synctest.Wait returns once every other

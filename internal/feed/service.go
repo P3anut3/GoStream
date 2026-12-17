@@ -20,6 +20,10 @@ type LatestTimeline interface {
 	Page(ctx context.Context, position *Position, n int) ([]FeedItem, PageState, error)
 	// Rebuild 用 MySQL 最新的视频（按时间从新到旧，最多 Window()+1 条）重建时间线。
 	Rebuild(ctx context.Context, newest []FeedItem) error
+	// Add 把一个刚发布的视频加进时间线；时间线不在、不完整，或者它落在窗口外时不加，由下一次读取兜底。
+	Add(ctx context.Context, item FeedItem) error
+	// Remove 从时间线里删掉一个视频；它不在时间线里也不算错。
+	Remove(ctx context.Context, id uint64) error
 	Invalidate(ctx context.Context) error
 	Window() int
 }
@@ -43,6 +47,10 @@ const (
 
 // rebuildTimeout 是一次重建（读 MySQL、写 Redis）的上限；它不跟随某一个调用方取消。
 const rebuildTimeout = 3 * time.Second
+
+// updateTimeout 是发布、删除以后更新一次时间线的上限。它也不跟随调用方取消：作品已经发布或删除了，
+// 时间线必须跟上，不能因为客户端先断开，就留着旧的时间线。
+const updateTimeout = time.Second
 
 type Service struct {
 	repository Repository
@@ -147,7 +155,38 @@ func (s *Service) rebuildLatest(ctx context.Context) error {
 	}
 }
 
-// InvalidateLatest 在作品发布或删除成功后调用：删掉整条时间线，下一次读取时重建。
+// AddLatest 在作品发布成功后调用：把它加进时间线，不再整条删掉，读首页的人就不用等重建。
+// 不知道发布时间（CreatedAt 是零值），或者加的时候出错，就退回整条删掉，下一次读取时重建。
+func (s *Service) AddLatest(ctx context.Context, item FeedItem) {
+	if s.timeline == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), updateTimeout)
+	defer cancel()
+	if item.ID == 0 || item.CreatedAt.IsZero() {
+		s.InvalidateLatest(ctx)
+		return
+	}
+	if err := s.timeline.Add(ctx, item); err != nil {
+		slog.WarnContext(ctx, "把新作品加进最新流时间线失败，改为删除整条时间线", "error", err, "video_id", item.ID)
+		s.InvalidateLatest(ctx)
+	}
+}
+
+// RemoveLatest 在作品删除成功后调用：只从时间线里删掉这一个；出错就退回整条删掉。
+func (s *Service) RemoveLatest(ctx context.Context, id uint64) {
+	if s.timeline == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), updateTimeout)
+	defer cancel()
+	if err := s.timeline.Remove(ctx, id); err != nil {
+		slog.WarnContext(ctx, "从最新流时间线删除作品失败，改为删除整条时间线", "error", err, "video_id", id)
+		s.InvalidateLatest(ctx)
+	}
+}
+
+// InvalidateLatest 删掉整条时间线，下一次读取时重建；AddLatest、RemoveLatest 做不成时用它兜底。
 func (s *Service) InvalidateLatest(ctx context.Context) {
 	if s.timeline == nil {
 		return

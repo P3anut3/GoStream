@@ -27,10 +27,13 @@ type Handler struct { // 持有数据库连接池，后续提供处理方法
 	LatestFeed     LatestFeed // 可以为 nil：首页最新流不使用时间线缓存
 }
 
-// LatestFeed 让首页最新流的时间线在作品发布、删除后失效；feed.Service 实现它，main.go 负责装配。
+// LatestFeed 让首页最新流的时间线跟上作品的发布和删除；main.go 把 feed.Service 包一层装配进来。
 // 接口定义在使用它的 video 包里，video 包就不需要 import feed 包。
 type LatestFeed interface {
-	InvalidateLatest(ctx context.Context)
+	// VideoPublished 在发布事务提交以后调用；video.CreatedAt 是 MySQL 里存的发布时间，读不到时是零值。
+	VideoPublished(ctx context.Context, video Video)
+	// VideoDeleted 在删除成功以后调用。
+	VideoDeleted(ctx context.Context, id uint64)
 }
 
 type PublishRequest struct { // 接收客户端提交的发布信息
@@ -197,9 +200,9 @@ func (h *Handler) Delete(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "删除视频失败"})
 		return
 	}
-	// 删除成功后让首页时间线失效，已删除的作品不会继续出现在最新流里。
+	// 删除成功后把它从首页时间线里删掉，已删除的作品不会继续出现在最新流里。
 	if h.LatestFeed != nil {
-		h.LatestFeed.InvalidateLatest(ctx)
+		h.LatestFeed.VideoDeleted(ctx, vidoID)
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -302,6 +305,11 @@ func (h *Handler) Publish(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存视频失败"})
 		return
 	}
+	// 发布时间由 MySQL 生成（DEFAULT CURRENT_TIMESTAMP），Create 不会把它读回来，item.CreatedAt 还是零值。
+	// 首页时间线要按 MySQL 里存的时间排序，所以在同一个事务里读一次；读不到只记日志，时间线会退回整条重建。
+	if err := tx.Select("created_at").Where("id = ?", item.ID).Take(&item).Error; err != nil {
+		slog.WarnContext(c.Request.Context(), "读取新作品的发布时间失败", "error", err, "video_id", item.ID)
+	}
 	ids := []uint64{videoUpload.ID}
 	if coverUpload.ID != 0 {
 		ids = append(ids, coverUpload.ID)
@@ -322,9 +330,9 @@ func (h *Handler) Publish(c *gin.Context) {
 	if h.VideoService != nil {
 		h.VideoService.Forget(ctx, item.ID)
 	}
-	// 首页时间线也要重建，新作品才会出现在最新流里。
+	// 把新作品加进首页时间线：下一个打开首页的人马上能看到它，时间线也不用整条重建。
 	if h.LatestFeed != nil {
-		h.LatestFeed.InvalidateLatest(ctx)
+		h.LatestFeed.VideoPublished(ctx, item)
 	}
 	c.JSON(http.StatusCreated, map[string]interface{}{"id": item.ID, "author_id": authorID, "title": req.Title})
 }

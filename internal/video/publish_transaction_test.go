@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gostream/internal/auth"
@@ -39,6 +40,8 @@ func TestPublishTransaction(t *testing.T) {
 		{name: "insert_failure_rolls_back", videoStatus: "pending", fail: "insert", want: 500},
 		{name: "video_status_failure_rolls_back_insert", videoStatus: "pending", fail: "video_update", want: 500},
 		{name: "cover_status_failure_rolls_back_video_status_and_insert", videoStatus: "pending", coverStatus: "pending", cover: true, fail: "cover_update", want: 500},
+		// Not knowing the publish time only costs the feed's cache a rebuild: the video is still published.
+		{name: "publish_time_read_failure_still_publishes", videoStatus: "pending", fail: "created_at", want: 201},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &publishTransactionStore{t: t, videoStatus: tc.videoStatus, coverStatus: tc.coverStatus, fail: tc.fail}
@@ -71,14 +74,26 @@ func TestPublishTransaction(t *testing.T) {
 				if _, marked := cache.items[99]; marked || !cache.clearedAfterCommit {
 					t.Error("publishing must clear the new video's missing marker after the commit")
 				}
-				if latest.calls != 1 || !latest.afterCommit {
-					t.Errorf("publishing must invalidate the latest feed once after the commit (calls %d)", latest.calls)
+				if !store.createdRead {
+					t.Error("the publish time must be read inside the transaction, after the insert")
+				}
+				if len(latest.published) != 1 || !latest.afterCommit {
+					t.Fatalf("publishing must tell the latest feed once, after the commit (calls %d)", len(latest.published))
+				}
+				wantTime := publishedTime
+				if tc.fail == "created_at" {
+					wantTime = time.Time{} // unknown: the feed drops its timeline instead of placing the video
+				}
+				got := latest.published[0]
+				if got.ID != 99 || got.AuthorID != 123 || got.Title != "transaction test" || got.PlayURL != "/media/videos/video.mp4" ||
+					got.CoverURL != coverURL || !got.CreatedAt.Equal(wantTime) {
+					t.Errorf("the latest feed must get the published video with MySQL's publish time, got %+v", got)
 				}
 			} else {
 				if store.committed || !store.rolledBack {
 					t.Error("failure must rollback without committing partial changes")
 				}
-				if _, _, _, deletes := cache.counts(); deletes != 0 || latest.calls != 0 {
+				if _, _, _, deletes := cache.counts(); deletes != 0 || len(latest.published) != 0 {
 					t.Error("a failed publish must not touch the caches")
 				}
 			}
@@ -102,20 +117,28 @@ func (c *commitCheckingCache) Delete(ctx context.Context, id uint64) error {
 	return c.fakeVideoCache.Delete(ctx, id)
 }
 
-// fakeLatestFeed records latest-feed invalidations and, for publishing, whether the
+// fakeLatestFeed records what the latest feed was told and, for publishing, whether the
 // transaction had committed by then.
 type fakeLatestFeed struct {
-	calls       int
+	published   []Video
+	deleted     []uint64
 	committed   func() bool
 	afterCommit bool
 }
 
-func (f *fakeLatestFeed) InvalidateLatest(context.Context) {
-	f.calls++
+func (f *fakeLatestFeed) VideoPublished(_ context.Context, video Video) {
+	f.published = append(f.published, video)
 	if f.committed != nil {
 		f.afterCommit = f.committed()
 	}
 }
+
+func (f *fakeLatestFeed) VideoDeleted(_ context.Context, id uint64) {
+	f.deleted = append(f.deleted, id)
+}
+
+// publishedTime is the publish time the fake MySQL gives the new row.
+var publishedTime = time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 
 // A transactional driver injects failures at each stage and observes Commit/Rollback.
 // Actual MySQL persistence is checked separately by TestDeleteIntegration.
@@ -123,6 +146,7 @@ type publishTransactionStore struct {
 	t                                                                   *testing.T
 	videoStatus, coverStatus, fail                                      string
 	active, inserted, videoUpdated, coverUpdated, committed, rolledBack bool
+	createdRead                                                         bool
 }
 
 func (s *publishTransactionStore) Connect(context.Context) (driver.Conn, error) {
@@ -149,6 +173,20 @@ func (c *publishTransactionConn) QueryContext(_ context.Context, query string, a
 		s.t.Error("lookup must execute inside transaction")
 	}
 	q := strings.Join(strings.Fields(strings.ReplaceAll(query, "`", "")), " ")
+	if strings.HasPrefix(q, "SELECT created_at FROM videos WHERE id = ?") {
+		// The publish time MySQL gave the new row, read back inside the transaction.
+		if !s.inserted {
+			s.t.Error("the publish time must be read after the insert")
+		}
+		if len(args) == 0 || args[0].Value != int64(99) {
+			return nil, errors.New("the publish time must be read for the new video")
+		}
+		s.createdRead = true
+		if s.fail == "created_at" {
+			return nil, errors.New("private storage failure")
+		}
+		return &publishTransactionRows{columns: []string{"created_at"}, values: []driver.Value{publishedTime}}, nil
+	}
 	if q != "SELECT id,status FROM uploads WHERE saved_name = ? AND user_id = ? AND file_type = ? LIMIT ? FOR UPDATE" {
 		s.t.Errorf("expected ownership lookup with row lock, got %s", q)
 	}
@@ -210,12 +248,18 @@ func (publishTransactionResult) LastInsertId() (int64, error) { return 99, nil }
 func (publishTransactionResult) RowsAffected() (int64, error) { return 1, nil }
 
 type publishTransactionRows struct {
-	values []driver.Value
-	done   bool
+	columns []string // nil means the ownership lookup's id and status
+	values  []driver.Value
+	done    bool
 }
 
-func (*publishTransactionRows) Columns() []string { return []string{"id", "status"} }
-func (*publishTransactionRows) Close() error      { return nil }
+func (r *publishTransactionRows) Columns() []string {
+	if r.columns != nil {
+		return r.columns
+	}
+	return []string{"id", "status"}
+}
+func (*publishTransactionRows) Close() error { return nil }
 func (r *publishTransactionRows) Next(dest []driver.Value) error {
 	if r.done {
 		return io.EOF

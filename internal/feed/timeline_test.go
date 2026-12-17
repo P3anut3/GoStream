@@ -158,7 +158,11 @@ func TestRedisTimelineWindowFallsBackBelowItsBottom(t *testing.T) {
 			}
 		})
 	}
-	// Without the extra row everything fits, so reading past the last video is simply the end.
+	// Without the extra row everything fits, so reading past the last video is simply the end. (A rebuild
+	// only fills a timeline that is gone: drop this one first, the way it expires.)
+	if err := timeline.Invalidate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if err := timeline.Rebuild(context.Background(), newest[:3]); err != nil {
 		t.Fatal(err)
 	}

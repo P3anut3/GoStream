@@ -5,8 +5,12 @@
 // the notifications (scripts/hot-benchmark.sh). "ramp" raises the load on one endpoint at a time,
 // step by step, until it is more than the endpoint can take, and "mix" does the same with many kinds of
 // request mixed (scripts/capacity-benchmark.sh): the most requests per second within a latency
-// objective. The scripts run it on disposable Compose projects; it is not meant for the dev stack,
-// since it writes many rows and deletes the timeline, likes and events.
+// objective. "churn" reads the latest feed at a fixed rate while videos are published at rising rates
+// (scripts/churn-benchmark.sh): what publishing does to the Redis timeline; "churn-limits" raises the
+// reads at fixed publish rates, and the publishes at a fixed read rate, step by step until a step is
+// more than the API can take, so that two builds can be compared by their limits. The scripts run it on
+// disposable Compose projects; it is not meant for the dev stack, since it writes many rows and deletes
+// the timeline, likes and events.
 //
 //	feedbench seed [-users 1000 -authors 200 -videos 10000 -likes 30000 ...]
 //	feedbench run -api http://api:8080 -nocache http://api-nocache:8080 [-rate 200 ...]
@@ -14,10 +18,12 @@
 //	feedbench drain [-timeout 20m ...]
 //	feedbench ramp -api http://api:8080 -redis redis:6379 [-endpoints feed,following,detail,like ...]
 //	feedbench mix -api http://api:8080 -redis redis:6379 [-steps 1000,2000,4000 ...]
+//	feedbench churn -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 [-publish-rates 0,1,5,20,50 ...]
+//	feedbench churn-limits -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 [-read-ladders 0,50,200,800 -publish-ladders 2000 ...]
 //
 // Secrets come from the environment, never from flags: FEEDBENCH_MYSQL_DSN (a root DSN without a
-// database, for seeding and for performance_schema), FEEDBENCH_REDIS_PASSWORD and, for "hot", "ramp"
-// and "mix", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
+// database, for seeding and for performance_schema), FEEDBENCH_REDIS_PASSWORD and, for "hot", "ramp",
+// "mix", "churn" and "churn-limits", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
 package main
 
 import (
@@ -37,7 +43,7 @@ import (
 )
 
 func main() {
-	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix [flags]"
+	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix|churn|churn-limits [flags]"
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -56,6 +62,10 @@ func main() {
 		err = runRamp(os.Args[2:])
 	case "mix":
 		err = runMix(os.Args[2:])
+	case "churn":
+		err = runChurn(os.Args[2:])
+	case "churn-limits":
+		err = runChurnLimits(os.Args[2:])
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)

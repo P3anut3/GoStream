@@ -275,7 +275,7 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 		// 两层缓存：进程内 5 秒挡住热点，Redis 10 分钟；"不存在"标记只保留 30 秒。
 		redisCache := &video.RedisVideoCache{Client: redisClient, TTL: 10 * time.Minute, Jitter: time.Minute, MissingTTL: 30 * time.Second}
 		videoCache = video.NewLocalVideoCache(redisCache, 5*time.Second)
-		// 首页时间线：缓存最新 500 条，1 分钟过期；作品发布、删除后整条失效。
+		// 首页时间线：缓存最新 500 条。作品发布时加进去、删除时删掉；1 分钟过期后整条重建，纠正偏差。
 		latestTimeline = &feed.RedisTimeline{Client: redisClient, Size: 500, TTL: time.Minute}
 	}
 	feedRepository := &feed.GORMRepository{DB: db}
@@ -285,7 +285,7 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 		CommentService: video.NewCommentService(&video.SQLCommentRepository{DB: db}),
 		LikeService:    video.NewLikeService(&video.SQLLikeRepository{DB: db}),
 		VideoService:   video.NewVideoService(&video.GORMVideoRepository{DB: db}, videoCache),
-		LatestFeed:     feedService, // 发布、删除作品后让首页时间线失效
+		LatestFeed:     latestFeed{service: feedService}, // 发布、删除作品后增量更新首页时间线
 	}
 	followRepository := &follow.GORMRepository{DB: db}
 	followService := follow.NewService(followRepository)
