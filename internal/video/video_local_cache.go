@@ -34,10 +34,16 @@ func (c *LocalVideoCache) Get(ctx context.Context, id uint64) (*Video, bool, err
 	return video, hit, err
 }
 
-// Set 先写本地再写下一层；下一层（Redis）失败时，本地仍能在几秒内挡住重复回源。
-func (c *LocalVideoCache) Set(ctx context.Context, video Video) error {
-	c.local.SetDefault(localKey(video.ID), &video)
-	return c.next.Set(ctx, video)
+// Set 先写下一层，再按结果决定本地记不记：
+//   - 下一层写进去了：本地也记一份。
+//   - 下一层已经有这个 key（比如删除时留下的墓碑），没有写：本地也不记，下次读会从下一层拿到它现在的内容。
+//   - 下一层出错（比如 Redis 不可用）：本地照样记一份，几秒内挡住重复回源。
+func (c *LocalVideoCache) Set(ctx context.Context, video Video) (bool, error) {
+	stored, err := c.next.Set(ctx, video)
+	if stored || err != nil {
+		c.local.SetDefault(localKey(video.ID), &video)
+	}
+	return stored, err
 }
 
 // SetMissing 在两层都记住"不存在"；本地用 nil 指针表示这个标记。

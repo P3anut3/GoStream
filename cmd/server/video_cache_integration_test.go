@@ -183,19 +183,19 @@ func TestVideoDetailCacheHTTPIntegration(t *testing.T) {
 		t.Fatalf("Redis hit must skip MySQL: queries %d, Redis commands %d, body %v", used, sent, other)
 	}
 
-	// 4. Deleting clears this instance's local copy and Redis; MySQL then answers 404 once and
-	//    the short marker absorbs the repeats. (The second instance may keep showing its local
-	//    copy for up to 5 seconds; that window is pinned by TestLocalVideoCacheIsPerInstance.)
+	// 4. Deleting replaces the cached copy with the short "missing" marker, in this instance's local
+	//    cache and in Redis. The marker is a tombstone: the 404 needs no MySQL query, and a reader
+	//    that loaded the row before the delete cannot write it back afterwards (the write-back is
+	//    SET NX; pinned by TestDeleteTombstoneSurvivesStaleWriteBack). The second instance may keep
+	//    showing its local copy for up to 5 seconds; that window is pinned by
+	//    TestLocalVideoCacheIsPerInstance.
 	if status, data := send(first, http.MethodDelete, "/videos/301", author.Token, "", nil); status != http.StatusNoContent {
 		t.Fatalf("DELETE: got %d %s", status, data)
 	}
-	if redisServer.Exists(key(301)) {
-		t.Fatal("deleting the video must invalidate its Redis entry")
-	}
-	if body, used := readDetail(first, 301, http.StatusNotFound); used != 1 || body["error"] != "视频不存在" {
-		t.Fatalf("deleted video must be 404 from MySQL: queries %d, body %v", used, body)
-	}
 	requireMarker(301)
+	if body, used := readDetail(first, 301, http.StatusNotFound); used != 0 || body["error"] != "视频不存在" {
+		t.Fatalf("the tombstone must answer the deleted video without MySQL: queries %d, body %v", used, body)
+	}
 	if _, used := readDetail(first, 301, http.StatusNotFound); used != 0 {
 		t.Fatalf("the missing marker must answer repeated reads: queries %d", used)
 	}

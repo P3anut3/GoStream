@@ -47,27 +47,32 @@ func (c *RedisVideoCache) Get(ctx context.Context, id uint64) (*Video, bool, err
 	return &video, true, nil
 }
 
-// Set 写入缓存，过期时间为 TTL 再加上 [0, Jitter) 之间的随机值。
-func (c *RedisVideoCache) Set(ctx context.Context, video Video) error {
+// Set 只在 key 不存在时写入（SET NX），返回是否写进去了；过期时间为 TTL 再加上 [0, Jitter) 之间的随机值。
+// key 已经存在就不写：可能是删除视频时留下的墓碑（"不存在"标记），也可能是别的请求刚写进去的同一份数据。
+// 这样，删除之前读到旧数据、删除之后才回写的请求，盖不掉墓碑。
+func (c *RedisVideoCache) Set(ctx context.Context, video Video) (bool, error) {
 	data, err := json.Marshal(video)
 	if err != nil {
-		return fmt.Errorf("编码视频缓存失败: %w", err)
+		return false, fmt.Errorf("编码视频缓存失败: %w", err)
 	}
 	ttl := c.TTL
 	if c.Jitter > 0 {
 		ttl += rand.N(c.Jitter)
 	}
-	if err := c.Client.Set(ctx, videoKey(video.ID), data, ttl).Err(); err != nil {
-		return fmt.Errorf("写入视频缓存失败: %w", err)
+	stored, err := c.Client.SetNX(ctx, videoKey(video.ID), data, ttl).Result()
+	if err != nil {
+		return false, fmt.Errorf("写入视频缓存失败: %w", err)
 	}
-	return nil
+	return stored, nil
 }
 
 // SetMissing 记住"这个 ID 不存在"，在MissingTTL 内挡住对同一个不存在ID 的重复查库(防缓存穿透)
+// 删除视频时也用它当墓碑：直接盖掉旧的缓存，之后来晚的回写（SET NX）就写不进来
 func (c *RedisVideoCache) SetMissing(ctx context.Context, id uint64) error {
-	// 过期时间为 0 在 Redis里表示永不过期：这样的标记会挡住以后用这个 ID 发布的视频，所以干脆不写
+	// 过期时间为 0 在 Redis里表示永不过期：这样的标记会挡住以后用这个 ID 发布的视频，所以干脆不写；
+	// 但旧的缓存照样要删掉，否则删除视频以后，旧数据会一直留到过期
 	if c.MissingTTL <= 0 {
-		return nil
+		return c.Delete(ctx, id)
 	}
 	if err := c.Client.Set(ctx, videoKey(id), missingValue, c.MissingTTL).Err(); err != nil {
 		return fmt.Errorf("写入不存在标记失败: %w", err)

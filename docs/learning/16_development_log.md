@@ -773,3 +773,42 @@ bash scripts/capacity-benchmark.sh
 - 熔断关闭，api 和 worker 没有 ERROR、WARN，通知队列 1 个消费者、没有积压。
 
 增量加入和删除要等有人在 19080 上发布或删除作品时才会走到。
+
+### 视频详情删除时的墓碑（2026-12-19）
+
+模拟面试第二轮第 4 题的第二个追问（“先删库再删缓存，剩下的那点概率怎么挡”）讲完以后，用户选了“墓碑加 SET NX”的改法。看了完整代码以后，用户说“你直接改”，所以这一节的业务代码由 AI 助手写入。
+
+- 问题：读的人缓存没命中，在删库之前从 MySQL 读到了旧行，又卡了一下（GC、网络），等作者删完缓存才写回，Redis 里就留下这个已删除的视频，10～11 分钟后才过期。scratchpad 里用真的 `VideoService` 和 `RedisVideoCache` 在 miniredis 上复现过：旧代码下留了 630 秒。首页时间线用 `removed` 名单挡住了同类问题，详情缓存原来没有挡。
+- `internal/video/video_cache.go`：
+  - `Set` 改成 `SET … NX`，返回是否写进去了。key 已经存在时返回 false，不算错误。
+  - `MissingTTL` 不大于 0 时，`SetMissing` 原来什么都不做，现在改成删掉旧缓存，因为删除视频现在靠它让缓存失效。
+- `internal/video/video_local_cache.go`：`Set` 先写下一层。下一层写进去了，或者出错了，才在本地记一份；下一层已经有这个 key（墓碑）时，本地也不记，否则这个进程会把已删除的视频再展示 5 秒。
+- `internal/video/video_service.go`：
+  - `VideoCache.Set` 的签名改成 `(bool, error)`。
+  - `load` 回写没写进去时，不记警告。
+  - `DeleteVideo` 删库成功以后调 `SetMissing`，不再调 `Delete`：写 30 秒的 `missing`，直接盖掉旧的缓存。警告改成“写入视频删除标记失败”。
+  - 发布以后的 `Forget` 还是 `DEL`，因为要清掉“不存在”标记。
+- 为什么墓碑留 30 秒够：
+  - 回源有 3 秒上限（`loadTimeout`）。go-redis 拿连接之前先看 ctx，超时以后不会再发命令。scratchpad 里让读的人卡 3.2 秒，回写返回 `context deadline exceeded`。
+  - 已经发出去、在网络上耽搁了的命令，只要在 30 秒内到达，也会被 NX 挡住。
+- 没解决的：
+  - 写墓碑本身失败时（比如熔断器开着），还是只记警告、等过期，最多约 11 分钟。要可靠，就得用发件箱让 worker 重试，这个没做。
+  - 其他实例的进程内缓存最多 5 秒不一致，和原来一样。
+  - 以后加“修改标题”，墓碑就不够用了，要给缓存值带上版本号。
+
+默认测试覆盖：
+- Redis 层：回写不覆盖已有的值，也不改它的过期时间；不覆盖墓碑，墓碑的过期时间保持在 30 秒以内；`MissingTTL` 为 0 时删掉旧值。
+- 本地层：不记被下一层拒绝的那份；下一层接受的照常记；下一层出错时也照常记。
+- 删除以后，缓存里是标记，不是空的（服务层和删除接口都测了）。
+- 新加的 `video_tombstone_test.go`：两个实例共用 miniredis。B 读完 MySQL 以后停住，A 删除，B 再写回。结果 Redis 里仍是 `missing`，两个实例都回 404，也都不查 MySQL。
+- `TestVideoDetailCacheHTTPIntegration` 的删除那一步改成：删除后马上就有标记，第一次 404 就不查 MySQL。
+
+变异测试改错 6 处，全部被抓住：
+- 回写改回普通 SET；
+- 删除改回 DEL；
+- 本地照样记被拒绝的那份；
+- `MissingTTL` 为 0 时不删旧值；
+- 下一层出错时本地不记；
+- 墓碑也用 NX。
+
+验证：Windows 全量（一次性 MySQL 和 RabbitMQ）588 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）590 个通过、2 个跳过、没有数据竞争。两边都比上一次多 3 个，正好是新加的三个测试。用真 MySQL 的 `TestVideoDetailCacheHTTPIntegration` 两边都通过。没有改前端和 Compose，没有迁移；镜像没有重建，gostream-dev 也没动。

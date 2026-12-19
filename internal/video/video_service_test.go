@@ -57,15 +57,19 @@ func (c *fakeVideoCache) Get(_ context.Context, id uint64) (*Video, bool, error)
 	return &copied, true, nil
 }
 
-func (c *fakeVideoCache) Set(_ context.Context, video Video) error {
+// Set writes only when the ID has no entry yet (neither a video nor a marker), like Redis SET NX.
+func (c *fakeVideoCache) Set(_ context.Context, video Video) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sets++
 	if c.setErr != nil {
-		return c.setErr
+		return false, c.setErr
+	}
+	if _, ok := c.items[video.ID]; ok {
+		return false, nil
 	}
 	c.items[video.ID] = &video
-	return nil
+	return true, nil
 }
 
 func (c *fakeVideoCache) SetMissing(_ context.Context, id uint64) error {
@@ -286,6 +290,9 @@ func TestVideoServiceSharedLoadSurvivesLeaderCancellation(t *testing.T) {
 	})
 }
 
+// Deleting replaces the cached video with the "missing" marker instead of removing the entry: the
+// marker is a tombstone that a late write-back (Set is SET NX) cannot overwrite. A plain delete would
+// leave the key empty, and a reader that loaded the row before the delete could put it back.
 func TestVideoServiceDeleteVideoInvalidatesAfterDatabase(t *testing.T) {
 	failure := errors.New("database unavailable")
 	for _, tc := range []struct {
@@ -294,29 +301,30 @@ func TestVideoServiceDeleteVideoInvalidatesAfterDatabase(t *testing.T) {
 		cacheErr    error
 		nilCache    bool
 		wantErr     error
-		wantDeletes int
+		wantMarkers int
+		wantMarked  bool // the cached video has been replaced by the marker
 	}{
-		{name: "deleted_then_invalidated", wantDeletes: 1},
+		{name: "deleted_then_marked", wantMarkers: 1, wantMarked: true},
 		{name: "not_owned_keeps_cache", deleteErr: ErrVideoNotFound, wantErr: ErrVideoNotFound},
 		{name: "database_error_keeps_cache", deleteErr: failure, wantErr: failure},
-		// The record is gone; a failed invalidation only leaves a stale entry until it expires.
-		{name: "invalidation_failure_is_still_success", cacheErr: errors.New("redis down"), wantDeletes: 1},
+		// The record is gone; a failed marker write only leaves a stale entry until it expires.
+		{name: "marker_failure_is_still_success", cacheErr: errors.New("redis down"), wantMarkers: 1},
 		{name: "no_cache", nilCache: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := newFakeVideoCache()
 			stored := storedTestVideo()
 			cache.items[42] = &stored
-			cache.deleteErr = tc.cacheErr
+			cache.missingErr = tc.cacheErr
 			calls := 0
 			repo := &fakeVideoRepository{deleteOwned: func(_ context.Context, id, authorID uint64) error {
 				calls++
 				if id != 42 || authorID != 7 {
 					t.Error("video ID and authenticated author must reach the repository")
 				}
-				// MySQL must be changed before the cache is invalidated.
-				if _, _, _, deletes := cache.counts(); deletes != 0 {
-					t.Error("cache was invalidated before the database delete")
+				// MySQL must be changed before the cache is touched.
+				if _, _, missings, deletes := cache.counts(); missings != 0 || deletes != 0 {
+					t.Error("the cache was touched before the database delete")
 				}
 				return tc.deleteErr
 			}}
@@ -327,8 +335,11 @@ func TestVideoServiceDeleteVideoInvalidatesAfterDatabase(t *testing.T) {
 			if err := service.DeleteVideo(context.Background(), 42, 7); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("error = %v, want %v", err, tc.wantErr)
 			}
-			if _, _, _, deletes := cache.counts(); calls != 1 || deletes != tc.wantDeletes {
-				t.Fatalf("repository calls %d, cache deletes %d (want %d)", calls, deletes, tc.wantDeletes)
+			if _, _, missings, deletes := cache.counts(); calls != 1 || missings != tc.wantMarkers || deletes != 0 {
+				t.Fatalf("repository calls %d, markers %d (want %d), plain deletes %d (want 0)", calls, missings, tc.wantMarkers, deletes)
+			}
+			if entry, ok := cache.items[42]; (ok && entry == nil) != tc.wantMarked {
+				t.Fatalf("cache entry after the delete: %+v (present %v), want the marker: %v", entry, ok, tc.wantMarked)
 			}
 		})
 	}

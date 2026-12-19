@@ -20,8 +20,11 @@ type VideoRepository interface {
 type VideoCache interface {
 	// Get 有三种结果：未命中 (nil, false, nil)；命中视频 (&video, true, nil)；命中"不存在"标记 (nil, true, nil)。
 	Get(ctx context.Context, id uint64) (*Video, bool, error)
-	Set(ctx context.Context, video Video) error
+	// Set 只在缓存里还没有这个视频时写入，返回是否写进去了；已经有了就不写，比如删除时留下的墓碑。
+	Set(ctx context.Context, video Video) (bool, error)
+	// SetMissing 写"不存在"标记，会盖掉原来的内容：查不到的 ID 用它防穿透，删除视频时用它当墓碑。
 	SetMissing(ctx context.Context, id uint64) error
+	// Delete 删掉缓存，连"不存在"标记一起删；发布新视频以后用它，让新视频立刻可见。
 	Delete(ctx context.Context, id uint64) error
 }
 
@@ -74,8 +77,9 @@ func (s *VideoService) load(ctx context.Context, id uint64) (Video, error) {
 	if s.cache != nil {
 		switch {
 		case err == nil:
-			// 回写失败不影响本次返回，下次请求会再回源。
-			if err := s.cache.Set(ctx, video); err != nil {
+			// 缓存里已经有了（比如删除时留下的墓碑）就不写，这不算失败；
+			// 回写失败也不影响本次返回，下次请求会再回源。
+			if _, err := s.cache.Set(ctx, video); err != nil {
 				slog.WarnContext(ctx, "写入视频缓存失败", "error", err)
 			}
 		case errors.Is(err, ErrVideoNotFound):
@@ -87,14 +91,15 @@ func (s *VideoService) load(ctx context.Context, id uint64) (Video, error) {
 	return video, err
 }
 
-// DeleteVideo 先删数据库记录，成功后再让缓存失效；缓存删除失败时，旧数据最多保留到过期。
+// DeleteVideo 先删数据库记录，成功后在缓存里写一个"不存在"标记当墓碑，而不是直接删掉缓存：
+// 删除之前已经读到旧数据、删除之后才回写的请求，回写时盖不掉墓碑。写墓碑失败时，旧数据最多保留到过期。
 func (s *VideoService) DeleteVideo(ctx context.Context, id, authorID uint64) error {
 	if err := s.repository.DeleteOwned(ctx, id, authorID); err != nil {
 		return err
 	}
 	if s.cache != nil {
-		if err := s.cache.Delete(ctx, id); err != nil {
-			slog.WarnContext(ctx, "删除视频缓存失败，旧缓存会在过期后消失", "error", err)
+		if err := s.cache.SetMissing(ctx, id); err != nil {
+			slog.WarnContext(ctx, "写入视频删除标记失败，旧缓存会在过期后消失", "error", err)
 		}
 	}
 	return nil

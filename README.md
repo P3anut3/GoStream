@@ -101,6 +101,7 @@ scripts/integration-test.sh
 - 热点视频测出来的、还没改的：点赞数每次用 `COUNT(*)` 现数，成本和这个视频的赞数成正比，热点视频会拖慢首页和详情页；worker 一条一条写通知、每条单独提交，在测量的机器上每秒约 83 条，积压时别人的通知也排在后面；一个热点视频的赞一条一条通知，没有合并。详见[热点视频测量](docs/learning/20_hot_video_benchmark.md)第 4、7 节。
 - 容量测量发现、还没改的：关注流每次把关注的作者的全部视频读出来、按发布时间排序取前 10 个，关注的人和作者的视频越多越贵（时区那一半已经修好，见上面的实测数据）；混合负载每秒 2000 个请求时，一个 worker 就跟不上通知了。详见[容量测量](docs/learning/21_capacity_benchmark.md)第 4、5 节。
 - 首页时间线：每秒发布几百个以上时，读和写共用一个连接池，发布的事务等提交落盘时会占满连接，首页也跟着变慢；Redis 出错、删不掉时间线时，已删除的视频最多还会在首页出现 1 分钟。详见[时间线增量更新](docs/learning/23_timeline_incremental_updates.md)第 5、8 节。
+- 视频详情：删除作品时如果 Redis 写不进墓碑（比如熔断器开着），只记一条警告、不重试，已删除的视频最多约 11 分钟还能打开；多实例时，别的实例的进程内缓存最多再显示 5 秒。
 - 只有单机上的测量和演练，没有生产流量，也没有多实例部署。
 - 删除作品只删数据库记录，不删文件；媒体文件公开可读，没发布的文件知道地址也能访问。
 - 过期上传和遗留分片的清理是手动命令，没有定时任务。
@@ -450,7 +451,7 @@ scripts/integration-test.sh -run Feed -v ./cmd/server/
 | `internal/video/upload_test.go` | 上传与公开文件读取测试 |
 | `internal/video/chunk.go`、`chunk_store.go`、`chunk_files.go`、`chunk_service.go`、`chunk_handler.go` | 分片上传：规则常量、三种状态、合并锁的时长、会话结构、每片的长度和合并后的文件名（`chunk.go`）；Redis 里的会话哈希、分片位图和每人没传完的会话集合，用 Lua 脚本原子地检查上限再创建、在会话还在接收时记下一片、取消时删除并空出名额，以及带令牌、会过期的合并锁（开始、完成、放开）（`chunk_store.go`）；先写临时文件、边写边算 MD5、校验后改名的分片保存，合并时的文件头判断、按序拼接和校验（`chunk_files.go`）；参数校验、生成会话 ID、只给本人查询、先写文件后标记、先删会话后删分片，合并时先写记录、再放文件、最后标完成（`chunk_service.go`）；创建、查询、上传分片、取消和合并接口（`chunk_handler.go`）；合并好的视频由 `upload_repository.go` 的 `AddMergedVideo` 写成 pending 上传记录；会话已经结束却还留在磁盘上的分片目录，由 `chunk_cleanup.go` 找出并删除（清理命令调用） |
 | `internal/follow/` | 关注关系的 Handler、Service、Repository 及测试 |
-| `internal/video/video_repository.go`、`video_cache.go`、`video_local_cache.go`、`video_service.go` | 视频详情与删除的 MySQL 访问、Redis 缓存、进程内缓存以及 Cache-Aside 与 singleflight 规则 |
+| `internal/video/video_repository.go`、`video_cache.go`、`video_local_cache.go`、`video_service.go` | 视频详情与删除的 MySQL 访问、Redis 缓存、进程内缓存以及 Cache-Aside 与 singleflight 规则；删除时写“不存在”标记当墓碑、回写用 SET NX，挡住删除前读到旧数据、删除后才写回的请求（这处修改由 AI 助手按你的要求直接写入） |
 | `internal/feed/timeline.go` | 最新流的 Redis 时间线：按发布时间排序的 ID、公开字段、窗口哨兵；发布、删除时用 Lua 脚本增量更新，过期后整条重建，重建期间的发布和删除先记下来、写回时合并（这两处修改由 AI 助手按你的要求直接写入）；`service.go` 记录每个请求这一页从哪里来、真正执行了几次重建（`TimelineMetrics`） |
 | `internal/ratelimit/` | 固定窗口限流：Redis 计数、单机计数、Redis 故障时的降级包装和 Gin 中间件 |
 | `internal/outbox/` | 事件发件箱：事件类型和内容（`events.go`），在调用方的事务里写一行待发送事件（`outbox.go`），投递员领取、发送、标记和清理（`relay.go`） |
