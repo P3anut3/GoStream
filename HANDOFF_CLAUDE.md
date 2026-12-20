@@ -290,6 +290,8 @@ Feed 首页缓存测量（M6 第四步）：先构建 `gostream-api:dev`，再�
 
 首页时间线增量更新（2026-12-16）合并后：Windows 全量 585 个通过、4 个跳过，Linux 模拟 CI（-race）587 个通过、2 个跳过、没有数据竞争；时间线 26 处变异、竞态修补 28 处变异全部被抓住，新的 Lua 脚本另外在一次性真 Redis 8.10.3 上跑过（临时测试）；两种做法的极限各测三遍（报告 `bench-results/churn-limits-20261216-*.md`，结论见 `docs/learning/23_timeline_incremental_updates.md`）。压测用的三个镜像测完已删。2026-12-17 推送（12d1861）以后，gostream-dev 换上了新镜像 a5afc20f49e3，只重建了 api 和 worker（无迁移，compose.yaml 没改）：游客首页换前换后逐字节相同，第一次读由新的 Lua 重建脚本重建、第二次命中，没有 ERROR、WARN。
 
+视频详情删除时的墓碑（2026-12-19）合并后：Windows 全量 588 个通过、4 个跳过，Linux 模拟 CI（-race）590 个通过、2 个跳过、没有数据竞争，6 处变异全部被抓住。2026-12-19 推送（dd6e409）、CI 通过以后，2026-12-20 gostream-dev 换上了新镜像 ec9b431b05d1，只重建了 api 和 worker（无迁移，compose.yaml 没改）：新的警告文字只在新二进制里有；游客首页换前换后逐字节相同；两个视频的详情第一次读由新的 SET NX 写进 Redis（过期时间 10～11 分钟），第二次由进程内缓存回答；没有 ERROR、WARN。删除时写墓碑这一步，要等有人在 19080 上删除作品才会走到。
+
 容量测量（2026-12-15）和 MySQL 时区（2026-12-16）合并后：Windows 全量 556 个通过、4 个跳过，Linux 模拟 CI（-race）558 个通过、2 个跳过、没有数据竞争，75 处变异全部被抓住（7 处第一次的写法没编译过，改写后重跑），隔离 Compose 真实浏览器验收通过（新增：MySQL 的全局和会话时区都是 +08:00；默认值临时改回 SYSTEM 时这一项失败）；镜像不变（e6f292cf7137）；gostream-dev 只重建了 mysql 容器（`docker compose --env-file .env.compose up -d --wait mysql`，数据卷保留），前后 8 张表的行数、视频和通知的时间、`GET /feed` 的 JSON 都一样。
 
 演示彩排（M6 第六步）：先构建 `gostream-api:dev`、`npm --prefix frontend ci`、在 `frontend` 里 `npx playwright install chromium`，再运行 `bash scripts/demo-screenshots.sh`。约 30～60 秒，在随机名字的一次性 Compose 项目里用 Playwright 让两个账号走一遍 `docs/learning/18_demo.md` 的第 1～4 步，任何一步不通就失败；会覆盖 `docs/learning/images/demo-*.png`（README 和演示文档用的截图），打印从点赞到作者页面出现未读数的时间和几行指标。
