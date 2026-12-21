@@ -113,6 +113,23 @@ test('logging out ends the server session, so a reload stays signed out', async 
   await expect(page.locator('#account-name')).toHaveText('访客模式')
 })
 
+test('a logout the server cannot finish keeps the page signed in and says so', async ({ page }) => {
+  let failing = true
+  await mockAPI(page, async (route, path) => {
+    if (path !== '/auth/logout' || !failing) return false
+    await ok(route, { error: '登录服务暂时不可用，请稍后再试' }, 503); return true
+  })
+  await page.goto('/'); await login(page)
+  await page.getByRole('button', { name: '退出', exact: true }).click()
+  await expect(page.locator('.toast')).toHaveText('退出失败：登录服务暂时不可用，请稍后再试')
+  await expect(page.locator('#account-name')).toHaveText('alice')
+  // Once the server can delete the session again, the same button works.
+  failing = false
+  await page.getByRole('button', { name: '退出', exact: true }).click()
+  await expect(page.locator('.toast')).toHaveText('已退出登录')
+  await expect(page.locator('#account-name')).toHaveText('访客模式')
+})
+
 test('publish retries reuse uploaded video and cover; payload contains no author ID', async ({ page }) => {
   let uploads = 0, covers = 0, publishes = 0
   await mockAPI(page, async (route, path, method) => {

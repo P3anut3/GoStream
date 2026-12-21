@@ -4,10 +4,13 @@ import { useRoute, useRouter } from 'vue-router'
 import { useSessionStore } from './stores/session'
 import { useNotificationStore } from './stores/notifications'
 import AuthDialog from './components/AuthDialog.vue'
+import { errorMessage } from './api/client'
 const session = useSessionStore(), notifications = useNotificationStore(), route = useRoute(), router = useRouter()
+// 服务端没能结束会话时保持登录、说明原因，让用户稍后再退一次。
 async function logout() {
   if (session.publishing) { session.notify('请等待当前发布完成'); return }
-  await session.logout(); session.notify('已退出登录')
+  try { await session.logout(); session.notify('已退出登录') }
+  catch (error) { session.notify(`退出失败：${errorMessage(error)}`) }
 }
 watch(() => session.token, token => { if (!token && route.meta.auth) void router.replace('/') })
 // 登录、退出、换账号时重置通知：登录后查未读数并连接推送，推送没连上时定时查。

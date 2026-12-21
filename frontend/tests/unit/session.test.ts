@@ -102,24 +102,25 @@ describe('refreshing an expired access token', () => {
 })
 
 describe('logging out', () => {
-  it('leaves at once, asks the server to end the session, and ignores a refresh that finishes later', async () => {
+  it('leaves once the server has ended the session, and ignores a refresh that finishes later', async () => {
     const refreshed = deferred<Response>(), loggedOut = deferred<Response>()
     const fetch = vi.fn((path: string) => path === '/auth/refresh' ? refreshed.promise : loggedOut.promise)
     vi.stubGlobal('fetch', fetch)
     const session = useSessionStore(); session.setSession(signedIn('token'))
     const pending = session.refresh()
     const leaving = session.logout()
-    // The page is signed out before the server has answered.
-    expect(session.user).toBeNull(); expect(session.token).toBe('')
+    // Until the server has deleted the session, the page is still signed in.
+    expect(session.user?.username).toBe('alice')
     expect(fetch.mock.calls.map(pathOf)).toEqual(['/auth/refresh', '/auth/logout'])
     loggedOut.resolve(empty()); await leaving
+    expect(session.user).toBeNull(); expect(session.token).toBe('')
     refreshed.resolve(json(signedIn('late-token')))
     await expect(pending).resolves.toBe(false)
     expect(session.user).toBeNull(); expect(session.token).toBe('')
   })
-  it('cancels the planned refresh, so a failed logout cannot sign the page back in', async () => {
+  it('cancels the planned refresh after a successful logout', async () => {
     vi.setSystemTime(new Date('2026-11-10T08:00:00Z'))
-    const fetch = vi.fn((path: string) => Promise.resolve(path === '/auth/refresh' ? json(signedIn('revived-token')) : json({ error: '服务暂时不可用' }, 503)))
+    const fetch = vi.fn((path: string) => Promise.resolve(path === '/auth/logout' ? empty() : json(signedIn('revived-token'))))
     vi.stubGlobal('fetch', fetch)
     const session = useSessionStore(); session.setSession(signedIn(jwt(Date.now() / 1000 + 15 * 60)))
     await session.logout()
@@ -127,10 +128,24 @@ describe('logging out', () => {
     expect(fetch.mock.calls.map(pathOf)).toEqual(['/auth/logout'])
     expect(session.user).toBeNull()
   })
-  it('still leaves when the logout request fails', async () => {
+  it('stays signed in when the server cannot end the session, and keeps the login fresh', async () => {
+    vi.setSystemTime(new Date('2026-11-10T08:00:00Z'))
+    const fetch = vi.fn((path: string) => Promise.resolve(path === '/auth/logout' ? json({ error: '登录服务暂时不可用，请稍后再试' }, 503) : json(signedIn('renewed-token'))))
+    vi.stubGlobal('fetch', fetch)
+    const session = useSessionStore(); session.setSession(signedIn(jwt(Date.now() / 1000 + 15 * 60)))
+    const before = session.token
+    await expect(session.logout()).rejects.toThrow('登录服务暂时不可用，请稍后再试')
+    // The cookie and the server session are both still there, so showing "signed out" would be untrue.
+    expect(session.user?.username).toBe('alice'); expect(session.token).toBe(before)
+    // The planned refresh still runs, so the login does not lapse while the user waits to try again.
+    await vi.advanceTimersByTimeAsync(20 * 60_000)
+    expect(fetch.mock.calls.map(pathOf)).toEqual(['/auth/logout', '/auth/refresh'])
+    expect(session.token).toBe('renewed-token')
+  })
+  it('stays signed in when the server cannot be reached', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
     const session = useSessionStore(); session.setSession(signedIn('token'))
-    await session.logout()
-    expect(session.user).toBeNull()
+    await expect(session.logout()).rejects.toThrow('无法连接服务')
+    expect(session.user?.username).toBe('alice'); expect(session.token).toBe('token')
   })
 })

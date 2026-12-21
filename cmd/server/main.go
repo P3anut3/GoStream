@@ -179,7 +179,7 @@ func newServer(addr string, handler http.Handler, hub *notification.Hub) *http.S
 }
 
 // openRedis 创建可选的 Redis 客户端（缓存、限流计数、登录会话、新通知提示和分片上传会话）：未配置时返回 nil，限流和会话改存本进程内存；
-// 连不上只记录日志，之后各功能分别降级：缓存直接读 MySQL，限流单机计数，登录、刷新和分片上传返回 503，新通知等 Redis 恢复后补发提示。
+// 连不上只记录日志，之后各功能分别降级：缓存直接读 MySQL，限流单机计数，登录、刷新、退出和分片上传返回 503，新通知等 Redis 恢复后补发提示。
 // 客户端装了熔断器（指标注册在 reg 上）：Redis 连续出错以后，一段时间内不再访问它，请求不用每次都等满超时。
 func openRedis(cfg config.RedisConfig, reg prometheus.Registerer) *redis.Client {
 	if cfg.Addr == "" {
@@ -191,7 +191,7 @@ func openRedis(cfg config.RedisConfig, reg prometheus.Registerer) *redis.Client 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
-		log.Printf("Redis 暂不可用：缓存直接读 MySQL，限流改为单机计数，登录、刷新和分片上传会返回 503: %v", err)
+		log.Printf("Redis 暂不可用：缓存直接读 MySQL，限流改为单机计数，登录、刷新、退出和分片上传会返回 503: %v", err)
 	} else {
 		log.Printf("已连接 Redis %s（缓存、限流计数、登录会话、新通知提示和分片上传会话）", cfg.Addr)
 	}

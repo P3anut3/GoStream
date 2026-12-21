@@ -71,10 +71,18 @@ export const useSessionStore = defineStore('session', () => {
     restoring ??= refresh().then(() => undefined)
     return restoring
   }
-  // logout 先清本地状态，再请服务端删除会话；就算请求失败，这个页面也已经退出。
+  // logout 先请服务端删除会话，删掉了才清本地状态。服务端删不掉（Redis 出问题时返回 503）或者连不上时，
+  // 保留登录并把错误抛给调用方：这时 Cookie 和服务端的会话都还在，要是照样显示"已退出"，
+  // 下次打开页面会用 Cookie 自动登录回来。等待期间不安排新的刷新，失败了再按现在的 token 重新安排。
   async function logout() {
+    clearTimeout(refreshTimer)
+    const before = revision.value
+    try { await request<void>('/auth/logout', { method: 'POST' }) }
+    catch (error) {
+      if (revision.value === before && token.value) scheduleRefresh(token.value)
+      throw error
+    }
     clear()
-    try { await request<void>('/auth/logout', { method: 'POST' }) } catch { /* 服务端的会话会在过期后消失 */ }
   }
   async function call<T>(path: string, options: RequestOptions = {}, auth: 'none' | 'optional' | 'required' = 'none'): Promise<T> {
     const captured = auth === 'none' ? '' : token.value

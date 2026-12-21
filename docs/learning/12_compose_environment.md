@@ -52,7 +52,7 @@ flowchart LR
     W -.->|redis:6379 发布新通知提示| R
 ```
 
-M3 起 API 通过 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 连接 Redis，用于缓存、限流计数和登录会话，M5 起也存分片上传会话（虚线表示运行中 Redis 故障时 API 仍可服务：读请求回源 MySQL，已登录的请求按签名放行，登录、刷新和分片上传暂时返回 503，普通上传不受影响）。M4 第二步起 worker 从 MySQL 领取发件箱事件、发到 RabbitMQ，第三步起再从通知队列取回事件、写成通知；API 本身不连接 RabbitMQ。第五步起 worker 也用同一组变量连接 Redis，写好通知后往频道 `gostream:notifications:v1` 发布提示，API 订阅这个频道，再推给浏览器的推送连接；Redis 故障时通知照常写入，页面在轮询或重连时看到。
+M3 起 API 通过 `GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 连接 Redis，用于缓存、限流计数和登录会话，M5 起也存分片上传会话（虚线表示运行中 Redis 故障时 API 仍可服务：读请求回源 MySQL，已登录的请求按签名放行，登录、刷新、退出和分片上传暂时返回 503，普通上传不受影响）。M4 第二步起 worker 从 MySQL 领取发件箱事件、发到 RabbitMQ，第三步起再从通知队列取回事件、写成通知；API 本身不连接 RabbitMQ。第五步起 worker 也用同一组变量连接 Redis，写好通知后往频道 `gostream:notifications:v1` 发布提示，API 订阅这个频道，再推给浏览器的推送连接；Redis 故障时通知照常写入，页面在轮询或重连时看到。
 
 ## 2. 首次启动与日常使用
 

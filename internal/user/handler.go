@@ -198,7 +198,9 @@ func (h *UserHandler) Refresh(c *gin.Context) {
 }
 
 // Logout 删除当前会话并清掉 Cookie：这个会话签发过的 access token 立刻全部失效。
-// 本机一定会退出；服务端删除失败只记日志，会话会在过期后自然消失。
+// 会话删不掉（Redis 出问题）时返回 503，不清 Cookie，让用户稍后再退一次。不能照样返回成功：
+// 会话还在，Redis 恢复以后这次登录的 access token 又能用到过期，留着的 refresh token 也还能刷新，
+// 而且每刷新一次会话又多活 7 天，"退出"等于没有发生。没有 Cookie 或 Cookie 格式不对时没有会话可删，直接成功。
 func (h *UserHandler) Logout(c *gin.Context) {
 	if h.Sessions == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "用户服务未初始化"})
@@ -207,7 +209,9 @@ func (h *UserHandler) Logout(c *gin.Context) {
 	if refreshToken, err := c.Cookie(RefreshCookieName); err == nil {
 		if sessionID, ok := auth.SessionIDFromRefreshToken(refreshToken); ok {
 			if err := h.Sessions.Delete(c.Request.Context(), sessionID); err != nil {
-				slog.WarnContext(c.Request.Context(), "退出时删除登录会话失败", "error", err)
+				slog.ErrorContext(c.Request.Context(), "退出时删除登录会话失败", "error", err)
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "登录服务暂时不可用，请稍后再试"})
+				return
 			}
 		}
 	}

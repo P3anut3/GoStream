@@ -174,15 +174,43 @@ func TestLogoutDeletesTheSession(t *testing.T) {
 	if response := postWithCookie(router, "/auth/refresh", refresh); response.Code != http.StatusUnauthorized {
 		t.Fatalf("a logged out session cannot refresh, got %d", response.Code)
 	}
-	// Logging out without a cookie, or while the store is down, still logs this browser out.
-	for _, router := range []*gin.Engine{router, newSessionRouter(brokenSessions{}, nil)} {
-		for _, cookie := range []string{"", refresh} {
-			response := postWithCookie(router, "/auth/logout", cookie)
-			if response.Code != http.StatusNoContent {
-				t.Fatalf("logout must always succeed for this browser, got %d", response.Code)
-			}
-			expectCleared(t, response)
+	// Logging out again, or with a cookie that is gone or names no session, has nothing left to delete.
+	for _, cookie := range []string{refresh, "", "not-a-refresh-token"} {
+		response := postWithCookie(router, "/auth/logout", cookie)
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("logout with cookie %q: want 204, got %d", cookie, response.Code)
 		}
+		expectCleared(t, response)
+	}
+}
+
+// While the session store is down, logging out must not pretend to work. The session would survive: once the
+// store is back, the access token works again until it expires, and a kept refresh token can go on refreshing.
+func TestLogoutFailsWhileTheSessionCannotBeDeleted(t *testing.T) {
+	_, refresh, err := auth.NewMemorySessionStore().Create(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newSessionRouter(brokenSessions{}, nil)
+	response := postWithCookie(router, "/auth/logout", refresh)
+	var body struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusServiceUnavailable ||
+		body.Error != "登录服务暂时不可用，请稍后再试" {
+		t.Fatalf("want a safe 503, got %d %s", response.Code, response.Body.String())
+	}
+	// The browser keeps the cookie, so the user can log out again once the store is back.
+	if cookies := response.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("the refresh cookie must stay, got %+v", cookies)
+	}
+	// Without a cookie that names a session there is nothing to delete, so the broken store does not matter.
+	for _, cookie := range []string{"", "not-a-refresh-token"} {
+		response := postWithCookie(router, "/auth/logout", cookie)
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("logout with cookie %q: want 204, got %d", cookie, response.Code)
+		}
+		expectCleared(t, response)
 	}
 }
 

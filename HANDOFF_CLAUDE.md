@@ -95,7 +95,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 - 删除作品会删除作品记录，当前不会立即删除物理视频文件；不要把这个既定行为当成前端迁移遗漏。
 - 已发布文件不属于“过期未发布上传”的清理范围；pending 是上传生命周期，不是审核状态。
 - 媒体公开可读；未发布文件知道地址也能访问。前端隐藏按钮不等于后端授权。
-- 退出会删除服务端会话，已签发的 access token 立刻失效；但 Redis 故障期间中间件只按签名放行，已退出的 token 最多还能用 15 分钟。
+- 退出会删除服务端会话，已签发的 access token 立刻失效；但 Redis 故障期间中间件只按签名放行，已退出的 token 最多还能用 15 分钟。Redis 故障时退出本身返回 503、不清 Cookie，页面提示稍后再试（2026-12-21 起；之前删不掉只记警告、照样 204，会话留下来，恢复后旧 token 能用、留着的 refresh token 能一直刷新）。
 - 性能数据只有单机 Docker Desktop 上的两次测量：M6 第四步和它的两个后续（连接池参数、`interpolateParams`，都是同一镜像前后对比）的 Feed 首页测量（`docs/learning/14_feed_cache_benchmark.md`），以及 2026-12-15 的热点视频测量（`docs/learning/20_hot_video_benchmark.md`；写和通知的数字主要由这台机器的落盘速度决定，换机器会变）和容量测量（`docs/learning/21_capacity_benchmark.md`；关注流和混合负载的数字取决于 MySQL 的 `time_zone`：第 3 节是 SYSTEM 时的数字，2026-12-16 起 Compose 用 +08:00，见第 4 节），没有生产规模数据；引用数字时带上环境和条件，不要杜撰 QPS、性能提升百分比或上线成绩。
 - 故障行为有 M6 第五步的单机演练（`docs/learning/15_fault_drills.md`，每个演练跑一次）：Redis 停掉或卡住时读请求降级、登录和分片上传返回 503、点赞照常；RabbitMQ 停 60 秒、worker 被 SIGKILL 都不丢不重。演练发现的前两个问题（客户端放弃的请求被记成 500 和 ERROR；查询没有超时，取消后 MySQL 里的查询还在等锁）在加固第一步修好；Redis 故障时没有熔断在加固第二步修好（API 和 worker 的 Redis 客户端都装了熔断器），2026-12-10 复测 6 个演练 62 项检查全部通过；Redis 卡住期间的通知页面收不到提示在加固第二步的后一半修好（worker 记下发不出去的提示，Redis 恢复后补发），2026-12-12 复测 6 个演练 63 项检查全部通过。还没修的：RabbitMQ 恢复后最坏多等约 30 秒；`/readyz` 只 ping MySQL；行锁和慢查询在 MySQL 那边没有超时；熔断按连续失败跳闸，Redis 回来后要到下一次试探成功（几秒）才重新用上；要补发的提示只记在 worker 的内存里，API 订阅提示的连接卡住时不会自己重连。
 
@@ -291,6 +291,8 @@ Feed 首页缓存测量（M6 第四步）：先构建 `gostream-api:dev`，再�
 首页时间线增量更新（2026-12-16）合并后：Windows 全量 585 个通过、4 个跳过，Linux 模拟 CI（-race）587 个通过、2 个跳过、没有数据竞争；时间线 26 处变异、竞态修补 28 处变异全部被抓住，新的 Lua 脚本另外在一次性真 Redis 8.10.3 上跑过（临时测试）；两种做法的极限各测三遍（报告 `bench-results/churn-limits-20261216-*.md`，结论见 `docs/learning/23_timeline_incremental_updates.md`）。压测用的三个镜像测完已删。2026-12-17 推送（12d1861）以后，gostream-dev 换上了新镜像 a5afc20f49e3，只重建了 api 和 worker（无迁移，compose.yaml 没改）：游客首页换前换后逐字节相同，第一次读由新的 Lua 重建脚本重建、第二次命中，没有 ERROR、WARN。
 
 视频详情删除时的墓碑（2026-12-19）合并后：Windows 全量 588 个通过、4 个跳过，Linux 模拟 CI（-race）590 个通过、2 个跳过、没有数据竞争，6 处变异全部被抓住。2026-12-19 推送（dd6e409）、CI 通过以后，2026-12-20 gostream-dev 换上了新镜像 ec9b431b05d1，只重建了 api 和 worker（无迁移，compose.yaml 没改）：新的警告文字只在新二进制里有；游客首页换前换后逐字节相同；两个视频的详情第一次读由新的 SET NX 写进 Redis（过期时间 10～11 分钟），第二次由进程内缓存回答；没有 ERROR、WARN。删除时写墓碑这一步，要等有人在 19080 上删除作品才会走到。
+
+退出登录在 Redis 出问题时返回 503（2026-12-21，工作区，还没提交）：`internal/user/handler.go` 的 `Logout` 删不掉会话时返回 503、不清 Cookie；前端 `stores/session.ts` 等服务端删掉会话才清本地状态，失败时保持登录并提示"退出失败：……"（用户说"改吧"，业务代码由 AI 助手写入）。改完后：Windows 全量 589 个通过、4 个跳过，Linux 模拟 CI（-race）591 个通过、2 个跳过、没有数据竞争；前端单元测试 80 个、e2e 15 个通过，类型检查和构建通过；变异 6 处（后端 4、前端 2）全部被抓住；在冻住的 Redis 上用真的退出接口和熔断器跑过（冻住时 503，解冻后再退 204、token 立刻 401）。镜像没有重建，gostream-dev 没动。
 
 容量测量（2026-12-15）和 MySQL 时区（2026-12-16）合并后：Windows 全量 556 个通过、4 个跳过，Linux 模拟 CI（-race）558 个通过、2 个跳过、没有数据竞争，75 处变异全部被抓住（7 处第一次的写法没编译过，改写后重跑），隔离 Compose 真实浏览器验收通过（新增：MySQL 的全局和会话时区都是 +08:00；默认值临时改回 SYSTEM 时这一项失败）；镜像不变（e6f292cf7137）；gostream-dev 只重建了 mysql 容器（`docker compose --env-file .env.compose up -d --wait mysql`，数据卷保留），前后 8 张表的行数、视频和通知的时间、`GET /feed` 的 JSON 都一样。
 
