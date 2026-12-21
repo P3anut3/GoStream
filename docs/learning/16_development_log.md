@@ -847,3 +847,12 @@ bash scripts/capacity-benchmark.sh
   - 前端：单元测试 80 个通过，类型检查和构建通过，e2e 15 个通过。
   - 后端：Windows 全量（一次性 MySQL 和 RabbitMQ）589 个通过、4 个跳过；Linux 模拟 CI（gofmt、vet、编译、-race）591 个通过、2 个跳过、没有数据竞争。两边都比上一次多 1 个，正好是新加的那个测试。用 miniredis 的 `TestAuthSessionHTTPIntegration`（正常退出 204、token 立刻失效）两边都通过。
   - 没有改 Compose，没有迁移；镜像没有重建，gostream-dev 没动。
+
+2026-12-21 提交（b315b52）前又复测了一遍（Windows 全量、gofmt、vet、前端单元测试、构建、e2e），推送、CI 通过以后，同日 gostream-dev 换上了新镜像 cb797a5e0890，只重建了 api 和 worker。这次先用临时标签构建，确认没问题以后才把 `gostream-api:dev` 挪过去，CI 没过的话 dev 不会误用新镜像。换之前核对过：后端启动日志的新写法"登录、刷新、退出和分片上传会返回 503"只在新镜像里有，旧写法只在原来跑着的那个里有；新前端有"退出失败"的提示，旧的没有。换完以后的只读检查：
+
+- 两个服务都没重启，健康检查、就绪检查 200，19080 上的 `/metrics` 仍是 404。
+- 游客首页换前换后逐字节相同（504 字节）。
+- 浏览器加载的页面脚本里有"退出失败"的提示，说明 19080 上已经是新前端。
+- 熔断关闭，api 和 worker 没有 ERROR、WARN，通知队列 1 个消费者、没有积压；MySQL、Redis、RabbitMQ 没动。
+
+删不掉会话返回 503 这条路，要等 Redis 真出问题才会走到；没有为了验证去冻 dev 的 Redis，也没有在 dev 里建账号、建会话。
