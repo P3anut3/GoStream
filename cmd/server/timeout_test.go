@@ -27,7 +27,7 @@ func TestLongRequestsAreRealRoutes(t *testing.T) {
 	redisServer := miniredis.RunT(t)
 	redisClient := newRedisClient(redisServer.Addr(), "")
 	t.Cleanup(func() { redisClient.Close() })
-	router := newRouter(nil, []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), redisClient, false, notification.NewHub(), nil)
+	router := newRouter(nil, []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), redisClient, false, notification.NewHub(), nil, nil)
 	routes := map[string]bool{}
 	media := 0
 	for _, route := range router.Routes() {
@@ -86,7 +86,7 @@ func TestRouterSetsTheDeadlineOnOrdinaryRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool.Close()
-	router := newRouter(database.WrapSQL(pool), []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil)
+	router := newRouter(database.WrapSQL(pool), []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil, nil)
 	// A route added afterwards gets the global middleware too.
 	var deadline time.Time
 	var ok bool
@@ -116,7 +116,7 @@ func TestRouterRecordsClosedRequestsAs499(t *testing.T) {
 	}
 	pool.Close()
 	registry := prometheus.NewRegistry()
-	router := newRouter(database.WrapSQL(pool), []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, newAppMetrics(registry, nil))
+	router := newRouter(database.WrapSQL(pool), []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil, newAppMetrics(registry, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

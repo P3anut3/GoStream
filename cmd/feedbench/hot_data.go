@@ -97,6 +97,22 @@ func resetHot(ctx context.Context, db *sql.DB, video uint64) error {
 	return err
 }
 
+// settleTimeout is how long the benchmark waits for the worker to write the likes that the API accepted.
+const settleTimeout = 30 * time.Second
+
+// waitForLikes waits until video has want likes in MySQL, and returns how many it has and how long that took.
+// With RabbitMQ the API answers before the worker has written a like; without it they are all there at once.
+// After timeout it returns what is there: the report says that likes are missing.
+func waitForLikes(ctx context.Context, db *sql.DB, video uint64, want int, timeout time.Duration) (stored int, took time.Duration, err error) {
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		stored, err = countRows(ctx, db, "SELECT COUNT(*) FROM video_likes WHERE video_id = ? AND liked = 1", video)
+		took = time.Since(start)
+		if err != nil || stored >= want || took >= timeout {
+			return stored, took, err
+		}
+	}
+}
+
 // countRows runs a query that counts something.
 func countRows(ctx context.Context, db *sql.DB, query string, args ...any) (int, error) {
 	var n int

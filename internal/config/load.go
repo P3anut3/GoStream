@@ -37,6 +37,7 @@ func applyEnv(cfg *Config) error {
 	}
 
 	cfg.Redis.Password = os.Getenv("GOSTREAM_REDIS_PASSWORD")
+	cfg.AMQP.URL = strings.TrimSpace(os.Getenv("GOSTREAM_AMQP_URL"))
 	cfg.Database.DSN = os.Getenv("GOSTREAM_DSN")
 	cfg.Auth.JWTSecret = os.Getenv("JWT_SECRET")
 	cfg.Auth.FeedCursorSecret = os.Getenv("GOSTREAM_FEED_CURSOR_SECRET")

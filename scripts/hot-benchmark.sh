@@ -12,10 +12,11 @@
 # "feedbench hot"; a short trial, for example:
 #   scripts/hot-benchmark.sh -fans 3000 -levels 0,1000,3000 -rounds 1 -duration 3s -replay-likes 3000 -replay-duration 10s
 # HOT_DRAIN=0 leaves out the worker part; HOT_DRAIN_TIMEOUT (10m by default) is how long it waits for the
-# worker before it estimates the rest from the pace so far. HOT_WORKER=1 starts RabbitMQ and the worker
-# before the phases instead, so that the replay runs against everything at once and the report says how
-# far the worker's like count stays behind; it leaves out the drain. The APIs' pool settings and
-# interpolateParams follow the same variables as in scripts/feed-benchmark.sh.
+# worker before it estimates the rest from the pace so far. Without RabbitMQ the API writes every like to
+# MySQL itself. HOT_WORKER=1 starts RabbitMQ and the worker before the phases instead: the likes go through
+# RabbitMQ, the worker writes and counts them meanwhile, and the report says how far the like count stays
+# behind; it leaves out the drain. The APIs' pool settings and interpolateParams follow the same variables
+# as in scripts/feed-benchmark.sh.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bench_file=${BENCH_COMPOSE_FILE:-compose.bench.yaml}

@@ -125,3 +125,19 @@ func TestDeltasBetweenSnapshots(t *testing.T) {
 		t.Errorf("failed snapshot value = %v", got)
 	}
 }
+
+func TestLikePaths(t *testing.T) {
+	a := mustSnapshot(t, "# TYPE gostream_likes_accepted_total counter\n"+
+		"gostream_likes_accepted_total{path=\"direct\"} 1\ngostream_likes_accepted_total{path=\"queue\"} 10\n")
+	b := mustSnapshot(t, "# TYPE gostream_likes_accepted_total counter\n"+
+		"gostream_likes_accepted_total{path=\"direct\"} 4\ngostream_likes_accepted_total{path=\"queue\"} 12\n")
+	if queued, direct := likePaths(a, b); queued != 2 || direct != 3 {
+		t.Errorf("likePaths = %v queued, %v direct", queued, direct)
+	}
+	if got := likePathsState(a, b); got != "存进 RabbitMQ 2 个，直接写 MySQL 3 个" {
+		t.Errorf("likePathsState = %q", got)
+	}
+	if got := likePathsState(a, snapshot{err: errors.New("no answer")}); got != "没读到指标" {
+		t.Errorf("likePathsState without metrics = %q", got)
+	}
+}

@@ -75,7 +75,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hub := newHub(ctx, redisClient)
-	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, newAppMetrics(registry, sqlDB))
+	// 点赞队列到最后才关：收到停止信号以后，还在处理的点赞请求要用它。
+	likes, closeLikes := newLikeQueue(cfg.AMQP, registry)
+	defer closeLikes()
+	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, likes, newAppMetrics(registry, sqlDB))
 	server := newServer(cfg.HTTP.Addr, router, hub)
 	debugServer, err := startDebugServer(cfg.Debug.Addr, observe.NewDebugHandler(registry))
 	if err != nil {
@@ -105,23 +108,27 @@ func main() {
 	}
 }
 
-// appMetrics 是路由要用的指标：HTTP 请求的（中间件记录）和最新流时间线的（Feed 服务记录）。
+// appMetrics 是路由要用的指标：HTTP 请求的（中间件记录）、最新流时间线的（Feed 服务记录）和点赞的（点赞服务记录）。
 type appMetrics struct {
 	http     *observe.HTTPMetrics
 	timeline *observe.TimelineMetrics
+	likes    *observe.LikeMetrics
 }
 
-// observe 的实现要满足 feed 定义的接口；写错方法名时在这里编译失败，而不是到运行时。
-var _ feed.TimelineMetrics = (*observe.TimelineMetrics)(nil)
+// observe 的实现要满足 feed、video 定义的接口；写错方法名时在这里编译失败，而不是到运行时。
+var (
+	_ feed.TimelineMetrics = (*observe.TimelineMetrics)(nil)
+	_ video.LikeMetrics    = (*observe.LikeMetrics)(nil)
+)
 
-// newAppMetrics 在 reg 上建 HTTP 和最新流时间线的指标。db 不为 nil 时再加连接池的统计（go_sql_*，标签
+// newAppMetrics 在 reg 上建 HTTP、最新流时间线和点赞的指标。db 不为 nil 时再加连接池的统计（go_sql_*，标签
 // db_name="gostream"）：打开、使用中、空闲的连接数，排队等连接的次数和时间，以及因为空闲已满、空闲太久、
 // 用够时长而关掉的连接数。
 func newAppMetrics(reg prometheus.Registerer, db *sql.DB) *appMetrics {
 	if db != nil {
 		reg.MustRegister(collectors.NewDBStatsCollector(db, "gostream"))
 	}
-	return &appMetrics{http: observe.NewHTTPMetrics(reg), timeline: observe.NewTimelineMetrics(reg)}
+	return &appMetrics{http: observe.NewHTTPMetrics(reg), timeline: observe.NewTimelineMetrics(reg), likes: observe.NewLikeMetrics(reg)}
 }
 
 // databasePool 把配置里的连接池参数交给 database 包。
@@ -234,8 +241,9 @@ func longRequest(c *gin.Context) bool {
 }
 
 // newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询；
-// metrics 为 nil（多数测试）时不记指标。/metrics 和 /debug/pprof 不在这里：它们只在调试端口上。
-func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, metrics *appMetrics) *gin.Engine {
+// likes 为 nil（没有配置 RabbitMQ）时点赞直接写 MySQL；metrics 为 nil（多数测试）时不记指标。
+// /metrics 和 /debug/pprof 不在这里：它们只在调试端口上。
+func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, likes video.LikeQueue, metrics *appMetrics) *gin.Engine {
 	router := gin.New()
 	// 顺序要紧：请求 ID 最先，后面每一层（包括日志）才拿得到；访问日志和指标在 panic 恢复外面，
 	// panic 变成的 500 也会被记下来、被计数。日志用 slog 的默认 logger，main 里已经设成 JSON。
@@ -243,9 +251,11 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	router.Use(observe.RequestID(), observe.AccessLog(logger))
 	// 同 videoCache：不记指标时要传无类型的 nil 接口，不能把 nil 指针装进去。
 	var timelineMetrics feed.TimelineMetrics
+	var likeMetrics video.LikeMetrics
 	if metrics != nil {
 		router.Use(observe.Metrics(metrics.http))
 		timelineMetrics = metrics.timeline
+		likeMetrics = metrics.likes
 	}
 	router.Use(observe.Recovery(logger))
 	router.SetTrustedProxies(nil)
@@ -281,11 +291,13 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	feedRepository := &feed.GORMRepository{DB: db}
 	feedService := feed.NewService(feedRepository, feedCursor, latestTimeline, timelineMetrics)
 	feedHandler := feed.NewHandler(feedService)
+	videoService := video.NewVideoService(&video.GORMVideoRepository{DB: db}, videoCache)
 	videos := &video.Handler{DB: db, UploadDir: storage.VideoDir, CoverDir: storage.CoverDir,
 		CommentService: video.NewCommentService(&video.SQLCommentRepository{DB: db}),
-		LikeService:    video.NewLikeService(&video.SQLLikeRepository{DB: db}),
-		VideoService:   video.NewVideoService(&video.GORMVideoRepository{DB: db}, videoCache),
-		LatestFeed:     latestFeed{service: feedService}, // 发布、删除作品后增量更新首页时间线
+		// 点赞前先查视频在不在，用的是和详情页一样的缓存
+		LikeService:  video.NewLikeService(&video.SQLLikeRepository{DB: db}, videoService, likes, likeMetrics),
+		VideoService: videoService,
+		LatestFeed:   latestFeed{service: feedService}, // 发布、删除作品后增量更新首页时间线
 	}
 	followRepository := &follow.GORMRepository{DB: db}
 	followService := follow.NewService(followRepository)

@@ -131,7 +131,7 @@ func TestReconcileLikes(t *testing.T) {
 }
 
 // TestWorkerCountsLikes runs the whole worker against a real MySQL and RabbitMQ: likes, an own like and an
-// unlike through the API's repository change the stored counts within seconds, a hundred likes on one
+// unlike that the API wrote directly change the stored counts within seconds, a hundred likes on one
 // video take only a few counts, and a like without an event is found when the worker starts.
 // GOSTREAM_TEST_MYSQL_DSN and GOSTREAM_TEST_AMQP_URL must point to disposable servers.
 func TestWorkerCountsLikes(t *testing.T) {
@@ -204,7 +204,8 @@ func TestWorkerCountsLikes(t *testing.T) {
 	}()
 	waitFor("the check at the start", 3, 1)
 
-	likes := &video.SQLLikeRepository{DB: database.WrapSQL(test.DB)}
+	db := database.WrapSQL(test.DB)
+	likes := video.NewLikeService(&video.SQLLikeRepository{DB: db}, video.NewVideoService(&video.GORMVideoRepository{DB: db}, nil), nil, nil)
 	var counts int
 	var name string
 	updates := func() int {
@@ -225,8 +226,8 @@ func TestWorkerCountsLikes(t *testing.T) {
 	}
 	waitFor("the likes", 1, fans)
 	waitFor("the own like", 2, 1)
-	// Every like inserts with INSERT … SELECT as well, and so does every count to take its locks.
-	if used := updates() - before - fans - 1; used > 15 {
+	// Every count takes its locks with an INSERT … SELECT, and nothing else here uses one.
+	if used := updates() - before; used > 15 {
 		t.Errorf("%d likes took %d counts: they are not counted in batches", fans, used)
 	} else {
 		t.Logf("%d likes on one video took %d counts", fans, used)

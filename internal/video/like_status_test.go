@@ -14,11 +14,8 @@ import (
 
 type likeStatusRepositoryFunc func(context.Context, uint64, uint64) (LikeStatus, error)
 
-func (f likeStatusRepositoryFunc) LikeVideo(context.Context, uint64, uint64) error {
-	return errors.New("query must not insert likes")
-}
-func (f likeStatusRepositoryFunc) UnLikeVideo(context.Context, uint64, uint64) error {
-	return errors.New("query must not delete likes")
+func (f likeStatusRepositoryFunc) SaveLikes(context.Context, []LikeOp) error {
+	return errors.New("query must not change likes")
 }
 func (f likeStatusRepositoryFunc) GetLikeStatus(ctx context.Context, userID, videoID uint64) (LikeStatus, error) {
 	return f(ctx, userID, videoID)
@@ -57,7 +54,7 @@ func TestLikeStatusServiceAndHTTP(t *testing.T) {
 				}
 				return tc.status, tc.err
 			})
-			service := NewLikeService(repo)
+			service := NewLikeService(repo, nil, nil, nil)
 			status, err := service.GetLikeStatus(ctx, 12, 34)
 			if !errors.Is(err, tc.err) || status != tc.status {
 				t.Fatal("service must preserve result and error")

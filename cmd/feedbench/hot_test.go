@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -391,6 +393,7 @@ func hotReportFixture() (*hotConfig, *hotRun) {
 			kinds = map[string]int{"status 500": errorsSeen}
 		}
 		return hotResult{phase: phaseWrite, scenario: scenarioLike, level: 16, round: round, elapsed: 10 * time.Second, stored: stored,
+			settled: time.Duration(round) * 250 * time.Millisecond,
 			summary: summary{count: 5000 + errorsSeen, errors: errorsSeen, errorKinds: kinds, p50: 3 * time.Millisecond, p99: 9 * time.Millisecond},
 			observation: observation{
 				statements: []statementCount{{event: "statement/sql/insert", count: 10000, total: 5 * time.Second}},
@@ -398,12 +401,13 @@ func hotReportFixture() (*hotConfig, *hotRun) {
 				syncs: map[string]fileSync{redoLogFile: {count: 1250, total: 1250 * 4 * time.Millisecond},
 					binaryLogFile: {count: 1000, total: 1000 * 6 * time.Millisecond}},
 				hasPool: true, poolMaxOpen: 50, pool: map[string]float64{poolWaits: 2500, poolWaitSeconds: 5},
+				likePaths: map[string]float64{"queue": 4990, "direct": 10},
 			},
 			ranOut: round == 2,
 		}
 	}
 	replay := &replayResult{
-		elapsed: 61 * time.Second, stored: 590, events: 590,
+		elapsed: 61 * time.Second, stored: 590, events: 590, settled: 1500 * time.Millisecond,
 		observation: observation{status: map[string]float64{rowLockWaits: 0, redoFsyncs: 59, redoBytes: 590 * 1000}},
 		buckets: []replayBucket{
 			{from: 0, to: 30 * time.Second, likes: 300, likeP50: time.Millisecond, likeP99: 4 * time.Millisecond, feeds: 300, feedP50: 2 * time.Millisecond, feedP99: 5 * time.Millisecond},
@@ -447,14 +451,17 @@ func TestWriteHotReport(t *testing.T) {
 		"| 详情页的点赞数 | `SELECT video_id , COUNT ( * ) FROM video_likes` | 1.00 | 1.00 | 0.50 | 1000 |",
 		// Writing: 5000 likes in 10 s in both rounds, failures left out of the rate; the second round
 		// failed 1000 more and lost a like it answered for.
-		"| 16 | 500 | 3.00 | 9.00 | 500（0～1000） | 第 2 轮成功 5000、表里 4999 | — | — |",
+		"| 16 | 500 | 3.00 | 9.00 | 500（0～1000） | 第 2 轮成功 5000、表里 4999 | 0.38（0.25～0.50） 秒 | — | — |",
+		"走的哪条路：存进 RabbitMQ 9980 个，API 直接写 MySQL 20 个",
+		// The replay's API did not export the paths.
+		"走的哪条路：没读到（API 没有这个指标）",
 		// Per like: 1 ms in MySQL, 2 statements, half a wait of 2 ms, no row lock waits.
 		"| 16 | 1.00 | 2.0 | 0.50 | 2.00 | 0 |",
 		// 0.25 redo syncs of 4 ms, 0.2 binlog syncs of 6 ms and 600 bytes of redo per like.
 		"| 16 | 0.250 | 4.00 | 0.200 | 6.00 | 600 |",
 		"16 个并发的第 2 轮：粉丝用完了",
 		"计划 600 个（约每秒 10 个），成功 590 个，失败 10 个（`status 500` 10）",
-		"结束后热点视频在表里有 590 个赞（成功 590 个），发件箱里有 590 个待发送的事件",
+		"最后一个回复以后 1.50 秒，热点视频在表里有 590 个赞（成功 590 个），发件箱里有 590 个事件",
 		"redo 落盘 59 次（每个成功的赞 0.100 次）",
 		"| 30～60 | 300 | 10 | 2.00 | 8.00 | 3.00 | 9.00 | 0 | — | — |",
 		// The replay read no syncs: no value, not 0.
@@ -540,5 +547,39 @@ func TestWatchCounts(t *testing.T) {
 	failure := errors.New("no such table")
 	if _, err := watchCounts(t.Context(), func(context.Context) (countPoint, error) { return countPoint{}, failure }, nil, time.Second, time.Second); !errors.Is(err, failure) {
 		t.Fatalf("a failing look must end the watch, got %v", err)
+	}
+}
+
+// TestWaitForQueue: the benchmark starts once the API is connected to RabbitMQ; an API without the metric
+// has nothing to wait for, and one that never connects is an error.
+func TestWaitForQueue(t *testing.T) {
+	var asked atomic.Int64
+	for _, tc := range []struct {
+		name    string
+		body    func(n int64) string
+		timeout time.Duration
+		reads   int64
+		fails   bool
+	}{
+		{name: "connected_on_the_third_look", timeout: 10 * time.Second, reads: 3, body: func(n int64) string {
+			if n < 3 {
+				return likeQueueConnected + " 0\n"
+			}
+			return likeQueueConnected + " 1\n"
+		}},
+		{name: "an_older_api", timeout: 10 * time.Second, reads: 1, body: func(int64) string { return "go_goroutines 10\n" }},
+		{name: "never", timeout: 300 * time.Millisecond, reads: 3, fails: true, body: func(int64) string { return likeQueueConnected + " 0\n" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked.Store(0)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.body(asked.Add(1)))
+			}))
+			defer server.Close()
+			err := waitForQueue(t.Context(), server.Client(), server.URL, tc.timeout)
+			if (err != nil) != tc.fails || asked.Load() != tc.reads {
+				t.Fatalf("got %v after %d looks, want %d", err, asked.Load(), tc.reads)
+			}
+		})
 	}
 }

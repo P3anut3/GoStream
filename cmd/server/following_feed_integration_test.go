@@ -83,8 +83,10 @@ func TestFollowingFeedHTTPMySQLIntegration(t *testing.T) {
 			user_id BIGINT UNSIGNED NOT NULL,
 			video_id BIGINT UNSIGNED NOT NULL,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			liked TINYINT(1) NOT NULL DEFAULT 1,
+			version BIGINT UNSIGNED NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, video_id),
-			KEY idx_video_likes_video_id (video_id)
+			KEY idx_video_likes_video_liked (video_id, liked)
 		)`,
 	} {
 		if _, err := pool.ExecContext(ctx, ddl); err != nil {
@@ -111,7 +113,7 @@ func TestFollowingFeedHTTPMySQLIntegration(t *testing.T) {
 	}
 
 	secret := []byte("test-only-jwt-secret-at-least-32-bytes")
-	server := httptest.NewServer(newRouter(database.WrapSQL(pool), secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil))
+	server := httptest.NewServer(newRouter(database.WrapSQL(pool), secret, newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil, nil))
 	defer server.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	do := func(method, path, token string, payload any) (int, []byte) {

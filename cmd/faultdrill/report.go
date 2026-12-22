@@ -14,11 +14,12 @@ func writeReport(w io.Writer, info setupInfo, results []drillResult) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "- 通过 API 注册 %d 个用户（1 个作者、%d 个粉丝）并各登录一次；用 root 直接给作者写入 %d 个视频，再请求一次首页，让 API 建好 Redis 里的时间线。\n",
 		info.users, info.users-1, info.videos)
-	fmt.Fprintf(w, "- 演练 1～4 的背景请求：游客首页每秒 10 个，登录用户首页每秒 2 个，视频详情每秒 5 个（轮流读这 %d 个视频），/me 每秒 1 个。每个请求单独发出、单独计时，前一个慢不会推迟后一个；客户端等 5 秒。\n",
+	fmt.Fprintf(w, "- 停止、卡住和杀掉服务的演练都有背景请求：游客首页每秒 10 个，登录用户首页每秒 2 个，视频详情每秒 5 个（轮流读这 %d 个视频），/me 每秒 1 个。每个请求单独发出、单独计时，前一个慢不会推迟后一个；客户端等 5 秒。\n",
 		info.videos)
-	fmt.Fprintf(w, "- 时长：故障前 %s，Redis 停止或卡住 %s，恢复后再看 %s；RabbitMQ 停止 %s；worker 停 %s；锁表 %s。\n",
+	fmt.Fprintf(w, "- 时长：故障前 %s，Redis 停止或卡住 %s，恢复后再看 %s；RabbitMQ 停止 %s、卡住 %s；worker 停 %s；MySQL 卡住 %s；锁表 %s。\n",
 		formatSeconds(info.d.before), formatSeconds(info.d.redisDown), formatSeconds(info.d.after),
-		formatSeconds(info.d.rabbitDown), formatSeconds(info.d.workerDown), formatSeconds(info.d.lockHold))
+		formatSeconds(info.d.rabbitDown), formatSeconds(info.d.rabbitHang), formatSeconds(info.d.workerDown),
+		formatSeconds(info.d.mysqlDown), formatSeconds(info.d.lockHold))
 	if info.skewErr != nil {
 		fmt.Fprintf(w, "- 没估出 Docker 和本机的时钟差（%v），日志的时间按 Docker 的时钟算。\n", info.skewErr)
 	} else {

@@ -105,7 +105,7 @@ func TestListLatestMySQLIntegration(t *testing.T) {
 
 // TestLoadMetadataMySQLIntegration: the counts come from video_stats as the worker left them, whatever the
 // likes say by now, while a viewer's own like comes from the likes themselves, also when the video has
-// never been counted. Guests like nothing.
+// never been counted. A like that was taken back is still a row, but not a like. Guests like nothing.
 func TestLoadMetadataMySQLIntegration(t *testing.T) {
 	pool := mysqltest.New(t).DB
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -114,6 +114,7 @@ func TestLoadMetadataMySQLIntegration(t *testing.T) {
 		"INSERT INTO users (id, username, password_hash) VALUES (1, 'meta_author', 'x'), (2, 'meta_viewer', 'x')",
 		"INSERT INTO videos (id, author_id, title, play_url, cover_url) VALUES (10, 1, 'a', '/v', '/c'), (11, 1, 'b', '/v', '/c'), (12, 1, 'c', '/v', '/c')",
 		"INSERT INTO video_likes (user_id, video_id) VALUES (2, 10), (2, 11), (1, 12)",
+		"INSERT INTO video_likes (user_id, video_id, liked, version) VALUES (2, 12, 0, 5)",
 		"INSERT INTO video_stats (video_id, like_count) VALUES (10, 100000), (12, 7)",
 	} {
 		if _, err := pool.ExecContext(ctx, statement); err != nil {

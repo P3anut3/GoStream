@@ -83,8 +83,10 @@ func (s *store) seedVideos(ctx context.Context, author uint64, n int) ([]uint64,
 	return ids, nil
 }
 
-// eventCounts is how far the likes have travelled: from the outbox to RabbitMQ to the notifications.
+// eventCounts is how far the likes have travelled: into video_likes, and with their events from the outbox
+// to RabbitMQ to the notifications.
 type eventCounts struct {
+	stored        int // likes in MySQL
 	pending       int // outbox events not yet sent to RabbitMQ
 	likes         int // like events in the outbox, sent or not
 	notifications int // notifications of the author
@@ -98,14 +100,15 @@ func (s *store) counts(ctx context.Context, recipient uint64) (eventCounts, erro
 	defer cancel()
 	var c eventCounts
 	err := s.db.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM video_likes WHERE liked = 1),
 		(SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL),
 		(SELECT COUNT(*) FROM outbox_events WHERE event_type = 'like.created'),
 		(SELECT COUNT(*) FROM notifications WHERE recipient_id = ?),
 		(SELECT COUNT(*) FROM outbox_events AS e LEFT JOIN notifications AS n ON n.event_id = e.id
 			WHERE e.event_type = 'like.created' AND n.id IS NULL),
 		(SELECT COUNT(*) FROM videos AS v LEFT JOIN video_stats AS s ON s.video_id = v.id
-			WHERE COALESCE(s.like_count, 0) <> (SELECT COUNT(*) FROM video_likes AS l WHERE l.video_id = v.id))`, recipient).
-		Scan(&c.pending, &c.likes, &c.notifications, &c.missing, &c.miscounted)
+			WHERE COALESCE(s.like_count, 0) <> (SELECT COUNT(*) FROM video_likes AS l WHERE l.video_id = v.id AND l.liked = 1))`, recipient).
+		Scan(&c.stored, &c.pending, &c.likes, &c.notifications, &c.missing, &c.miscounted)
 	return c, err
 }
 

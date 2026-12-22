@@ -58,6 +58,22 @@ func TestPrepareHotAddsTheFansAndTheNewestVideo(t *testing.T) {
 			t.Fatalf("after adding fans %d to %d the count says %d, %v", step.from, step.to, n, err)
 		}
 	}
+	// Likes that the worker has not written yet are waited for; ones that never come are not, for ever.
+	written := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_, err := database.DB.ExecContext(ctx, "INSERT INTO video_likes (user_id, video_id) VALUES (?, ?)", fans[25], hot.id)
+		written <- err
+	}()
+	if n, took, err := waitForLikes(ctx, database.DB, hot.id, 26, 10*time.Second); err != nil || n != 26 || took < 50*time.Millisecond {
+		t.Fatalf("waiting for the 26th like: %d after %v, %v", n, took, err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if n, took, err := waitForLikes(ctx, database.DB, hot.id, 27, 100*time.Millisecond); err != nil || n != 26 || took < 100*time.Millisecond {
+		t.Fatalf("a like that never comes: %d after %v, %v", n, took, err)
+	}
 	// A like through the API would also have left an event in the outbox.
 	if _, err := database.DB.ExecContext(ctx, "INSERT INTO outbox_events (event_type, payload) VALUES ('like.created', '{}')"); err != nil {
 		t.Fatal(err)

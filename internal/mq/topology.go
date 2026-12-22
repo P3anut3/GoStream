@@ -1,4 +1,4 @@
-// Package mq 负责和 RabbitMQ 打交道：声明交换机和队列，把发件箱的事件发出去。
+// Package mq 负责和 RabbitMQ 打交道：声明交换机和队列，发消息，收消息。
 package mq
 
 import (
@@ -16,7 +16,10 @@ const (
 	NotificationsQueue = "gostream.notifications"
 	// LikeCountsQueue 是计数队列：点赞、取消点赞的事件从这里取，把视频的赞重新数一遍。
 	LikeCountsQueue = "gostream.like-counts"
-	// DeadLetterExchange 和 DeadLetterQueue 隔离处理不了的消息。两个队列共用一个死信队列，
+	// LikesQueue 是点赞队列：API 把点赞、取消点赞存进来就回复用户，worker 从这里取，攒一批写进 MySQL。
+	// 里面的是“要做的事”，不是已经发生的事件，只有一个去处，所以不经过 EventsExchange，直接发进队列。
+	LikesQueue = "gostream.likes"
+	// DeadLetterExchange 和 DeadLetterQueue 隔离处理不了的消息。几个队列共用一个死信队列，
 	// 名字是只有通知队列时起的；消息头 x-death 里写着它原来在哪个队列。
 	DeadLetterExchange = "gostream.events.dead"
 	DeadLetterQueue    = "gostream.notifications.dead"
@@ -32,7 +35,7 @@ var (
 	LikeCountEventTypes    = []string{outbox.TypeLikeCreated, outbox.TypeLikeChanged}
 )
 
-// DeclareTopology 声明交换机、通知队列、计数队列和死信队列，并把它们绑在一起。
+// DeclareTopology 声明交换机、通知队列、计数队列、点赞队列和死信队列，并把它们绑在一起。
 // 声明是幂等的：已经存在且参数相同就什么都不做，所以每次连接时都可以调用。
 // 队列的参数建好以后就改不了（参数不同会报 PRECONDITION_FAILED），所以死信设置在这一步一起建好。
 func DeclareTopology(ch *amqp.Channel) error {
@@ -57,6 +60,7 @@ func DeclareTopology(ch *amqp.Channel) error {
 	}{
 		{NotificationsQueue, NotificationEventTypes},
 		{LikeCountsQueue, LikeCountEventTypes},
+		{LikesQueue, nil},
 	} {
 		if _, err := ch.QueueDeclare(queue.name, true, false, false, false, amqp.Table{
 			amqp.QueueTypeArg:        amqp.QueueTypeQuorum,

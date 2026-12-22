@@ -83,6 +83,9 @@ services:
       GOSTREAM_FEED_CURSOR_SECRET: ${GOSTREAM_FEED_CURSOR_SECRET:?Run scripts/init-compose-env.ps1 first}
       GOSTREAM_REDIS_ADDR: redis:6379
       GOSTREAM_REDIS_PASSWORD: ${COMPOSE_REDIS_PASSWORD:?Run scripts/init-compose-env.ps1 first}
+      # Likes go into RabbitMQ first and the worker writes them to MySQL. The API does not wait for
+      # RabbitMQ to start: until it is connected, and whenever RabbitMQ is away, it writes likes itself.
+      GOSTREAM_AMQP_URL: "amqp://${COMPOSE_RABBITMQ_USER:-gostream}:${COMPOSE_RABBITMQ_PASSWORD:?Run scripts/init-compose-env.ps1 first}@rabbitmq:5672/"
       GOSTREAM_HTTP_ADDR: 0.0.0.0:8080
       GOSTREAM_VIDEO_DIR: /app/uploads/videos
       GOSTREAM_COVER_DIR: /app/uploads/covers
@@ -111,9 +114,10 @@ services:
       retries: 12
       start_period: 10s
 
-  # Worker: sends the like and comment events in outbox_events to RabbitMQ, turns them into the
-  # authors' notifications, and signals each new notification to the API through Redis, which
-  # pushes it to the author's open pages. It uses the API image with its own entrypoint, retries
+  # Worker: writes the likes that the API put into RabbitMQ to MySQL, sends the like and comment events
+  # in outbox_events to RabbitMQ, turns them into the authors' notifications and the videos' like counts,
+  # and signals each new notification to the API through Redis, which pushes it to the author's open
+  # pages. Without it, likes wait in RabbitMQ. It uses the API image with its own entrypoint, retries
   # with backoff while MySQL or RabbitMQ is unavailable and stops cleanly on SIGTERM. It needs no
   # ports and none of the API's signing secrets.
   worker:

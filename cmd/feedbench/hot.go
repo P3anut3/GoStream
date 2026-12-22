@@ -88,6 +88,9 @@ type observation struct {
 	// how long their stop-the-world pauses took in all. Only with /metrics.
 	gcCount   float64
 	gcSeconds float64
+	// The likes the API accepted meanwhile, by the way they took (gostream_likes_accepted_total: queue or
+	// direct); nil for an API without that metric.
+	likePaths map[string]float64
 }
 
 // hotResult is one scenario in one round of the read or the write phase.
@@ -97,8 +100,9 @@ type hotResult struct {
 	level, round    int // level: the hot video's likes (read) or the fans liking at once (write)
 	summary         summary
 	elapsed         time.Duration
-	ranOut          bool // write: every fan had liked before the round was over
-	stored          int  // write: the hot video's likes in MySQL after the round
+	ranOut          bool          // write: every fan had liked before the round was over
+	stored          int           // write: the hot video's likes in MySQL after the round
+	settled         time.Duration // write: how long after the last answer every accepted like was there
 	cpu             map[string]cpuStat
 }
 
@@ -149,7 +153,7 @@ func runHot(args []string) error {
 	flags.DurationVar(&cfg.replayDuration, "replay-duration", time.Minute, "the replay spreads its likes over this time")
 	flags.IntVar(&cfg.replayFeedRate, "replay-feed-rate", 200, "feed requests per second during the replay")
 	flags.DurationVar(&cfg.bucket, "bucket", 5*time.Second, "the replay's table has a row per this much time")
-	flags.BoolVar(&cfg.worker, "worker", false, "the worker is running: during the replay, watch how far its like count stays behind")
+	flags.BoolVar(&cfg.worker, "worker", false, "RabbitMQ and the worker are running: wait until the API is connected to RabbitMQ, and watch during the replay how far the like count stays behind")
 	flags.IntVar(&cfg.maxInFlight, "max-in-flight", 2000, "most requests an open loop keeps open at once")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -248,6 +252,11 @@ func perSecond(rate int, d time.Duration) int { return int(float64(rate) * d.Sec
 // runHotPlan adds the fans and the hot video, logs the fans in, and runs the phases.
 func runHotPlan(ctx context.Context, cfg *hotConfig, client *http.Client, progress io.Writer) (*hotRun, error) {
 	run := &hotRun{env: hotEnv{goVersion: runtime.Version(), cpus: runtime.NumCPU()}}
+	if cfg.worker && cfg.metrics != "" {
+		if err := waitForQueue(ctx, client, cfg.metrics, 30*time.Second); err != nil {
+			return nil, err
+		}
+	}
 	if err := enableStatementCPU(ctx, cfg.stats); err != nil {
 		return nil, fmt.Errorf("turn on the CPU time of statements: %w", err)
 	}
@@ -360,7 +369,8 @@ func runReadPhase(ctx context.Context, cfg *hotConfig, client *http.Client, hot 
 
 // runWritePhase lets fans like the hot video in a closed loop, at each concurrency in turn, every fan at
 // most once a round. Before each round it removes the hot video's likes and the outbox events, warms
-// the connections up with a few likes, and removes those as well.
+// the connections up with a few likes, and removes those as well. With RabbitMQ the API answers before a
+// like is in MySQL, so after every loop it waits until the worker has written them all.
 func runWritePhase(ctx context.Context, cfg *hotConfig, client *http.Client, hot hotVideo, tokens []string, progress io.Writer) ([]hotResult, error) {
 	like := request(client, http.MethodPut, fmt.Sprintf("%s/videos/%d/like", cfg.api, hot.id), tokens, http.StatusNoContent)
 	var results []hotResult
@@ -369,7 +379,10 @@ func runWritePhase(ctx context.Context, cfg *hotConfig, client *http.Client, hot
 			if err := resetHot(ctx, cfg.data, hot.id); err != nil {
 				return nil, err
 			}
-			claimLoop(ctx, like, len(tokens), workers, cfg.warmup)
+			warmup, _, _ := claimLoop(ctx, like, len(tokens), workers, cfg.warmup)
+			if _, _, err := waitForLikes(ctx, cfg.data, hot.id, accepted(warmup), settleTimeout); err != nil {
+				return nil, err
+			}
 			if err := resetHot(ctx, cfg.data, hot.id); err != nil {
 				return nil, err
 			}
@@ -383,7 +396,7 @@ func runWritePhase(ctx context.Context, cfg *hotConfig, client *http.Client, hot
 				return nil, fmt.Errorf("write phase, %d at once, round %d: %w", workers, round, err)
 			}
 			r.observation, r.summary = o, summarize(samples)
-			if r.stored, err = countRows(ctx, cfg.data, "SELECT COUNT(*) FROM video_likes WHERE video_id = ?", hot.id); err != nil {
+			if r.stored, r.settled, err = waitForLikes(ctx, cfg.data, hot.id, accepted(samples), settleTimeout); err != nil {
 				return nil, err
 			}
 			reportProgress(progress, r)
@@ -391,6 +404,17 @@ func runWritePhase(ctx context.Context, cfg *hotConfig, client *http.Client, hot
 		}
 	}
 	return results, resetHot(ctx, cfg.data, hot.id)
+}
+
+// accepted counts the requests that succeeded.
+func accepted(samples []sample) int {
+	n := 0
+	for _, s := range samples {
+		if s.err == nil {
+			n++
+		}
+	}
+	return n
 }
 
 // checkFirstPage asks the API for the first page of the latest feed and checks that it starts with the
@@ -492,8 +516,35 @@ func observe(ctx context.Context, cfg *meter, client *http.Client, run func(cont
 			return now - then
 		}
 		o.gcCount, o.gcSeconds = increase(gcPauses+"_count"), increase(gcPauses+"_sum")
+		if now := counterValues(after, likesAccepted, "path"); len(now) > 0 {
+			o.likePaths = subtract(now, counterValues(before, likesAccepted, "path"))
+		}
 	}
 	return o, nil
+}
+
+// likesAccepted is the API's counter of likes and unlikes, by the way they took, and likeQueueConnected is
+// 1 while the API is connected to RabbitMQ.
+const (
+	likesAccepted      = "gostream_likes_accepted_total"
+	likeQueueConnected = "gostream_like_queue_connected"
+)
+
+// waitForQueue waits until the API is connected to RabbitMQ, which it tries every few seconds: a like before
+// that is written directly. An API from before the likes queue has no such metric, and nothing to wait for.
+func waitForQueue(ctx context.Context, client *http.Client, metrics string, timeout time.Duration) error {
+	for start := time.Now(); ; time.Sleep(200 * time.Millisecond) {
+		samples, err := scrape(ctx, client, metrics)
+		if err != nil {
+			return err
+		}
+		if connected, ok := metricSum(samples, likeQueueConnected); !ok || connected == 1 {
+			return nil
+		}
+		if time.Since(start) > timeout {
+			return fmt.Errorf("the API was not connected to RabbitMQ after %s", timeout)
+		}
+	}
 }
 
 // The Go runtime's metrics on the API's /metrics (client_golang's Go and process collectors).

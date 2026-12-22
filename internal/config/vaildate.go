@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -63,6 +64,13 @@ func (cfg Config) Validate() error {
 		}
 	}
 
+	// RabbitMQ 也可以不配置；配置了就必须写对：写错时启动失败，不悄悄退回直接写库。
+	if cfg.AMQP.URL != "" {
+		if err := checkAMQPURL(cfg.AMQP.URL); err != nil {
+			return err
+		}
+	}
+
 	if strings.TrimSpace(cfg.Database.DSN) == "" {
 		return errors.New("请配置 GOSTREAM_DSN")
 	}
@@ -97,5 +105,15 @@ func (cfg Config) Validate() error {
 		return errors.New("GOSTREAM_SECURE_COOKIE 只能是 true 或 false")
 	}
 
+	return nil
+}
+
+// checkAMQPURL 检查 GOSTREAM_AMQP_URL 的格式，API 和 worker 共用。
+// 地址里有密码：格式不对时只说哪个变量有问题，不把地址本身放进错误信息。
+func checkAMQPURL(address string) error {
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "amqp" && u.Scheme != "amqps") || u.Hostname() == "" {
+		return errors.New("GOSTREAM_AMQP_URL 格式不正确，应为 amqp://用户名:密码@主机:端口/（密码里的特殊字符要做 URL 编码）")
+	}
 	return nil
 }

@@ -39,7 +39,9 @@ var drills = []drill{
 	{"redis-stop", (*drillEnv).redisStop},
 	{"redis-pause", (*drillEnv).redisPause},
 	{"rabbitmq-stop", (*drillEnv).rabbitStop},
+	{"rabbitmq-pause", (*drillEnv).rabbitPause},
 	{"worker-kill", (*drillEnv).workerKill},
+	{"mysql-pause", (*drillEnv).mysqlPause},
 	{"mysql-lock", (*drillEnv).mysqlLock},
 	{"sse-cleanup", (*drillEnv).sseCleanup},
 }

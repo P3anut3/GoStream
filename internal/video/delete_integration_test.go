@@ -33,7 +33,7 @@ func TestDeleteIntegration(t *testing.T) {
 	userDB := database.WrapSQL(db)
 	users := &user.UserHandler{JWTSecret: secret, Service: user.NewUserService(&user.GORMRepository{DB: userDB}), Sessions: auth.NewMemorySessionStore()}
 	uploadDir := t.TempDir()
-	videos := &Handler{DB: database.WrapSQL(db), UploadDir: uploadDir, CoverDir: t.TempDir(), CommentService: NewCommentService(&SQLCommentRepository{DB: database.WrapSQL(db)}), LikeService: NewLikeService(&SQLLikeRepository{DB: database.WrapSQL(db)}), VideoService: NewVideoService(&GORMVideoRepository{DB: database.WrapSQL(db)}, nil)}
+	videos := &Handler{DB: database.WrapSQL(db), UploadDir: uploadDir, CoverDir: t.TempDir(), CommentService: NewCommentService(&SQLCommentRepository{DB: database.WrapSQL(db)}), LikeService: newDirectLikes(database.WrapSQL(db)), VideoService: NewVideoService(&GORMVideoRepository{DB: database.WrapSQL(db)}, nil)}
 	h.POST("/users", users.CreateUser)
 	h.POST("/login", users.Login)
 	h.POST("/videos", auth.JWTAuth(secret, nil), videos.Publish)
@@ -416,7 +416,7 @@ func TestDeleteIntegration(t *testing.T) {
 	t.Run("like_unique_per_user_and_video", func(t *testing.T) {
 		for _, uid := range []uint64{ownerID, otherID} {
 			var count int
-			if err := db.QueryRow("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ?", uid, published.ID).Scan(&count); err != nil || count != 1 {
+			if err := db.QueryRow("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ? AND liked = 1", uid, published.ID).Scan(&count); err != nil || count != 1 {
 				t.Error("each user must have exactly one like for the video")
 			}
 		}
@@ -508,7 +508,7 @@ func TestDeleteIntegration(t *testing.T) {
 			{ownerID, otherVideoID, 1},
 		} {
 			var count int
-			if err := db.QueryRow("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ?", tc.uid, tc.vid).Scan(&count); err != nil || count != tc.want {
+			if err := db.QueryRow("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ? AND liked = 1", tc.uid, tc.vid).Scan(&count); err != nil || count != tc.want {
 				t.Errorf("like count for user %d/video %d: expected %d, got %d (error %v)", tc.uid, tc.vid, tc.want, count, err)
 			}
 		}

@@ -41,8 +41,8 @@ https://github.com/LeoninCS/feedsystem_video_go
 2. `docs/learning/11_reference_gap_review.md`：参考栈差距与真实边界。
 3. `docs/learning/13_vue_migration.md`：最新前端、部署和验收记录。
 4. `README.md`（首页、快速启动，后半部分是开发参考：本机运行、配置、HTTP 接口、测试、文件导航）、`frontend/README.md`：启动与复现命令；整体结构先看 `docs/learning/17_architecture.md`。
-5. `cmd/server/main.go`：配置、依赖装配、实际路由和退出信号；`cmd/worker/main.go`：后台 worker（发件箱投递员和通知消费者）的配置、装配和退出信号。
-6. `scripts/schema.sql`、`scripts/migrations/`：九张现有表及 001～010 迁移。
+5. `cmd/server/main.go`：配置、依赖装配、实际路由和退出信号；`cmd/worker/main.go`：后台 worker（发件箱投递员、通知消费者、计数消费者和点赞消费者）的配置、装配和退出信号。
+6. `scripts/schema.sql`、`scripts/migrations/`：九张现有表及 001～011 迁移。
 7. 改 Feed 或关注流前读 `internal/feed/{entity,cursor,service,repository,handler}.go`。
 
 其他记录：07 为 M0 验收，08 配置，09 健康检查，10 Docker，12 Compose，14 Feed 首页缓存测量（M6 第四步的方法、结果和发现），15 故障演练（M6 第五步的方法、结果和发现，第 10、11 节是加固第一、二步的前后对比），16 开发记录（M1～M6 和加固逐步的记录，原来在 README 里），17 架构说明，18 演示流程，19 项目经历与面试准备（M6 第六步），20 热点视频测量（2026-12-15：读时现数、写的上限、一分钟 10 万个赞、通知积压），21 容量测量（2026-12-15：单接口逐级加压、混合负载，以及关注流被 MySQL `time_zone=SYSTEM` 拖垮的排查），22 容量测量新手版（2026-12-16：QPS、p99 等名词，数字怎么看，面试口语稿；用户看不懂 21 号文档时要的）。较早文档记录的是当时实现；最新现状以源码和 00/11/13 为准。
@@ -56,9 +56,9 @@ https://github.com/LeoninCS/feedsystem_video_go
 | 发布 | 校验视频/封面归属，事务与行锁，创建作品并更新上传状态 | `internal/video/handler.go`、`upload_repository.go`；当前没有管理员审核 |
 | 作品管理 | 公共列表、详情、我的视频、仅作者删除 | 部分仍直接在 Handler 使用 GORM，不宣称全项目已统一分层 |
 | 最新 Feed | created_at DESC、id DESC；签名组合游标；limit+1；批量作者/点赞信息；最新流先读 Redis 时间线 | `internal/feed`；时间线缓存最新 500 条（ZSET 存顺序、HASH 存公开字段），发布/删除时用 Lua 脚本增量更新（发布事务里读回 MySQL 生成的发布时间；更新失败退回整条删除），1 分钟过期后读时重建；重建期间的发布记进 `recent`、删除记进 `removed`（各留 10 秒），重建写回时合并、剔除，已有完整时间线时不覆盖（2026-12-16，模拟面试发现的问题，timeline.go、service.go 由 AI 助手按用户要求直接写入）；超出窗口或故障回源 MySQL；关注流直接查 MySQL；无推荐模型 |
-| 点赞 | 点赞/取消幂等、当前用户状态与总数 | `internal/video/like*`；Handler → Service → Repository，同步 MySQL 写入 |
+| 点赞 | 点赞/取消幂等、当前用户状态与总数；先存进 RabbitMQ 就回复 204，worker 攒一批写 MySQL，RabbitMQ 用不了时 API 直接写（M7 第三步，见下面“点赞先进队列”） | `internal/video/like*`；Handler → Service → Repository |
 | 评论 | 创建、分页、仅评论作者删除、Unicode 内容校验 | `internal/video/comment*`；已分层，同步 MySQL 写入 |
-| 事件发件箱 | 点赞、评论与 `like.created`/`comment.created` 事件在同一事务写入 `outbox_events`；重复点赞、自己的视频、不存在的视频不写事件 | `internal/outbox`、`007_outbox_events.sql`；投递员发送成功后才填 `published_at` |
+| 事件发件箱 | 点赞、评论与 `like.created`/`comment.created` 事件在同一事务写入 `outbox_events`；没有变化的点赞、不存在的视频不写事件，给自己点赞和取消点赞写 `like.changed` | `internal/outbox`（`Add` 写一条，`AddBatch` 一条 INSERT 写一批）、`007_outbox_events.sql`；投递员发送成功后才填 `published_at` |
 | 发件箱投递 worker | 独立进程每秒用 `FOR UPDATE SKIP LOCKED`（读已提交）领一批事件，发到 RabbitMQ topic 交换机 `gostream.events`，确认收到且未被退回才标记；失败退避 1→30 秒；每小时删除发出满 7 天的事件 | `cmd/worker`、`internal/outbox/relay.go`、`internal/mq`；Compose worker 服务 |
 | 通知消费者 | worker 的第二个任务从 `gostream.notifications` 取消息写成作者的通知，数据库提交后才 ACK；唯一键 `(recipient_id, event_id)` 去重，视频已删的事件不写；无效事件拒绝进死信，数据库错误原地退避重试、不退回队列；攒批处理见下面“通知批量写”一行 | `internal/notification`、`internal/mq/consumer.go`、`008_notifications.sql`；写好通知后经 Redis 提示 API（第五步） |
 | 通知列表与已读 | `GET /notifications`（id 倒序、游标翻页、JOIN 带出用户名/标题/评论）、未读数、单条已读（幂等，别人的和不存在的都 404）、全部已读（只到 `up_to`）；侧栏未读数和通知页 | `internal/notification/handler.go` 等、`009_notifications_unread_index.sql`（未读数的覆盖索引）、`frontend/src/views/NotificationsView.vue`、`stores/notifications.ts`；没有删除和免打扰 |
@@ -76,6 +76,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 | MySQL 时区 | MySQL 用固定时区 `+08:00`，和 `TZ=Asia/Shanghai` 是同一个时间，TIMESTAMP 读出来和原来一样；原来的默认值 SYSTEM 每次换算都调 glibc 的 `localtime_r`、抢进程锁（2026-12-16，容量测量的修复，用户选的方案） | `compose.yaml` 的 mysql `command: ["--default-time-zone=${COMPOSE_MYSQL_TIME_ZONE:-+08:00}"]`（`compose.bench.yaml` 跟着走）；Compose 验收检查全局和会话时区都是 +08:00、同一个本地时间在两种设置下是同一时刻（默认值改回 SYSTEM 时这一项失败）；gostream-dev 只重建了 mysql 容器（数据卷保留），前后 8 张表的行数、视频和通知的时间、`GET /feed` 的 JSON 都一样；CI 的 integration 任务和 `scripts/integration-test.sh` 的一次性 MySQL 没改（还是 SYSTEM，测试不依赖时区）；不用 Compose 自己跑 MySQL 时也要设（README 的本机运行一节） |
 | 通知批量写 | worker 的消费者攒批：一批最多 200 条、从第一条起最多等 20 毫秒，一条 INSERT 写完、提交一次、`Ack(multiple)` 一次；有消息还原不了或整批失败时对半拆开再试（只有坏的进死信队列，数据库断开时拆到第一条原地重试，恢复后剩下的仍成批处理；做第二步时由“退回一条一条”改来）；一批里每个接收者只提示一次；投递员每批 500 条（2026-12-22，M7 第一步，用户说“你直接改”） | `internal/mq/consumer.go`（`BatchHandler`、`collect`、`handleBatch`、`tryBatch`，prefetch 默认两批）、`internal/notification` 的 `HandleEvents` 和 `CreateBatch`、`cmd/worker/main.go` 的 `handleEvents`、`internal/outbox/relay.go`；数字和取舍见 `docs/learning/24_notification_batches.md` |
 | 点赞计数表 | 点赞数由 worker 重新数出来、写进 `video_stats`（010 迁移），首页、关注流、详情页按主键读，不再 `COUNT(*)`；`like.created` 进通知和计数两个队列，取消点赞和给自己点赞写 `like.changed`、只进计数队列 `gostream.like-counts`；消费者攒 1 秒、最多 2000 条，去重以后每个视频只数一遍；启动时和每小时对账；页面点赞后自己加减 1（2026-12-22，M7 第二步，用户说“全部你直接改”） | `internal/video/like_counts.go`（`Recount`：读已提交事务里先锁计数表的行，再用普通 SELECT 数，再写回；`Reconcile` 对账）、`cmd/worker/like_counts.go`、`internal/mq/topology.go`、`Consumer.Queue`；上线顺序是迁移 → worker → API；点赞数晚一两秒，测试里没有 worker 时要自己调 `Reconcile` 或 `Recount`；数字和取舍见 `docs/learning/25_like_counts.md` |
+| 点赞先进队列 | API 把 `LikeOp{UserID, VideoID, Liked, Version}` 发进仲裁队列 `gostream.likes`，RabbitMQ 确认就回复 204；worker 攒一批（最多 500、等 5 毫秒），一个事务写 `video_likes` 和发件箱事件。没连着、1 秒内没确认、被退回，都改为 API 直接写，用的是同一个 `SaveLikes`、同一个 Version。`video_likes` 每行记最后一次操作的时间 `version`（微秒）和结果 `liked`，更旧的和一样的跳过，取消点赞不删行，所以**读点赞的地方都要带 `liked = 1`**（2026-12-22，M7 第三步，用户说“按方案做”） | `internal/video/like_op.go`、`like_repository.go`（`SaveLikes`：读已提交，先锁视频再锁点赞；插入时输给别人就回滚重来，重来先占行）、`like_service.go`（先查视频在不在，最多等 300 毫秒，查不出来照样收）、`internal/mq/sender.go`（连接由后台 `Run` 维护，`Send` 从不自己连；一次超时就换掉整条连接）、`cmd/server/like_queue.go`、`cmd/worker/likes.go`、011 迁移；指标 `gostream_likes_accepted_total{path}`、`gostream_like_queue_connected`；API 不配 `GOSTREAM_AMQP_URL` 时一直直接写，测试多传 nil 队列；上线顺序是迁移 → worker → API；数字和取舍见 `docs/learning/26_like_queue.md` |
 | 数据库连接池 | `database.Pool{MaxOpen, MaxIdle, MaxLifetime, MaxIdleTime}`，`OpenDB(dsn, pool)` 在第一次 Ping 前设好，零值沿用 `database/sql` 默认值；API 和清理命令按 `config.yaml` 的 `database` 一节（50/50/3m/1m，`GOSTREAM_DB_*` 覆盖），worker 固定 10/10/3m/1m；调试端口导出 `go_sql_*{db_name="gostream"}`（M6 第四步的后续） | `internal/database/mysql.go`、`gorm.go`（用户编写）；`internal/config` 的 `DatabaseConfig` 和 `defaultDatabase()`；`cmd/server` 的 `databasePool`、`newAppMetrics(reg, db)`；同一镜像前后对比：32 并发吞吐 2983/3748 → 7290/8521 请求/秒，失败 5%～7% → 0，MySQL 新连接 252617 → 322，同时连着最多 53 → 84；测试调用传 `database.Pool{}`（和原来一样） |
 | 查询参数与细桶 | DSN 加 `interpolateParams=true`：带参数的查询由驱动转义后拼进 SQL，一个命令、等一次回复（原来 Prepare、Execute、Close 三个命令、等两次回复）；耗时直方图 21 个桶（M6 第四步的后续） | `compose.yaml` 的 api 和 worker DSN 用 `COMPOSE_MYSQL_INTERPOLATE_PARAMS` 控制（默认 true，测量时设 false 对比）；CI、`scripts/integration-test.sh`、容器测试的 DSN 也打开；结果走文本协议，`Scan` 都要扫进有类型的变量；同一镜像前后对比：32 并发吞吐 7781/9558 → 11077/12446，每请求 MySQL 时间少 35%～39%；打开以后每秒 200 个时缓存命中比不开缓存慢约 0.1 毫秒（命中路径 2 次 Redis + 2 次 MySQL 往返），32 并发时命中仍多 12%；`internal/observe/metrics.go` 的桶由用户让我直接改 |
 | 故障演练 | 一次性 Compose 项目里依次停掉、卡住 Redis，停掉 RabbitMQ，SIGKILL worker，锁住首页要读的表，开 20 条推送连接再断开；期间持续发请求，检查降级、恢复和数据不丢不重，观察耗时、日志和指标（M6 第五步） | `cmd/faultdrill`（在宿主机上运行，用 `docker compose` 注入故障，经 127.0.0.1 的端口访问 API、调试端口和 MySQL；只接受 `gostream-drill-` 开头的项目）、`scripts/fault-drill.sh`；报告在 `drill-results/`（Git 忽略）；结果和发现见 `docs/learning/15_fault_drills.md`。发现的问题（客户端放弃的请求记成 500 和 ERROR、查询没有超时且取消后仍在 MySQL 里等锁、Redis 卡住时通知提示丢失、Redis 故障没有熔断、RabbitMQ 恢复后最坏多等约 30 秒）第五步只记录；前两项在加固第一步修好（见“超时与客户端取消”一行），没有熔断这一项在加固第二步修好（见“Redis 熔断”一行），提示丢失在加固第二步的后一半修好（见“补发提示”一行），其余还没修 |
@@ -99,7 +100,7 @@ https://github.com/LeoninCS/feedsystem_video_go
 - 媒体公开可读；未发布文件知道地址也能访问。前端隐藏按钮不等于后端授权。
 - 退出会删除服务端会话，已签发的 access token 立刻失效；但 Redis 故障期间中间件只按签名放行，已退出的 token 最多还能用 15 分钟。Redis 故障时退出本身返回 503、不清 Cookie，页面提示稍后再试（2026-12-21 起；之前删不掉只记警告、照样 204，会话留下来，恢复后旧 token 能用、留着的 refresh token 能一直刷新）。
 - 性能数据只有单机 Docker Desktop 上的两次测量：M6 第四步和它的两个后续（连接池参数、`interpolateParams`，都是同一镜像前后对比）的 Feed 首页测量（`docs/learning/14_feed_cache_benchmark.md`），以及 2026-12-15 的热点视频测量（`docs/learning/20_hot_video_benchmark.md`；写和通知的数字主要由这台机器的落盘速度决定，换机器会变）和容量测量（`docs/learning/21_capacity_benchmark.md`；关注流和混合负载的数字取决于 MySQL 的 `time_zone`：第 3 节是 SYSTEM 时的数字，2026-12-16 起 Compose 用 +08:00，见第 4 节），没有生产规模数据；引用数字时带上环境和条件，不要杜撰 QPS、性能提升百分比或上线成绩。
-- 故障行为有 M6 第五步的单机演练（`docs/learning/15_fault_drills.md`，每个演练跑一次）：Redis 停掉或卡住时读请求降级、登录和分片上传返回 503、点赞照常；RabbitMQ 停 60 秒、worker 被 SIGKILL 都不丢不重。演练发现的前两个问题（客户端放弃的请求被记成 500 和 ERROR；查询没有超时，取消后 MySQL 里的查询还在等锁）在加固第一步修好；Redis 故障时没有熔断在加固第二步修好（API 和 worker 的 Redis 客户端都装了熔断器），2026-12-10 复测 6 个演练 62 项检查全部通过；Redis 卡住期间的通知页面收不到提示在加固第二步的后一半修好（worker 记下发不出去的提示，Redis 恢复后补发），2026-12-12 复测 6 个演练 63 项检查全部通过。还没修的：RabbitMQ 恢复后最坏多等约 30 秒；`/readyz` 只 ping MySQL；行锁和慢查询在 MySQL 那边没有超时；熔断按连续失败跳闸，Redis 回来后要到下一次试探成功（几秒）才重新用上；要补发的提示只记在 worker 的内存里，API 订阅提示的连接卡住时不会自己重连。
+- 故障行为有 M6 第五步的单机演练（`docs/learning/15_fault_drills.md`，每个演练跑一次）：Redis 停掉或卡住时读请求降级、登录和分片上传返回 503、点赞照常；RabbitMQ 停 60 秒、worker 被 SIGKILL 都不丢不重。演练发现的前两个问题（客户端放弃的请求被记成 500 和 ERROR；查询没有超时，取消后 MySQL 里的查询还在等锁）在加固第一步修好；Redis 故障时没有熔断在加固第二步修好（API 和 worker 的 Redis 客户端都装了熔断器），2026-12-10 复测 6 个演练 62 项检查全部通过；Redis 卡住期间的通知页面收不到提示在加固第二步的后一半修好（worker 记下发不出去的提示，Redis 恢复后补发），2026-12-12 复测 6 个演练 63 项检查全部通过。点赞先进队列以后（M7 第三步，2026-12-22）多了 RabbitMQ 卡住、MySQL 卡住两个演练，8 个演练 95 项检查全部通过（第 13 节）。还没修的：RabbitMQ 恢复后最坏多等约 30 秒；`/readyz` 只 ping MySQL；行锁和慢查询在 MySQL 那边没有超时；熔断按连续失败跳闸，Redis 回来后要到下一次试探成功（几秒）才重新用上；要补发的提示只记在 worker 的内存里，API 订阅提示的连接卡住时不会自己重连。
 
 ## 5. 当前目录与关键装配
 
@@ -128,7 +129,7 @@ GoStream/
 │   └── httpx/                  # 请求截止时间、请求体限制、媒体、Vue 产物路由
 ├── frontend/                   # 当前 Vue 源码、锁文件和测试
 ├── web/dist/                   # Vite 生成产物，Git 忽略
-├── scripts/                    # 初始 schema、001～010 迁移、环境生成、集成测试、性能测量、故障演练、演示彩排
+├── scripts/                    # 初始 schema、001～011 迁移、环境生成、集成测试、性能测量、故障演练、演示彩排
 ├── docs/learning/              # 学习与验收文档
 ├── compose.yaml
 ├── compose.bench.yaml          # 只给测量脚本：MySQL 健康检查改用 root；feed-benchmark.sh 还多起一个不配 Redis 的 API
@@ -136,7 +137,7 @@ GoStream/
 └── .github/workflows/ci.yml
 ```
 
-`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec，按配置的连接池打开 GORM（`database.OpenGORM(dsn, databasePool(cfg.Database))`）→ `observe.NewRegistry()`（指标仓库）→ `openRedis(cfg.Redis, registry)`（配置了地址才创建客户端，装上 Redis 熔断器 `breaker.RedisHook`，熔断器的三个指标注册在仓库上）→ `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Metrics`、`Recovery`、`Timeout`（`requestTimeout` 10 秒，`longRequest` 跳过长请求）、`BodyLimit`；最后一个参数是 `*appMetrics`，即 `newAppMetrics(registry, sqlDB)` 建的 HTTP 指标和最新流时间线指标，后者传给 `feed.NewService`，同时把连接池的统计 `go_sql_*{db_name="gostream"}` 注册进仓库；测试多传 nil）→ HTTP Server，`GOSTREAM_DEBUG_ADDR` 非空时另开调试端口（`startDebugServer`：先 Listen，失败就退出）→ 捕获 os.Interrupt/syscall.SIGTERM，先关 HTTP 再关调试端口。worker 启动时同样设置 JSON 日志器，没有调试端口。
+`main()` 读取可选 `.env` → `observe.NewJSONLogger`（级别来自 `GOSTREAM_LOG_LEVEL`）并 `slog.SetDefault` → `config.Load("internal/config/config.yaml")` → 创建游标 Codec，按配置的连接池打开 GORM（`database.OpenGORM(dsn, databasePool(cfg.Database))`）→ `observe.NewRegistry()`（指标仓库）→ `openRedis(cfg.Redis, registry)`（配置了地址才创建客户端，装上 Redis 熔断器 `breaker.RedisHook`，熔断器的三个指标注册在仓库上）→ `newLikeQueue(cfg.AMQP, registry)`（配置了 `GOSTREAM_AMQP_URL` 才有，后台连 RabbitMQ；没配置时是无类型的 nil 接口）→ `newRouter` 装配（`gin.New()`，全局中间件依次为 `RequestID`、`AccessLog`、`Metrics`、`Recovery`、`Timeout`（`requestTimeout` 10 秒，`longRequest` 跳过长请求）、`BodyLimit`；最后一个参数是 `*appMetrics`，即 `newAppMetrics(registry, sqlDB)` 建的 HTTP 指标和最新流时间线指标，后者传给 `feed.NewService`，点赞走哪条路的计数传给 `video.NewLikeService`，同时把连接池的统计 `go_sql_*{db_name="gostream"}` 注册进仓库；测试多传 nil）→ HTTP Server，`GOSTREAM_DEBUG_ADDR` 非空时另开调试端口（`startDebugServer`：先 Listen，失败就退出）→ 捕获 os.Interrupt/syscall.SIGTERM，先关 HTTP 再关调试端口，最后关点赞队列的连接。worker 启动时同样设置 JSON 日志器，没有调试端口。
 
 用户、Feed、点赞、评论通过具体 Repository 实现接口注入 Service，再注入 Handler。视频发布等仍有 Handler 使用 DB 的代码。后续按业务演进提取，不要再开启一轮全项目统一分层。
 
@@ -227,7 +228,7 @@ go run ./cmd/server
 
 默认本机页面/API 为 http://127.0.0.1:8080/，实际取决于本机配置。开发热更新在 frontend 执行 npm run dev，访问 5173；默认代理 API 到 19080。本机 API 为 8080 时，执行 dev 前设置 `GOSTREAM_DEV_PROXY=http://127.0.0.1:8080`。
 
-配置非敏感默认项在 internal/config/config.yaml；GOSTREAM_DSN、JWT_SECRET、GOSTREAM_FEED_CURSOR_SECRET 来自环境；HTTP/媒体目录也可由环境覆盖。Redis 可选：YAML `redis.addr` 默认为空，`GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 来自环境，Compose 中 API 使用 `redis:6379`。JWT 与游标签名使用不同密钥。清理命令目前共用完整配置校验，也要求这两项密钥，虽清理本身不用 JWT。日志级别 `GOSTREAM_LOG_LEVEL` 可选（debug/info/warn/error，默认 info，写错启动失败），API 和 worker 都读；Compose 没有传它。调试端口 `GOSTREAM_DEBUG_ADDR` 可选（YAML `debug.addr` 默认空=关闭；本机用 127.0.0.1:6060；端口不能和 HTTP 相同），Compose 里设成 0.0.0.0:6060，只映射到 127.0.0.1:16060（`COMPOSE_API_DEBUG_PORT`，已有的 `.env.compose` 没写时用默认值）。数据库连接池在 YAML `database` 一节（50/50/3m/1m，没写的项用 `defaultDatabase()` 的相同值），`GOSTREAM_DB_MAX_OPEN_CONNS`、`GOSTREAM_DB_MAX_IDLE_CONNS`、`GOSTREAM_DB_CONN_MAX_LIFETIME`、`GOSTREAM_DB_CONN_MAX_IDLE_TIME` 覆盖，写错启动失败；API 和清理命令读它，worker 固定 10/10/3m/1m；Compose 不传这四个变量，`compose.bench.yaml` 透传给测量用的两个 API。DSN 建议带 `interpolateParams=true`（`.env.example` 已带；`compose.yaml` 里由 `COMPOSE_MYSQL_INTERPOLATE_PARAMS` 控制，默认 true），测试 DSN（CI、`scripts/integration-test.sh`）也带。
+配置非敏感默认项在 internal/config/config.yaml；GOSTREAM_DSN、JWT_SECRET、GOSTREAM_FEED_CURSOR_SECRET 来自环境；HTTP/媒体目录也可由环境覆盖。Redis 可选：YAML `redis.addr` 默认为空，`GOSTREAM_REDIS_ADDR`、`GOSTREAM_REDIS_PASSWORD` 来自环境，Compose 中 API 使用 `redis:6379`。RabbitMQ 对 API 也可选：`GOSTREAM_AMQP_URL` 和 worker 是同一个变量，里面有密码，不能写进 YAML，写错启动失败；配了就要同时运行 worker，不然点赞一直留在队列里。JWT 与游标签名使用不同密钥。清理命令目前共用完整配置校验，也要求这两项密钥，虽清理本身不用 JWT。日志级别 `GOSTREAM_LOG_LEVEL` 可选（debug/info/warn/error，默认 info，写错启动失败），API 和 worker 都读；Compose 没有传它。调试端口 `GOSTREAM_DEBUG_ADDR` 可选（YAML `debug.addr` 默认空=关闭；本机用 127.0.0.1:6060；端口不能和 HTTP 相同），Compose 里设成 0.0.0.0:6060，只映射到 127.0.0.1:16060（`COMPOSE_API_DEBUG_PORT`，已有的 `.env.compose` 没写时用默认值）。数据库连接池在 YAML `database` 一节（50/50/3m/1m，没写的项用 `defaultDatabase()` 的相同值），`GOSTREAM_DB_MAX_OPEN_CONNS`、`GOSTREAM_DB_MAX_IDLE_CONNS`、`GOSTREAM_DB_CONN_MAX_LIFETIME`、`GOSTREAM_DB_CONN_MAX_IDLE_TIME` 覆盖，写错启动失败；API 和清理命令读它，worker 固定 10/10/3m/1m；Compose 不传这四个变量，`compose.bench.yaml` 透传给测量用的两个 API。DSN 建议带 `interpolateParams=true`（`.env.example` 已带；`compose.yaml` 里由 `COMPOSE_MYSQL_INTERPOLATE_PARAMS` 控制，默认 true），测试 DSN（CI、`scripts/integration-test.sh`）也带。
 
 ## 9. 已验证结果及复现
 
@@ -299,6 +300,8 @@ Feed 首页缓存测量（M6 第四步）：先构建 `gostream-api:dev`，再�
 通知批量写（2026-12-22，M7 第一步）：Windows 全量 601 个通过、4 个跳过；Linux 模拟 CI（-race）603 个通过、2 个跳过、没有数据竞争；20 处变异全被抓住；10 万个赞的回放里通知 17.1 秒写完（改前约 20 分钟），混合负载每秒 12000 个请求时没写成的通知 276 条（改前 71631 条）；故障演练 63 项全部通过。测量和演练只换了 worker 的二进制，镜像没有重建，gostream-dev 没动。没有迁移，没有改 Compose。
 
 点赞计数表（2026-12-22，M7 第二步）：Windows 全量 613 个通过、4 个跳过；Linux 模拟 CI（-race）615 个通过、2 个跳过、没有数据竞争；前端单元测试 80 个、e2e 16 个通过；整套 Compose 加真实浏览器的验收通过；33 处变异全被抓住；故障演练 65 项全部通过。热门视频 10 万个赞时，32 个并发刷首页每秒成功从 621 到 11553；普通流量下没有变快，也看不出明确的变慢。有 010 迁移，没有改 Compose；gostream-dev 还没迁移、没换镜像，`gostream-api:dev` 这个标签没动。
+
+点赞先进队列（2026-12-22，M7 第三步）：Windows 全量 645 个通过、4 个跳过；Linux 模拟 CI（-race）647 个通过、2 个跳过、没有数据竞争；整套 Compose 加真实浏览器的验收通过；59 处变异全被抓住；8 个故障演练 95 项检查全部通过。同一个视频每秒收下的赞从约 1900 个到约 14500 个；一分钟 10 万个赞时首页 p99 从 214～814 毫秒到 3 毫秒；每秒 1667 个赞时 MySQL 卡住 5 秒，点赞从失败 22 个变成一个不受影响。有 011 迁移，`compose.yaml` 给 api 加了 `GOSTREAM_AMQP_URL`；gostream-dev 还没迁移、没换镜像，`gostream-api:dev` 这个标签没动。压测和演练怎么跑见 `docs/learning/26_like_queue.md` 第 13 节。
 
 容量测量（2026-12-15）和 MySQL 时区（2026-12-16）合并后：Windows 全量 556 个通过、4 个跳过，Linux 模拟 CI（-race）558 个通过、2 个跳过、没有数据竞争，75 处变异全部被抓住（7 处第一次的写法没编译过，改写后重跑），隔离 Compose 真实浏览器验收通过（新增：MySQL 的全局和会话时区都是 +08:00；默认值临时改回 SYSTEM 时这一项失败）；镜像不变（e6f292cf7137）；gostream-dev 只重建了 mysql 容器（`docker compose --env-file .env.compose up -d --wait mysql`，数据卷保留），前后 8 张表的行数、视频和通知的时间、`GET /feed` 的 JSON 都一样。
 
@@ -388,12 +391,14 @@ M4 第五步（2026-11-14）：SSE 实时提醒已完成，M4 完成。`GET /not
 | M5 | 已完成：第一步 Redis 上传会话（创建、查询进度）、第二步上传分片与取消、第三步合并与前端 spark-md5 分片上传（续传、取消）、第四步遗留分片清理（清理命令按 Redis 里的会话删除分片目录） |
 | M6 | 六步都已完成：第一步测试分层与 CI、第二步请求 ID 与结构化日志、第三步指标与 pprof、第四步 Feed 首页缓存测量和它的两个后续（连接池参数；`interpolateParams` 和直方图细桶，都有前后对比）、第五步故障演练（发现的问题还没修）、第六步交付材料（README 首页、架构说明、演示流程和自动彩排、项目经历）已完成 |
 | 加固 | 第一步已完成：请求截止时间、客户端断开记 499、MySQL 会话 `lock_wait_timeout=5`，锁表演练前后对比。第二步已完成：Redis 熔断（go-redis 的 Hook）和补发提示（worker 记下发不出去的提示，Redis 恢复后补发），都有 Redis 演练前后对比。后面做不做、先做哪个由用户决定：RabbitMQ 重试的退避上限、API 订阅提示的连接卡住时主动重连 |
-| 热点 | 已完成测量（2026-12-15，`docs/learning/20_hot_video_benchmark.md`）：点赞数读时现数在热点下线性变慢，写的上限约每秒 2250 个赞，一个 worker 每秒约 83 条通知。通知批量写已做（M7 第一步），点赞数已改成计数表（M7 第二步）。还没改：同一个视频的赞合并成一条通知；改完用 `scripts/hot-benchmark.sh` 前后对比（`HOT_WORKER=1` 让 worker 在回放时同时跑） |
-| M7 高流量改造 | 进行中（2026-12-22 开始，计划见 `docs/learning/00_project_roadmap.md` 的 M7）：第一步通知批量写、第二步点赞计数表已完成（第二步的 010 迁移和新镜像还没用到 gostream-dev 上）；第三步点赞先进队列（会改变下面“保留同步 MySQL 成功语义”的约定，做之前先和用户确认）；第四步关注流推拉结合；第五步多个 API 实例。每一步开始前等用户点头 |
+| 热点 | 已完成测量（2026-12-15，`docs/learning/20_hot_video_benchmark.md`）：点赞数读时现数在热点下线性变慢，写的上限约每秒 2250 个赞，一个 worker 每秒约 83 条通知。通知批量写已做（M7 第一步），点赞数已改成计数表（M7 第二步），点赞已改成先进队列（M7 第三步）。还没改：同一个视频的赞合并成一条通知；改完用 `scripts/hot-benchmark.sh` 前后对比（`HOT_WORKER=1` 让 worker 在回放时同时跑） |
+| M7 高流量改造 | 进行中（2026-12-22 开始，计划见 `docs/learning/00_project_roadmap.md` 的 M7）：第一步通知批量写、第二步点赞计数表、第三步点赞先进队列已完成（010、011 迁移和新镜像还没用到 gostream-dev 上，执行前要用户同意）；第四步关注流推拉结合；第五步多个 API 实例。每一步开始前等用户点头；用户要求全部做完以后再详细讲解实现 |
 | 时间线 | 已完成（2026-12-16，模拟面试发现，`docs/learning/23_timeline_incremental_updates.md`）：发布、删除时 Lua 脚本增量更新，重建竞态用 recent/removed 名单在写回时合并；三遍按多数算，首页满足 p99 ≤ 100 毫秒的读，每秒发布 50、200 个时旧做法 12000/s、新做法 16000/s 以上，每秒发布 800 个时都是 8000/s（MySQL 写入占满连接池），发布到每秒 2000 个都撑不住。还没做：读写分开的连接池、作者名和点赞数缓存、发布削峰；提交由用户决定（`scripts/churn-benchmark.sh` 要 `--chmod=+x`） |
 | 容量 | 已完成测量（2026-12-15，`docs/learning/21_capacity_benchmark.md`）：p99 ≤ 100 毫秒时首页约 14000/s、详情超过 20000/s、点赞 1500/s（上限约 2300/s）、关注流 250～500/s，混合负载（只看读）约 3000/s；关注流被 MySQL `time_zone=SYSTEM` 拖垮，换成 '+08:00' 后关注流 3000/s、混合负载（只看读）10000/s；2026-12-16 已把 Compose 里 MySQL 的时区改成 +08:00（不能用 +00:00）。通知批量写已做（M7 第一步）。还没改：关注流的写法（索引内排序的写法吞吐是现在的 2.3 倍，长远是时间线，M7 第四步）；改完用 `scripts/capacity-benchmark.sh` 前后对比 |
 
 已确定的异步方向：第一阶段保留点赞/评论的同步 MySQL 成功语义；事务中写待投递事件，再异步通知。不要为了“使用 MQ”直接把核心写入改成未知结果的异步落库。
+
+2026-12-22 用户看过方案、实测数字和代价以后同意改掉其中关于点赞的部分（M7 第三步）：点赞存进 RabbitMQ 的仲裁队列、收到确认就算成功，由 worker 写进 MySQL；RabbitMQ 用不了时仍然直接写。结果不是“未知”的：没有确认就不回复成功，每次操作带时间，乱序和重复都不会写错。评论没有改，仍然同步写 MySQL。
 
 ## 13. 给 Claude 的开场执行清单
 

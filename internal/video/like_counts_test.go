@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
 	"gostream/internal/database"
 	"gostream/internal/outbox"
 	"gostream/internal/testutil/mysqltest"
@@ -59,7 +60,7 @@ func (r *countRows) Next(dest []driver.Value) error {
 func TestLikeCountsRecount(t *testing.T) {
 	const (
 		lockSQL  = "INSERT INTO video_stats (video_id, like_count) SELECT id, 0 FROM videos WHERE id IN (?,?) ORDER BY id ON DUPLICATE KEY UPDATE like_count = video_stats.like_count"
-		countSQL = "SELECT s.video_id, (SELECT COUNT(*) FROM video_likes l WHERE l.video_id = s.video_id) AS like_count FROM video_stats s WHERE s.video_id IN (?,?) ORDER BY s.video_id"
+		countSQL = "SELECT s.video_id, (SELECT COUNT(*) FROM video_likes l WHERE l.video_id = s.video_id AND l.liked = 1) AS like_count FROM video_stats s WHERE s.video_id IN (?,?) ORDER BY s.video_id"
 		writeSQL = "INSERT INTO `video_stats` (`video_id`,`like_count`) VALUES (?,?),(?,?) ON DUPLICATE KEY UPDATE `like_count`=VALUES(`like_count`)"
 	)
 	failure := errors.New("database unavailable")
@@ -120,7 +121,7 @@ type likeCountFixture struct {
 	t      *testing.T
 	ctx    context.Context
 	pool   *sql.DB
-	likes  *SQLLikeRepository
+	likes  *LikeService // without a queue: a like is in MySQL when it returns
 	counts *LikeCounts
 }
 
@@ -130,7 +131,7 @@ func newLikeCountFixture(t *testing.T, fans, videos int) likeCountFixture {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	db := database.WrapSQL(pool)
-	f := likeCountFixture{t: t, ctx: ctx, pool: pool, likes: &SQLLikeRepository{DB: db}, counts: &LikeCounts{DB: db}}
+	f := likeCountFixture{t: t, ctx: ctx, pool: pool, likes: newDirectLikes(db), counts: &LikeCounts{DB: db}}
 	f.exec("INSERT INTO users (id, username, password_hash) VALUES (1000, 'count_author', 'x')")
 	for i := 1; i <= fans; i++ {
 		f.exec("INSERT INTO users (id, username, password_hash) VALUES (?, ?, 'x')", i, fmt.Sprintf("count_fan_%d", i))
@@ -139,6 +140,11 @@ func newLikeCountFixture(t *testing.T, fans, videos int) likeCountFixture {
 		f.exec("INSERT INTO videos (id, author_id, title, play_url, cover_url) VALUES (?, 1000, 'counted', '/media/videos/c.mp4', '/cover.svg')", i)
 	}
 	return f
+}
+
+// newDirectLikes is the like service as the API has it without RabbitMQ.
+func newDirectLikes(db *gorm.DB) *LikeService {
+	return NewLikeService(&SQLLikeRepository{DB: db}, NewVideoService(&GORMVideoRepository{DB: db}, nil), nil, nil)
 }
 
 func (f likeCountFixture) exec(query string, args ...any) {

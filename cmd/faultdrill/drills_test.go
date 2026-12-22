@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gostream/internal/mq"
 )
 
 func TestSlowRequests(t *testing.T) {
@@ -148,23 +151,34 @@ func TestFormatPointsTakesOnePerStep(t *testing.T) {
 }
 
 func TestQueues(t *testing.T) {
-	empty := map[string]queueDepth{"gostream.notifications": {}, "gostream.like-counts": {}, "gostream.notifications.dead": {}, "other": {ready: 5}}
-	if !queuesEmpty(empty) {
+	names := []string{mq.LikesQueue, mq.NotificationsQueue, mq.LikeCountsQueue, mq.DeadLetterQueue}
+	if !slices.Equal(workerQueues, names) {
+		t.Fatalf("the drills watch %v, the worker uses %v", workerQueues, names)
+	}
+	// with returns empty queues, except that one of them has the given depth.
+	with := func(name string, depth queueDepth) map[string]queueDepth {
+		depths := map[string]queueDepth{"other": {ready: 5}}
+		for _, n := range names {
+			depths[n] = queueDepth{}
+		}
+		if name != "" {
+			depths[name] = depth
+		}
+		return depths
+	}
+	if !queuesEmpty(with("", queueDepth{})) {
 		t.Error("empty queues are not empty")
 	}
-	for name, depths := range map[string]map[string]queueDepth{
-		"waiting":   {"gostream.notifications": {ready: 1}, "gostream.like-counts": {}, "gostream.notifications.dead": {}},
-		"unacked":   {"gostream.notifications": {unacked: 1}, "gostream.like-counts": {}, "gostream.notifications.dead": {}},
-		"uncounted": {"gostream.notifications": {}, "gostream.like-counts": {ready: 1}, "gostream.notifications.dead": {}},
-		"dead":      {"gostream.notifications": {}, "gostream.like-counts": {}, "gostream.notifications.dead": {ready: 1}},
-		"no queues": {},
-	} {
-		if queuesEmpty(depths) {
-			t.Errorf("%s: counted as empty", name)
+	if queuesEmpty(map[string]queueDepth{}) {
+		t.Error("queues that do not exist: counted as empty")
+	}
+	for _, name := range names {
+		if queuesEmpty(with(name, queueDepth{ready: 1})) || queuesEmpty(with(name, queueDepth{unacked: 1})) {
+			t.Errorf("a message in %s: counted as empty", name)
 		}
 	}
 	if got := formatQueues(map[string]queueDepth{"gostream.notifications": {ready: 2, unacked: 3}}, nil); got !=
-		"gostream.notifications 待消费 2、未确认 3；gostream.like-counts 不存在；gostream.notifications.dead 不存在" {
+		"gostream.likes 不存在；gostream.notifications 待消费 2、未确认 3；gostream.like-counts 不存在；gostream.notifications.dead 不存在" {
 		t.Errorf("formatQueues = %q", got)
 	}
 	if got := formatQueues(nil, errors.New("rabbitmqctl failed")); !strings.Contains(got, "rabbitmqctl failed") {
@@ -196,6 +210,18 @@ func TestStates(t *testing.T) {
 	}
 	if got := miscountedState(eventCounts{}, errors.New("no answer")); !strings.Contains(got, "no answer") {
 		t.Errorf("miscountedState with an error = %q", got)
+	}
+	if got := storedState(eventCounts{stored: 70}, 71, nil); got != "到这时一共收下 71 个，MySQL 里有 70 个" {
+		t.Errorf("storedState = %q", got)
+	}
+	if got := storedState(eventCounts{}, 1, errors.New("no answer")); !strings.Contains(got, "no answer") {
+		t.Errorf("storedState with an error = %q", got)
+	}
+	if got := reconnectState(at(4.5), at(1), nil); got != "RabbitMQ 回来后 3.5 秒 API 连上" {
+		t.Errorf("reconnectState = %q", got)
+	}
+	if got := reconnectState(time.Time{}, at(1), errors.New("not within 15s")); !strings.Contains(got, "not within 15s") {
+		t.Errorf("reconnectState with an error = %q", got)
 	}
 	if got := workerState(serviceState{State: "exited", ExitCode: 137}, nil); got != "杀掉 3 秒后：exited，退出码 137" {
 		t.Errorf("workerState = %q", got)

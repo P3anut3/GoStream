@@ -91,12 +91,12 @@ Handler 不决定客户端传入的 author_id 是否可信，当前用户身份�
 业务目标：用户对公开作品互动，作者/本人权限边界清楚。
 
 - 现有点赞接口：PUT /videos/:id/like、DELETE /videos/:id/like、GET /videos/:id/like。
-- 数据：video_likes；(user_id,video_id) 唯一；重复点赞/取消幂等。
+- 数据：video_likes；(user_id,video_id) 唯一；重复点赞/取消幂等。2026-12-22 起（M7 第三步）：点赞先存进 RabbitMQ 就回复，worker 批量写库，用不了时 API 直接写；每一行记最后一次操作的时间（version）和结果（liked），更旧的和重复的操作跳过，取消点赞不删行。见 [26 号文档](26_like_queue.md)。
 - 现有评论接口：POST/GET /videos/:id/comments、DELETE /comments/:id。
 - 数据：video_comments；同一用户可发多条评论，不对 (user_id,video_id) 加唯一约束。
 - 评论校验去掉首尾空白、1～500 Unicode 字符；只允许删除本人评论。
 - 当前同步 MySQL 写入是成功依据；重复请求、唯一键错误与真实数据库错误要区分。
-- 事件（M4 第一步已实现）：新增点赞、评论与 like.created / comment.created 事件在同一个事务里写入 outbox_events；重复点赞回滚、不产生事件；给自己的视频点赞或评论不产生事件；取消点赞、删除评论不产生事件，也不撤回已写的事件。
+- 事件（M4 第一步已实现）：新增点赞、评论与 like.created / comment.created 事件在同一个事务里写入 outbox_events；重复点赞回滚、不产生事件；给自己的视频点赞或评论不产生事件；取消点赞、删除评论不产生事件，也不撤回已写的事件。（M7 第二步起，给自己的视频点赞、取消点赞写 like.changed，只用来重新数点赞数，不通知任何人。）
 - 评论重复发送是否防重需要单独产品约定，不能把重复内容一律当成重复请求。
 - 验收：两个用户点赞数一致、个人状态不同；重复点赞不增加记录；删除他人评论失败；不存在视频不能新增互动。
 

@@ -17,7 +17,7 @@ import (
 
 const (
 	fanCount   = 5  // fans like the author's videos; the author gets the notifications
-	videoCount = 60 // the author's videos: 5 fans × 60 videos = 300 likes, more than all drills use
+	videoCount = 80 // the author's videos: 5 fans × 80 videos = 400 likes, more than all drills use
 	// maxInFlight bounds the background requests in flight. At the drills' rates and a 5-second
 	// timeout they stay far below it; requests over it are not sent and counted as dropped.
 	maxInFlight = 500
@@ -48,7 +48,9 @@ type durations struct {
 	after      time.Duration // background requests after a service is back
 	redisDown  time.Duration // Redis stopped or paused
 	rabbitDown time.Duration // RabbitMQ stopped
+	rabbitHang time.Duration // RabbitMQ paused
 	workerDown time.Duration // from killing the worker to starting it
+	mysqlDown  time.Duration // MySQL paused
 	lockHold   time.Duration // tables locked
 	// lockRequests is the first part of the lock, in which clients give up on requests. It ends more
 	// than lockWaitTimeout before the unlock, so that MySQL's giving up shows before the unlock.
@@ -57,9 +59,11 @@ type durations struct {
 
 var (
 	normalDurations = durations{before: 10 * time.Second, after: 20 * time.Second, redisDown: 30 * time.Second,
-		rabbitDown: 60 * time.Second, workerDown: 10 * time.Second, lockHold: 15 * time.Second, lockRequests: 8 * time.Second}
+		rabbitDown: 60 * time.Second, rabbitHang: 20 * time.Second, workerDown: 10 * time.Second, mysqlDown: 10 * time.Second,
+		lockHold: 15 * time.Second, lockRequests: 8 * time.Second}
 	quickDurations = durations{before: 3 * time.Second, after: 8 * time.Second, redisDown: 10 * time.Second,
-		rabbitDown: 15 * time.Second, workerDown: 5 * time.Second, lockHold: 10 * time.Second, lockRequests: 3 * time.Second}
+		rabbitDown: 15 * time.Second, rabbitHang: 8 * time.Second, workerDown: 5 * time.Second, mysqlDown: 5 * time.Second,
+		lockHold: 10 * time.Second, lockRequests: 3 * time.Second}
 )
 
 // account is a user the drills registered. Its token changes when it signs in again, possibly while
@@ -97,6 +101,7 @@ type drillEnv struct {
 	skew   time.Duration // how far Docker's clock is ahead of this machine's
 	logins []time.Time   // recent logins, to stay under the API's limit
 	next   atomic.Uint64 // which video the next detail request reads
+	liked  atomic.Int64  // likes that the API accepted in all drills so far
 }
 
 func (e *drillEnv) accounts() []*account {
@@ -312,7 +317,11 @@ func (e *drillEnv) like() (int, error) {
 	if !ok {
 		return 0, errNoPairs
 	}
-	return e.api.do(context.Background(), call{method: http.MethodPut, path: fmt.Sprintf("/videos/%d/like", video), token: fan.bearer()})
+	status, err := e.api.do(context.Background(), call{method: http.MethodPut, path: fmt.Sprintf("/videos/%d/like", video), token: fan.bearer()})
+	if err == nil && status == http.StatusNoContent {
+		e.liked.Add(1)
+	}
+	return status, err
 }
 
 // startUpload starts a chunked upload of a 1 MiB file; the session lives in Redis.

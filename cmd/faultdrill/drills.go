@@ -156,11 +156,21 @@ const (
 		"这一项还要看：卡住期间产生的通知，作者的页面能不能及时知道。API 订阅提示的连接一直没断，解冻后不会重新订阅、也就不会提醒所有推送连接；" +
 		"worker 把卡住期间发不出去的提示记下来，每秒补发一轮，熔断的冷却时间一到，补发就是试探，所以预期解冻后几秒内（最多约一个冷却期加一秒）作者的推送连接收到提示。"
 	rabbitIntro = "粉丝每秒点赞一次，`docker compose stop rabbitmq`，停一段时间再启动。" +
-		"点赞只写 MySQL：点赞和发件箱事件在同一个事务里，不碰 RabbitMQ。" +
-		"预期：点赞照常 204，事件留在发件箱；RabbitMQ 回来后 worker 把积压发完，作者的每个点赞事件正好一条通知，点赞数也追上来。" +
-		"worker 的发送和消费各自从 1 秒开始翻倍重试，最长隔 30 秒，所以 RabbitMQ 回来后可能还要等最多约 30 秒。"
+		"平时点赞先存进 RabbitMQ 就回复；连不上时，API 改为自己直接写 MySQL，点赞和发件箱事件在同一个事务里。" +
+		"预期：点赞照常 204，走的是直接写库，事件留在发件箱；RabbitMQ 回来后点赞又走队列，worker 把积压发完，" +
+		"收下的赞一个不少，作者的每个点赞事件正好一条通知，点赞数也追上来。" +
+		"API 最长每 5 秒重连一次；worker 的发送和消费各自从 1 秒开始翻倍重试，最长隔 30 秒（写点赞的隔 5 秒），所以 RabbitMQ 回来后可能还要等最多约 30 秒。"
+	rabbitPauseIntro = "粉丝每秒点赞 3 次，`docker compose pause rabbitmq`：进程被冻结，连接还在，但不会有任何应答，相当于 RabbitMQ 卡住。" +
+		"API 发出去的赞等不到确认，不知道存没存下。预期：最先的几个赞等满 1 秒，然后改为直接写 MySQL；这条连接不再用，之后的赞不用再等，都很快。" +
+		"等满的那几个，队列里可能也存了一份，解冻后 worker 会再写一遍：两份的操作时间一样，第二遍会跳过，所以赞和通知都不会多。" +
+		"RabbitMQ 解冻后，API 几秒内自己重新连上，点赞又先存进队列。"
 	workerIntro = "粉丝每秒点赞 3 次，`docker compose kill --signal SIGKILL worker`（不给它收尾的机会，相当于进程崩溃或被 OOM 杀掉），过一会儿再启动。" +
-		"预期：没确认的消息回到队列，没标记已发送的事件留在发件箱，worker 重启后重新处理；同一事件投递两次会撞上通知表的唯一键，所以作者的每个点赞事件正好一条通知。"
+		"预期：点赞照常 204，存在 RabbitMQ 里等着，没有人写进 MySQL；没确认的消息回到队列，没标记已发送的事件留在发件箱，worker 重启后重新处理。" +
+		"同一个赞写两遍，第二遍会跳过；同一事件投递两次，会撞上通知表的唯一键。所以收下的赞一个不少，作者的每个点赞事件正好一条通知。"
+	mysqlPauseIntro = "粉丝每秒点赞 3 次，`docker compose pause mysql`：进程被冻结，连接还在，但不会有任何应答，相当于磁盘卡住或者机器过载。" +
+		"预期：点赞不等 MySQL，照常很快返回 204，先存在 RabbitMQ 里；查视频在不在先读缓存，缓存里没有时最多等 300 毫秒就不等了。" +
+		"解冻以后，worker 把存着的赞写进 MySQL，收下的一个不少，作者的每个点赞事件正好一条通知。" +
+		"同时跑着的首页、详情要查 MySQL 的会跟着卡住，这里只看解冻以后它们恢复。"
 	lockIntro = "用 root 的一个连接执行 `LOCK TABLES videos WRITE, users WRITE, video_likes WRITE` 并保持一段时间，相当于长事务或 DDL 把表锁住：MySQL 活着、能连上，但读这些表的查询要等锁。" +
 		"开头一段时间里每 250 毫秒发一个游客首页请求，客户端 300 毫秒就放弃（像用户等不及关掉页面）；另发一个愿意等 30 秒的请求，再看就绪检查。这一项不跑背景请求。" +
 		"预期：放弃的请求记成 499、WARN，不算服务器出错；API 的 MySQL 会话设了 lock_wait_timeout=5，每个查询最多等 5 秒就放弃（错误 1205），" +
@@ -431,6 +441,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 		return u.abort(err)
 	}
 
+	s1 := e.metrics.scrape(ctx)
 	r.origin = time.Now()
 	r.phases = append(r.phases, phase{name: "故障中", start: r.origin})
 	took, err := e.compose.timed(ctx, "stop", "rabbitmq")
@@ -453,6 +464,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 		return u.abort(err)
 	}
 	stopLikes()
+	s2 := e.metrics.scrape(ctx)
 
 	restart := time.Now()
 	r.phases = append(r.phases, phase{name: "恢复中", start: restart})
@@ -482,12 +494,25 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	}
 	r.event(back, "RabbitMQ 的端口可以连接（rabbitmq-diagnostics check_port_connectivity）")
 	r.phases = append(r.phases, phase{name: "恢复后", start: back})
+	// The API connects again by itself. From then on likes go into RabbitMQ, which one more like shows.
+	connected, connectErr := waitFor(ctx, likeQueueTimeout, 200*time.Millisecond, func(ctx context.Context) bool {
+		return e.metrics.scrape(ctx).value(metricLikeQueue) == 1
+	})
+	s3 := e.metrics.scrape(ctx)
+	at := time.Now()
+	last := u.p.once(kindLike, e.like)
+	s4 := e.metrics.scrape(ctx)
+	if connectErr == nil {
+		r.event(connected, "API 重新连上 RabbitMQ")
+	}
+	r.event(at, "再点一次赞：%s（%s）", last, likePathsState(s3, s4))
 	d := <-drainDone
 	relayed, drained, drainErr := d.relayed, d.drained, d.err
 	points := backlog.finish()
 	if drainErr == nil {
 		r.event(relayed, "发件箱清空")
 		r.event(drained, "每个点赞事件都有了通知")
+		_, _, drainErr = e.waitDrained(ctx) // the last like as well
 	}
 	if err := sleep(ctx, 3*time.Second); err != nil {
 		return u.abort(err)
@@ -498,16 +523,22 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	queues, queueErr := e.settledQueues(ctx)
 
 	for _, kind := range background {
-		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（RabbitMQ 不在请求的路径上）")
+		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（不经过 RabbitMQ）")
 	}
 	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）")
+	_, direct := likePaths(s1, s2)
+	r.expect(direct > 0, "故障中点赞改为直接写 MySQL", likePathsState(s1, s2))
+	queuedAgain, _ := likePaths(s3, s4)
+	r.expect(connectErr == nil && queuedAgain == 1, "RabbitMQ 回来后 "+formatSeconds(likeQueueTimeout)+"内，点赞又先存进 RabbitMQ",
+		reconnectState(connected, back, connectErr)+"；"+likePathsState(s3, s4))
 	top, ok := peak(points)
 	r.expect(ok && top.value > 0, "故障中事件留在发件箱里（积压）", fmt.Sprintf("最多 %d 条", top.value))
 	r.expect(drainErr == nil, "开始启动 RabbitMQ 以后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, restart, drainErr))
+	e.expectStored(&r, after, countErr)
 	r.expect(countErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, countErr))
 	r.expect(countErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, countErr))
-	r.expect(queueErr == nil && queuesEmpty(queues), "通知队列、计数队列和死信队列都是空的", formatQueues(queues, queueErr))
+	r.expect(queueErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queueErr))
 	first := u.stream.firstEventAfter(restart)
 	r.expect(!first.IsZero(), "恢复以后作者的推送连接收到提示", eventDelay(first, restart)+"（从开始启动算）")
 
@@ -526,12 +557,135 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	return r
 }
 
-// waitDrained waits until the outbox is empty (relayed) and every like event has its notification and is
-// counted (drained).
+// rabbitPause freezes RabbitMQ while the fans keep liking: likes that were sent are never confirmed, and the
+// API cannot know whether RabbitMQ has them.
+func (e *drillEnv) rabbitPause(ctx context.Context) drillResult {
+	down := e.d.rabbitHang
+	r := drillResult{name: "rabbitmq-pause", title: "RabbitMQ 卡住 " + formatSeconds(down) + "（暂停进程）", intro: rabbitPauseIntro}
+	u, err := e.begin(ctx, &r, false)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	defer u.close()
+	const perSecond = 3
+	stopLikes := u.startLikes(e, time.Second/perSecond)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞 %d 次", perSecond)
+	if err := sleep(ctx, e.d.before); err != nil {
+		return u.abort(err)
+	}
+
+	s1 := e.metrics.scrape(ctx)
+	r.origin = time.Now()
+	r.phases = append(r.phases, phase{name: "故障中", start: r.origin})
+	took, err := e.compose.timed(ctx, "pause", "rabbitmq")
+	r.event(r.origin, "docker compose pause rabbitmq（用时 %s）", formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	thawed := false
+	defer func() {
+		if !thawed {
+			_, _ = e.compose.run(context.Background(), "unpause", "rabbitmq")
+		}
+	}()
+	if err := sleepUntil(ctx, r.origin.Add(down)); err != nil {
+		return u.abort(err)
+	}
+	stopLikes()
+	s2 := e.metrics.scrape(ctx)
+	thaw := time.Now()
+	r.phases = append(r.phases, phase{name: "恢复后", start: thaw})
+	took, err = e.compose.timed(ctx, "unpause", "rabbitmq")
+	r.event(thaw, "停止点赞；docker compose unpause rabbitmq（用时 %s）", formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	thawed = true
+	connected, connectErr := waitFor(ctx, likeQueueTimeout, 200*time.Millisecond, func(ctx context.Context) bool {
+		return e.metrics.scrape(ctx).value(metricLikeQueue) == 1
+	})
+	s3 := e.metrics.scrape(ctx)
+	if connectErr == nil {
+		r.event(connected, "API 重新连上 RabbitMQ")
+	}
+	at := time.Now()
+	last := u.p.once(kindLike, e.like)
+	s4 := e.metrics.scrape(ctx)
+	r.event(at, "再点一次赞：%s（%s）", last, likePathsState(s3, s4))
+	relayed, drained, drainErr := e.waitDrained(ctx)
+	if drainErr == nil {
+		r.event(relayed, "发件箱清空")
+		r.event(drained, "每个点赞事件都有了通知")
+	}
+	if err := sleep(ctx, 3*time.Second); err != nil {
+		return u.abort(err)
+	}
+	u.finish()
+	r.event(r.end, "停止背景请求")
+	queues, queueErr := e.settledQueues(ctx) // first the queues: a second copy of a like may still be in one
+	after, countErr := e.store.counts(ctx, e.author.id)
+
+	for _, kind := range background {
+		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（不经过 RabbitMQ）")
+	}
+	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）")
+	likes := between(r.samples, kindLike, r.origin, thaw)
+	slow := 0
+	for _, s := range likes {
+		if s.latency >= slowLike {
+			slow++
+		}
+	}
+	sorted := latencies(likes)
+	// The likes of one second wait for their confirmations; the first of them that has waited a second ends it.
+	r.expect(slow <= perSecond+2 && percentile(sorted, 1) < 2*fastLike, "只有最先的几个赞等满 1 秒，之后的都不用等",
+		fmt.Sprintf("故障中 %d 个赞，%d 个超过 %s；中位数 %s，最长 %s", len(likes), slow, formatLatency(slowLike),
+			formatLatency(percentile(sorted, 0.5)), formatLatency(percentile(sorted, 1))))
+	_, direct := likePaths(s1, s2)
+	r.expect(direct > 0, "故障中点赞改为直接写 MySQL", likePathsState(s1, s2))
+	queuedAgain, _ := likePaths(s3, s4)
+	r.expect(connectErr == nil && queuedAgain == 1, "RabbitMQ 解冻后 "+formatSeconds(likeQueueTimeout)+"内，点赞又先存进 RabbitMQ",
+		reconnectState(connected, thaw, connectErr)+"；"+likePathsState(s3, s4))
+	r.expect(drainErr == nil, "解冻后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, thaw, drainErr))
+	e.expectStored(&r, after, countErr)
+	r.expect(countErr == nil && after.missing == 0 && after.notifications == after.likes && int64(after.likes) == e.liked.Load(),
+		"每个收下的赞正好一个事件、一条通知（写了两遍的也不多）", countsState(after, countErr))
+	r.expect(countErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, countErr))
+	r.expect(queueErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queueErr))
+	e.addLogs(ctx, &r, true)
+	return r
+}
+
+// slowLike is the latency from which a like counts as one that waited for a confirmation in vain: the API
+// waits for a second.
+const slowLike = 900 * time.Millisecond
+
+// likeQueueTimeout is how long a drill waits for the API to connect to RabbitMQ again: it tries every 5
+// seconds at the longest.
+const likeQueueTimeout = 15 * time.Second
+
+func reconnectState(connected, back time.Time, err error) string {
+	if err != nil {
+		return "没有等到 API 连上：" + err.Error()
+	}
+	return fmt.Sprintf("RabbitMQ 回来后 %s API 连上", formatSeconds(max(connected.Sub(back), 0)))
+}
+
+// waitStored waits until every like that the API accepted is in MySQL.
+func (e *drillEnv) waitStored(ctx context.Context) (time.Time, error) {
+	return waitFor(ctx, drainTimeout, 50*time.Millisecond, func(ctx context.Context) bool {
+		c, err := e.store.counts(ctx, e.author.id)
+		return err == nil && int64(c.stored) >= e.liked.Load()
+	})
+}
+
+// waitDrained waits until every accepted like is in MySQL, the outbox is empty (relayed) and every like
+// event has its notification and is counted (drained).
 func (e *drillEnv) waitDrained(ctx context.Context) (relayed, drained time.Time, err error) {
 	drained, err = waitFor(ctx, drainTimeout, 500*time.Millisecond, func(ctx context.Context) bool {
 		c, err := e.store.counts(ctx, e.author.id)
-		if err != nil {
+		if err != nil || int64(c.stored) < e.liked.Load() {
 			return false
 		}
 		if c.pending == 0 && relayed.IsZero() {
@@ -540,6 +694,19 @@ func (e *drillEnv) waitDrained(ctx context.Context) (relayed, drained time.Time,
 		return c.pending == 0 && c.missing == 0 && c.miscounted == 0
 	})
 	return relayed, drained, err
+}
+
+// expectStored checks that the likes in MySQL are exactly the ones that the API accepted.
+func (e *drillEnv) expectStored(r *drillResult, c eventCounts, err error) {
+	accepted := e.liked.Load()
+	r.expect(err == nil && int64(c.stored) == accepted, "收下的赞都在 MySQL 里，一个不少", storedState(c, accepted, err))
+}
+
+func storedState(c eventCounts, accepted int64, err error) string {
+	if err != nil {
+		return "没读到：" + err.Error()
+	}
+	return fmt.Sprintf("到这时一共收下 %d 个，MySQL 里有 %d 个", accepted, c.stored)
 }
 
 func drainState(relayed, drained, back time.Time, err error) string {
@@ -563,8 +730,8 @@ func miscountedState(c eventCounts, err error) string {
 	return fmt.Sprintf("对不上的视频 %d 个", c.miscounted)
 }
 
-// workerQueues are the queues of the worker's two consumers and their dead letter queue (internal/mq/topology.go).
-var workerQueues = []string{"gostream.notifications", "gostream.like-counts", "gostream.notifications.dead"}
+// workerQueues are the queues of the worker's three consumers and their dead letter queue (internal/mq/topology.go).
+var workerQueues = []string{"gostream.likes", "gostream.notifications", "gostream.like-counts", "gostream.notifications.dead"}
 
 // queueRefresh is a little longer than RabbitMQ takes to refresh what rabbitmqctl says about a quorum queue
 // (5 seconds): until then it can still show messages that have long been acknowledged, or not yet show new ones.
@@ -672,11 +839,14 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	if stateErr == nil {
 		r.event(at, "worker 容器的状态：%s，退出码 %d", state.State, state.ExitCode)
 	}
+	killed, killedErr := e.store.counts(ctx, e.author.id)
 	if err := sleepUntil(ctx, r.origin.Add(down)); err != nil {
 		backlog.finish()
 		return u.abort(err)
 	}
 	stopLikes()
+	waiting, waitingErr := e.store.counts(ctx, e.author.id)
+	accepted := e.liked.Load()
 	started := time.Now()
 	took, err = e.compose.timed(ctx, "start", "worker")
 	r.event(started, "停止点赞；docker compose start worker（用时 %s）", formatSeconds(took))
@@ -686,6 +856,10 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	}
 	restarted = true
 	r.phases = append(r.phases, phase{name: "恢复后", start: started})
+	storedAt, storedErr := e.waitStored(ctx)
+	if storedErr == nil {
+		r.event(storedAt, "收下的赞全部写进 MySQL")
+	}
 	relayed, drained, drainErr := e.waitDrained(ctx)
 	points := backlog.finish()
 	if drainErr == nil {
@@ -703,16 +877,23 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	for _, kind := range background {
 		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200")
 	}
-	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）：点赞不经过 worker")
+	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）：存进 RabbitMQ 就行，不用等 worker")
 	r.expect(stateErr == nil && state.State == "exited", "SIGKILL 以后 worker 容器停了（说明故障确实生效）", workerState(state, stateErr))
+	r.expect(killedErr == nil && waitingErr == nil && killed.stored == waiting.stored && accepted > int64(waiting.stored),
+		"worker 停着的时候，收下的赞在 RabbitMQ 里等着，没有写进 MySQL",
+		fmt.Sprintf("启动之前一共收下 %d 个，MySQL 里有 %d 个（杀掉 3 秒后是 %d 个）", accepted, waiting.stored, killed.stored))
 	r.expect(drainErr == nil, "worker 启动后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, started, drainErr))
+	e.expectStored(&r, after, afterErr)
 	r.expect(afterErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, afterErr))
 	r.expect(afterErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, afterErr))
-	r.expect(queuesErr == nil && queuesEmpty(queues), "通知队列、计数队列和死信队列都是空的", formatQueues(queues, queuesErr))
+	r.expect(queuesErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queuesErr))
 
+	if storedErr == nil {
+		r.note("从开始启动算，%s后收下的赞全部写进 MySQL（包括容器启动、连上 MySQL 和 RabbitMQ 的时间）。", formatSeconds(storedAt.Sub(started)))
+	}
 	if queueErr == nil && countErr == nil {
-		depth := queuesBefore[workerQueues[0]]
+		depth := queuesBefore["gostream.notifications"]
 		r.note("杀掉之前：发件箱待发送 %d 条；通知队列待消费 %d 条、worker 已取走未确认 %d 条（未确认的会在连接断开后回到队列，重新投递）。",
 			countsBefore.pending, depth.ready, depth.unacked)
 	}
@@ -720,6 +901,98 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	r.note("发件箱里待发送的事件（每 0.5 秒读一次，这里每 2 秒取一个）：%s；最多 %d 条。", formatPoints(points, r.origin, 2*time.Second), top.value)
 	if stateErr == nil && state.State == "exited" {
 		r.note("杀掉 3 秒后容器仍是 exited：重启策略 unless-stopped 不会拉起被手动 kill 的容器，真实的崩溃（进程自己退出）才会被 Docker 重启。演练里由本程序在 %s后 start。", formatSeconds(down))
+	}
+	e.addLogs(ctx, &r, true)
+	return r
+}
+
+// fastLike is how long a like may take while MySQL hangs: at most 300 ms to look for the video when the
+// cache does not have it, and the confirmation of RabbitMQ.
+const fastLike = time.Second
+
+// mysqlPause freezes MySQL while the fans keep liking.
+func (e *drillEnv) mysqlPause(ctx context.Context) drillResult {
+	down := e.d.mysqlDown
+	r := drillResult{name: "mysql-pause", title: "MySQL 卡住 " + formatSeconds(down) + "（暂停进程）", intro: mysqlPauseIntro}
+	u, err := e.begin(ctx, &r, false)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	defer u.close()
+	stopLikes := u.startLikes(e, time.Second/3)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞 3 次")
+	if err := sleep(ctx, e.d.before); err != nil {
+		return u.abort(err)
+	}
+
+	s1 := e.metrics.scrape(ctx)
+	r.origin = time.Now()
+	r.phases = append(r.phases, phase{name: "故障中", start: r.origin})
+	took, err := e.compose.timed(ctx, "pause", "mysql")
+	r.event(r.origin, "docker compose pause mysql（用时 %s）", formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	frozen := time.Now()
+	thawed := false
+	defer func() {
+		if !thawed {
+			_, _ = e.compose.run(context.Background(), "unpause", "mysql")
+		}
+	}()
+	if err := sleepUntil(ctx, r.origin.Add(down)); err != nil {
+		return u.abort(err)
+	}
+	stopLikes()
+	s2 := e.metrics.scrape(ctx)
+	thaw := time.Now()
+	r.phases = append(r.phases, phase{name: "恢复后", start: thaw})
+	took, err = e.compose.timed(ctx, "unpause", "mysql")
+	r.event(thaw, "停止点赞；docker compose unpause mysql（用时 %s）", formatSeconds(took))
+	if err != nil {
+		return u.abort(err)
+	}
+	thawed = true
+	storedAt, storedErr := e.waitStored(ctx)
+	if storedErr == nil {
+		r.event(storedAt, "收下的赞全部写进 MySQL")
+	}
+	relayed, drained, drainErr := e.waitDrained(ctx)
+	if drainErr == nil {
+		r.event(relayed, "发件箱清空")
+		r.event(drained, "每个点赞事件都有了通知")
+	}
+	if err := sleepUntil(ctx, thaw.Add(e.d.after)); err != nil {
+		return u.abort(err)
+	}
+	u.finish()
+	r.event(r.end, "停止背景请求")
+	after, afterErr := e.store.counts(ctx, e.author.id)
+	queues, queuesErr := e.settledQueues(ctx)
+
+	r.expectAll(kindLike, r.origin, thaw, "204", "MySQL 卡住时点赞照常成功（204）")
+	likes := latencies(between(r.samples, kindLike, frozen, thaw))
+	r.expect(len(likes) > 0 && percentile(likes, 1) < fastLike, "MySQL 卡住时，每个点赞都在 "+formatSeconds(fastLike)+"内返回",
+		fmt.Sprintf("%d 个，中位数 %s，最长 %s", len(likes), formatLatency(percentile(likes, 0.5)), formatLatency(percentile(likes, 1))))
+	queued, direct := likePaths(s1, s2)
+	r.expect(queued > 0 && direct == 0, "MySQL 卡住时，点赞都先存在 RabbitMQ 里", likePathsState(s1, s2))
+	r.expect(drainErr == nil, "解冻后 "+formatSeconds(drainTimeout)+"内写完点赞、发完积压、写完通知", drainState(relayed, drained, thaw, drainErr))
+	e.expectStored(&r, after, afterErr)
+	r.expect(afterErr == nil && after.missing == 0 && after.notifications == after.likes,
+		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, afterErr))
+	r.expect(afterErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, afterErr))
+	r.expect(queuesErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queuesErr))
+	const settle = 5 * time.Second
+	for _, kind := range background {
+		r.expectAll(kind, thaw.Add(settle), r.end, "200", kind+"在解冻 "+formatSeconds(settle)+"以后都是 200")
+	}
+
+	if storedErr == nil {
+		r.note("从开始解冻算，%s后收下的赞全部写进 MySQL。", formatSeconds(storedAt.Sub(thaw)))
+	}
+	for _, kind := range background {
+		r.note("故障中的%s：%s。", kind, formatOutcomes(outcomes(between(r.samples, kind, frozen, thaw))))
 	}
 	e.addLogs(ctx, &r, true)
 	return r

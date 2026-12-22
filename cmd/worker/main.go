@@ -1,4 +1,5 @@
-// cmd/worker 是和 API 分开运行的后台进程，同时做三件事：
+// cmd/worker 是和 API 分开运行的后台进程，同时做四件事：
+//   - 点赞消费者：从点赞队列取出点赞、取消点赞，攒一批写进 MySQL，同时把事件写进发件箱；
 //   - 投递员：把点赞、评论写进发件箱的事件发到 RabbitMQ；
 //   - 通知消费者：从通知队列取出事件，写成视频作者的通知，再经 Redis 提示 API "这个作者有新通知"；
 //     提示发不出去时记下来，Redis 恢复后补发；
@@ -51,11 +52,11 @@ func main() {
 	}
 }
 
-// workerPool 是 worker 的数据库连接池。投递员、消费者和对账各用一个连接，同时用不了几个；
+// workerPool 是 worker 的数据库连接池。投递员、三个消费者和对账各用一个连接，同时用不了几个；
 // 上限 10 个，和 API 的 50 个加起来也远低于 MySQL 默认的 151 个。用完的连接都留着，3 分钟换一次，空闲 1 分钟就关。
 var workerPool = database.Pool{MaxOpen: 10, MaxIdle: 10, MaxLifetime: 3 * time.Minute, MaxIdleTime: time.Minute}
 
-// run 连接数据库，然后同时运行投递员、两个消费者和对账，直到 ctx 被取消、全部停下来。
+// run 连接数据库，然后同时运行投递员、三个消费者和对账，直到 ctx 被取消、全部停下来。
 // tune 让测试可以缩短等待时间，正式运行时为 nil。
 func run(ctx context.Context, cfg config.WorkerConfig, tune func(*outbox.Relay, ...*mq.Consumer)) error {
 	db, err := database.OpenGORM(cfg.DSN, workerPool)
@@ -85,15 +86,26 @@ func run(ctx context.Context, cfg config.WorkerConfig, tune func(*outbox.Relay, 
 		BatchSize:    likeCountBatch,
 		BatchWait:    likeCountWait,
 	}
+	likes := &video.SQLLikeRepository{DB: db}
+	liker := &mq.Consumer{
+		URL:          cfg.AMQPURL,
+		Queue:        mq.LikesQueue,
+		Handler:      saveLike(likes),
+		BatchHandler: saveLikes(likes),
+		BatchSize:    likeBatch,
+		BatchWait:    likeWait,
+		MaxBackoff:   likeMaxBackoff,
+	}
 	if tune != nil {
-		tune(relay, consumer, counter)
+		tune(relay, consumer, counter, liker)
 	}
 
-	log.Printf("GoStream worker 已启动：投递发件箱里的事件，把事件写成通知，重新数点赞数")
+	log.Printf("GoStream worker 已启动：把队列里的点赞写进 MySQL，投递发件箱里的事件，把事件写成通知，重新数点赞数")
 	var wg sync.WaitGroup
 	wg.Go(func() { relay.Run(ctx) }) // wg.Go 启动一个 goroutine，并让 wg.Wait 等它结束
 	wg.Go(func() { consumer.Run(ctx) })
 	wg.Go(func() { counter.Run(ctx) })
+	wg.Go(func() { liker.Run(ctx) })
 	wg.Go(func() { reconcileLikes(ctx, likeCounts, reconcileInterval) })
 	wg.Wait()
 	log.Printf("GoStream worker 已停止")

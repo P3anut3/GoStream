@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"net/url"
 	"os"
 	"strings"
 )
@@ -29,10 +28,8 @@ func LoadWorker() (WorkerConfig, error) {
 	if strings.TrimSpace(cfg.AMQPURL) == "" {
 		return WorkerConfig{}, errors.New("请配置 GOSTREAM_AMQP_URL")
 	}
-	// 地址里有密码：格式不对时只说哪个变量有问题，不把地址本身放进错误信息。
-	u, err := url.Parse(cfg.AMQPURL)
-	if err != nil || (u.Scheme != "amqp" && u.Scheme != "amqps") || u.Hostname() == "" {
-		return WorkerConfig{}, errors.New("GOSTREAM_AMQP_URL 格式不正确，应为 amqp://用户名:密码@主机:端口/（密码里的特殊字符要做 URL 编码）")
+	if err := checkAMQPURL(cfg.AMQPURL); err != nil {
+		return WorkerConfig{}, err
 	}
 	return cfg, nil
 }

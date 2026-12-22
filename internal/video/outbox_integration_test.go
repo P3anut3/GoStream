@@ -118,7 +118,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	video := insert("INSERT INTO videos (author_id, title, play_url, cover_url) VALUES (?, 'outbox', '/media/videos/o.mp4', '/cover.svg')", author)
 	const missingVideo uint64 = 999999
 	db := database.WrapSQL(pool)
-	likes := NewLikeService(&SQLLikeRepository{DB: db})
+	likes := newDirectLikes(db)
 	comments := NewCommentService(&SQLCommentRepository{DB: db})
 
 	type event struct {
@@ -178,7 +178,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectEvents("first like", likeEvent(fan))
-	// Liking again still succeeds for the client, but the duplicate rolls back without an event.
+	// Liking again still succeeds for the client, but changes nothing and leaves no event.
 	if err := likes.LikeVideo(ctx, fan, video); err != nil {
 		t.Fatalf("a repeated like must still succeed, got %v", err)
 	}
@@ -189,7 +189,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	if err := likes.LikeVideo(ctx, fan, missingVideo); !errors.Is(err, ErrLikeVideoNotFound) {
 		t.Fatalf("liking a missing video must be ErrLikeVideoNotFound, got %v", err)
 	}
-	if n := count("SELECT COUNT(*) FROM video_likes WHERE video_id = ?", video); n != 2 {
+	if n := count("SELECT COUNT(*) FROM video_likes WHERE video_id = ? AND liked = 1", video); n != 2 {
 		t.Fatalf("likes from the fan and the author must be stored, got %d", n)
 	}
 	expectEvents("duplicate, own and missing likes", likeEvent(fan), countEvent)
@@ -253,7 +253,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	if err := likes.UnLikeVideo(ctx, fan, video); err == nil {
 		t.Fatal("an unlike whose event cannot be written must fail")
 	}
-	if n := count("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ?", fan, video); n != 1 {
+	if n := count("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ? AND liked = 1", fan, video); n != 1 {
 		t.Fatalf("the unlike must roll back with its event, found %d likes", n)
 	}
 	if _, err := comments.CreateComment(ctx, late, video, "看不到我"); err == nil {

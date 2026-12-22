@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -51,6 +52,37 @@ func TestAddWritesOneRow(t *testing.T) {
 	// string, which a MySQL JSON column refuses (error 3144).
 	if len(args) != 2 || args[0].Value != "like.created" || args[1].Value != `{"actor_id":7,"author_id":3,"video_id":42}` {
 		t.Fatalf("arguments %v", args)
+	}
+}
+
+// TestAddBatch: any number of events take one statement; without events there is none, and an event that
+// cannot be encoded keeps the whole batch out.
+func TestAddBatch(t *testing.T) {
+	var calls []string
+	var args []driver.NamedValue
+	db := sql.OpenDB(execConnector(func(query string, got []driver.NamedValue) (driver.Result, error) {
+		calls, args = append(calls, strings.Join(strings.Fields(query), " ")), got
+		return driver.RowsAffected(2), nil
+	}))
+	t.Cleanup(func() { db.Close() })
+	if err := AddBatch(database.WrapSQL(db), nil); err != nil || len(calls) != 0 {
+		t.Fatalf("no events: %v, statements %q", err, calls)
+	}
+	if err := AddBatch(database.WrapSQL(db), []Draft{{TypeLikeChanged, LikeChanged{VideoID: 1}}, {TypeLikeChanged, make(chan int)}}); err == nil || len(calls) != 0 {
+		t.Fatalf("an unencodable event: %v, statements %q", err, calls)
+	}
+	if err := AddBatch(database.WrapSQL(db), []Draft{{TypeLikeCreated, LikeCreated{ActorID: 7, AuthorID: 3, VideoID: 42}}, {TypeLikeChanged, LikeChanged{VideoID: 9}}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0] != "INSERT INTO outbox_events (event_type, payload) VALUES (?, ?), (?, ?)" {
+		t.Fatalf("statements %q", calls)
+	}
+	var values []any
+	for _, arg := range args {
+		values = append(values, arg.Value)
+	}
+	if want := []any{"like.created", `{"actor_id":7,"author_id":3,"video_id":42}`, "like.changed", `{"video_id":9}`}; !slices.Equal(values, want) {
+		t.Fatalf("arguments %v, want %v", values, want)
 	}
 }
 

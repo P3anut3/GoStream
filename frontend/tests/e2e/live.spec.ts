@@ -116,6 +116,9 @@ test('real Vue → Gin → MySQL/media: publish/play, feed paging, two-account i
     expect((await bobPage.request.post('/videos', { headers, data: { title: '越权发布', play_url: videoDetail.play_url, cover_url: '/cover.svg' } })).status()).toBe(403)
     await bobPage.getByRole('button', { name: '♡ 点赞', exact: true }).click()
     await expect(bobPage.getByText('2 人点赞', { exact: true })).toBeVisible()
+    // The page shows the like once it is in RabbitMQ; the worker writes it to MySQL a moment later. Waiting
+    // for that keeps the notifications below in order: the like first, then the comment.
+    await expect.poll(async () => (await (await bobPage.request.get(`/videos/${published.id}/like`, { headers })).json() as { liked: boolean }).liked).toBe(true)
     await bobPage.getByLabel('写下你的评论').fill('账号 B 的真实评论')
     await bobPage.getByRole('button', { name: '发表评论', exact: true }).click()
     await expect(bobPage.locator('.comment-item')).toHaveCount(2)

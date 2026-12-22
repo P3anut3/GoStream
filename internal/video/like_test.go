@@ -23,7 +23,7 @@ func TestLikeValidationAndDatabaseFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := gin.New()
-	handler := &Handler{DB: database.WrapSQL(db), LikeService: NewLikeService(&SQLLikeRepository{DB: database.WrapSQL(db)})}
+	handler := &Handler{DB: database.WrapSQL(db), LikeService: newDirectLikes(database.WrapSQL(db))}
 	h.PUT("/videos/:id/like", auth.JWTAuth(secret, nil), handler.Like)
 	h.GET("/videos/:id/like", auth.JWTAuth(secret, nil), handler.GetLikeStatus)
 	h.DELETE("/videos/:id/like", auth.JWTAuth(secret, nil), handler.UnLike)

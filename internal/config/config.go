@@ -7,6 +7,7 @@ type Config struct {
 	Debug    DebugConfig    `yaml:"debug"`
 	Storage  StorageConfig  `yaml:"storage"`
 	Redis    RedisConfig    `yaml:"redis"`
+	AMQP     AMQPConfig     `yaml:"-"`
 	Database DatabaseConfig `yaml:"database"`
 	Auth     AuthConfig     `yaml:"-"`
 }
@@ -33,6 +34,12 @@ type StorageConfig struct {
 type RedisConfig struct {
 	Addr     string `yaml:"addr"`
 	Password string `yaml:"-"`
+}
+
+// AMQPConfig 是可选的 RabbitMQ 地址，和 worker 用同一个变量 GOSTREAM_AMQP_URL；里面有密码，不能写进 YAML。
+// 配置了，点赞就先存进队列、由 worker 写库，所以 worker 也要在跑；为空时点赞由 API 直接写 MySQL。
+type AMQPConfig struct {
+	URL string
 }
 
 // DatabaseConfig 是 MySQL 的连接。DSN 里有密码，只从 GOSTREAM_DSN 读，不能写进 YAML；

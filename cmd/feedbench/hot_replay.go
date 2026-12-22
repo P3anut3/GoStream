@@ -17,6 +17,7 @@ type replayResult struct {
 	likes, feeds   []timedSample  // every request, by when it fell due
 	elapsed        time.Duration  // from begin until the last request came back
 	stored, events int            // the hot video's likes and the outbox events afterwards
+	settled        time.Duration  // how long after the last answer every accepted like was in MySQL
 	counts         []countPoint   // with -worker: how the worker's like count kept up
 	buckets        []replayBucket // the replay cut into slices of cfg.bucket
 	cpu            map[string]cpuStat
@@ -92,7 +93,7 @@ func runReplay(ctx context.Context, cfg *hotConfig, client *http.Client, hot hot
 		watching.Go(func() {
 			r.counts, watchErr = watchCounts(ctx, func(ctx context.Context) (countPoint, error) {
 				point := countPoint{at: time.Now()}
-				err := cfg.data.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM video_likes WHERE video_id = ?),
+				err := cfg.data.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM video_likes WHERE video_id = ? AND liked = 1),
 					COALESCE((SELECT like_count FROM video_stats WHERE video_id = ?), 0)`, hot.id, hot.id).Scan(&point.likes, &point.counted)
 				return point, err
 			}, likesDone, countInterval, countTimeout)
@@ -109,18 +110,21 @@ func runReplay(ctx context.Context, cfg *hotConfig, client *http.Client, hot hot
 		r.elapsed = time.Since(r.begin)
 		return nil
 	})
-	close(likesDone)
+	if err != nil {
+		close(likesDone)
+		watching.Wait()
+		return nil, fmt.Errorf("replay: %w", err)
+	}
+	r.stored, r.settled, err = waitForLikes(ctx, cfg.data, hot.id, accepted(samplesOf(r.likes)), settleTimeout)
+	close(likesDone) // the count is watched until it has every like that is stored
 	watching.Wait()
 	if err != nil {
-		return nil, fmt.Errorf("replay: %w", err)
+		return nil, err
 	}
 	if watchErr != nil {
 		return nil, fmt.Errorf("replay: watch the like count: %w", watchErr)
 	}
 	r.observation = o
-	if r.stored, err = countRows(ctx, cfg.data, "SELECT COUNT(*) FROM video_likes WHERE video_id = ?", hot.id); err != nil {
-		return nil, err
-	}
 	if r.events, err = countRows(ctx, cfg.data, "SELECT COUNT(*) FROM outbox_events"); err != nil {
 		return nil, err
 	}

@@ -253,6 +253,28 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if err := json.Unmarshal(jsonRequest(apiBase, "POST", "/login", "", fanCredentials, 200, false), &fanLogin); err != nil || fanLogin.Token == "" {
 		t.Fatal("Compose second login failed")
 	}
+	// The API does not wait for RabbitMQ to start, so its connection may come a few seconds later. From then
+	// on a like goes into RabbitMQ, and the worker writes it to MySQL.
+	likesAccepted := func(path string) int {
+		t.Helper()
+		metrics := string(request(endpoint("api", "6060"), "GET", "/metrics", "", nil, "", 200, false))
+		if !strings.Contains(metrics, "\ngostream_like_queue_connected 1\n") {
+			return -1
+		}
+		_, value, _ := strings.Cut(metrics, "\ngostream_likes_accepted_total{path=\""+path+"\"} ")
+		value, _, _ = strings.Cut(value, "\n")
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			t.Fatalf("the debug port's /metrics must count the likes accepted by %s: %v", path, err)
+		}
+		return n
+	}
+	for deadline := time.Now().Add(30 * time.Second); likesAccepted("queue") < 0; time.Sleep(250 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the API did not connect to RabbitMQ")
+		}
+	}
+	queuedBefore, directBefore := likesAccepted("queue"), likesAccepted("direct")
 	// The author keeps a notification stream open, as the page does: the worker's signal for the
 	// fan's like must arrive on it within seconds, long before the page's 60-second poll.
 	hints, _ := notificationHints(ctx, t, apiBase, login.Token)
@@ -263,6 +285,10 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the author's notification stream must hear about the fan's like")
 	}
+	if queued, direct := likesAccepted("queue")-queuedBefore, likesAccepted("direct")-directBefore; queued != 1 || direct != 0 {
+		t.Fatalf("the fan's like must go through RabbitMQ: %d queued, %d written directly", queued, direct)
+	}
+	t.Log("the API put the fan's like into RabbitMQ and the worker wrote it to MySQL")
 	// A stream is authenticated only when it opens, so each heartbeat checks its session again: once
 	// the session is deleted (a logout elsewhere, a stolen refresh token), the stream ends within 25 s.
 	var fanAgain struct {
@@ -396,7 +422,7 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	// and none of them ends up in the dead-letter queue.
 	waitFor("the fan's like becomes a notification", func() bool { return notified("like.created") == "1" })
 	waitFor("the outbox and the worker's queues are empty", func() bool {
-		return pendingEvents() == "0" && queued("gostream.notifications") == "0" && queued("gostream.like-counts") == "0"
+		return pendingEvents() == "0" && queued("gostream.likes") == "0" && queued("gostream.notifications") == "0" && queued("gostream.like-counts") == "0"
 	})
 	// The worker counts the likes too, about a second after they arrive; the latest feed shows its count.
 	waitFor("the fan's like is counted in the feed", func() bool {

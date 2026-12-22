@@ -38,12 +38,14 @@ CREATE TABLE IF NOT EXISTS uploads (
     CONSTRAINT fk_uploads_user FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
-CREATE TABLE IF NOT EXISTS video_likes (
+CREATE TABLE IF NOT EXISTS video_likes ( -- 每人每视频一行，记最后一次操作；liked = 0 是取消了，数赞要带 liked = 1
     user_id BIGINT UNSIGNED NOT NULL,
     video_id BIGINT UNSIGNED NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    liked TINYINT(1) NOT NULL DEFAULT 1,
+    version BIGINT UNSIGNED NOT NULL DEFAULT 0, -- 最后一次操作的时间（微秒），更旧的操作来晚了不算数
     PRIMARY KEY (user_id, video_id),
-    KEY idx_video_likes_video_id (video_id),
+    KEY idx_video_likes_video_liked (video_id, liked),
     CONSTRAINT fk_video_likes_user FOREIGN KEY (user_id) REFERENCES users(id),
     CONSTRAINT fk_video_likes_video FOREIGN KEY (video_id) REFERENCES videos(id)
         ON DELETE CASCADE

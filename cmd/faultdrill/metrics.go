@@ -120,7 +120,23 @@ const (
 	metricBreakerState       = "gostream_redis_breaker_state"
 	metricBreakerRejected    = "gostream_redis_breaker_rejected_total"
 	metricBreakerTransitions = "gostream_redis_breaker_transitions_total"
+	metricLikesAccepted      = "gostream_likes_accepted_total"
+	metricLikeQueue          = "gostream_like_queue_connected"
 )
+
+// likePaths says how many likes the API accepted between two snapshots, by the way they took.
+func likePaths(a, b snapshot) (queued, direct float64) {
+	return b.value(metricLikesAccepted, "path", "queue") - a.value(metricLikesAccepted, "path", "queue"),
+		b.value(metricLikesAccepted, "path", "direct") - a.value(metricLikesAccepted, "path", "direct")
+}
+
+func likePathsState(a, b snapshot) string {
+	if a.err != nil || b.err != nil {
+		return "没读到指标"
+	}
+	queued, direct := likePaths(a, b)
+	return fmt.Sprintf("存进 RabbitMQ %.0f 个，直接写 MySQL %.0f 个", queued, direct)
+}
 
 // breakerState says which state the API's Redis breaker is in ("closed", "open" or "half_open"), or
 // "" when the snapshot has none.

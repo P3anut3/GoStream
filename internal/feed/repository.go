@@ -76,7 +76,7 @@ func (r *GORMRepository) LoadMetadata(ctx context.Context, videoIDs, authorIDs [
 		l.user_id IS NOT NULL AS liked
 		FROM videos v
 		LEFT JOIN video_stats s ON s.video_id = v.id
-		LEFT JOIN video_likes l ON l.user_id = ? AND l.video_id = v.id
+		LEFT JOIN video_likes l ON l.user_id = ? AND l.video_id = v.id AND l.liked = 1
 		WHERE v.id IN ?`, viewerID, videoIDs).Scan(&summaries).Error
 	if err != nil {
 		return Metadata{}, fmt.Errorf("批量查询点赞失败: %w", err)

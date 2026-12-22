@@ -281,16 +281,19 @@ func writeReadSection(p func(string, ...any), cfg *hotConfig, reads []hotResult)
 func writeWriteSection(p func(string, ...any), writes []hotResult) {
 	p("## 二、写：同一个视频，每秒能写进多少个赞")
 	p("")
-	p("每个赞是一个事务：插一行 `video_likes`、查一次作者、插一行 `outbox_events`（`internal/video/like_repository.go` 的 `LikeVideo`）。")
+	p("RabbitMQ 在的时候，API 把赞存进队列就回复，worker 攒一批，一个事务写进 `video_likes` 和 `outbox_events`；不在的时候，API 自己写，每个赞一个事务。")
 	p("")
-	p("| 同时点赞的粉丝 | 每秒成功 | p50 | p99 | 失败 | 成功数和表里的赞 | MySQL 用了几个 CPU | API 用了几个 CPU |")
-	p("| --- | --- | --- | --- | --- | --- | --- | --- |")
+	p("- 走的哪条路：%s", likePathsOf(writes))
+	p("")
+	p("| 同时点赞的粉丝 | 每秒成功 | p50 | p99 | 失败 | 成功数和表里的赞 | 最后一个回复以后多久写完 | MySQL 用了几个 CPU | API 用了几个 CPU |")
+	p("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
 	levels, groups := byLevel(writes, scenarioLike)
 	for _, level := range levels {
 		rs := groups[level]
-		p("| %d | %s | %s | %s | %s | %s | %s | %s |", level,
+		p("| %d | %s | %s | %s | %s | %s | %s 秒 | %s | %s |", level,
 			spreadBy(rs, successPerSecond, decimals(0)), spreadBy(rs, hotP50, formatMS), spreadBy(rs, hotP99, formatMS),
 			spreadBy(rs, hotErrors, decimals(0)), storedCheck(rs),
+			spreadBy(rs, func(r hotResult) float64 { return r.settled.Seconds() }, decimals(2)),
 			spreadBy(rs, func(r hotResult) float64 { return cores(r.cpu, "mysql") }, decimals(2)),
 			spreadBy(rs, func(r hotResult) float64 { return cores(r.cpu, "api") }, decimals(2)))
 	}
@@ -346,6 +349,24 @@ func syncsPer(o observation, file string, n float64) float64 {
 // syncMean is how long one sync of a log file took on average during the round, in milliseconds.
 func syncMean(o observation, file string) float64 { return o.syncs[file].mean() }
 
+// likePathsOf says how many of the likes went through RabbitMQ and how many the API wrote itself.
+func likePathsOf(results []hotResult) string {
+	total := map[string]float64{}
+	for _, r := range results {
+		for path, n := range r.likePaths {
+			total[path] += n
+		}
+	}
+	return formatLikePaths(total)
+}
+
+func formatLikePaths(paths map[string]float64) string {
+	if len(paths) == 0 {
+		return "没读到（API 没有这个指标）"
+	}
+	return fmt.Sprintf("存进 RabbitMQ %.0f 个，API 直接写 MySQL %.0f 个", paths["queue"], paths["direct"])
+}
+
 // storedCheck says whether, in every round, the likes in MySQL were as many as the likes that
 // succeeded: a like that answered 204 must be there, and no other.
 func storedCheck(rs []hotResult) string {
@@ -373,7 +394,8 @@ func writeReplaySection(p func(string, ...any), cfg *hotConfig, r *replayResult)
 	p("- 点赞的延迟（从该发出的时刻算）：p50 %s，p90 %s，p99 %s，最大 %s", ms(likes.p50), ms(likes.p90), ms(likes.p99), ms(likes.max))
 	p("- 首页：%d 个请求，失败 %d 个%s；p50 %s，p99 %s，最大 %s", feeds.count, feeds.errors, kindsSuffix(feeds.errorKinds),
 		ms(feeds.p50), ms(feeds.p99), ms(feeds.max))
-	p("- 结束后热点视频在表里有 %d 个赞（成功 %d 个），发件箱里有 %d 个待发送的事件", r.stored, likes.count-likes.errors, r.events)
+	p("- 走的哪条路：%s", formatLikePaths(r.likePaths))
+	p("- 最后一个回复以后 %.2f 秒，热点视频在表里有 %d 个赞（成功 %d 个），发件箱里有 %d 个事件", r.settled.Seconds(), r.stored, likes.count-likes.errors, r.events)
 	p("- MySQL：行锁等待 %s 次；redo 落盘 %s 次（每个成功的赞 %s 次），redo 写了 %s MiB（每个赞 %s 字节）；每个成功的赞在 MySQL 里 %s 毫秒",
 		formatNumber(r.status[rowLockWaits], 0), formatNumber(r.status[redoFsyncs], 0), formatNumber(per(r.status[redoFsyncs], succeeded), 3),
 		formatNumber(r.status[redoBytes]/(1<<20), 1), formatNumber(per(r.status[redoBytes], succeeded), 0), formatMS(per(mysqlMS(r.observation), succeeded)))

@@ -59,7 +59,7 @@ func (c *LikeCounts) Recount(ctx context.Context, videoIDs []uint64) error {
 		// 2、再数。普通的 SELECT 不加锁，不会和正在点赞的人互相等。
 		var counts []likeCount
 		if err := tx.Raw(`SELECT s.video_id,
-			(SELECT COUNT(*) FROM video_likes l WHERE l.video_id = s.video_id) AS like_count
+			(SELECT COUNT(*) FROM video_likes l WHERE l.video_id = s.video_id AND l.liked = 1) AS like_count
 			FROM video_stats s WHERE s.video_id IN ? ORDER BY s.video_id`, videoIDs).Scan(&counts).Error; err != nil {
 			return fmt.Errorf("重新数点赞失败: %w", err)
 		}
@@ -85,7 +85,7 @@ func (c *LikeCounts) Reconcile(ctx context.Context) (int, error) {
 	var wrong []uint64
 	if err := c.DB.WithContext(ctx).Raw(`SELECT v.id FROM videos v
 		LEFT JOIN video_stats s ON s.video_id = v.id
-		LEFT JOIN (SELECT video_id, COUNT(*) AS n FROM video_likes GROUP BY video_id) l ON l.video_id = v.id
+		LEFT JOIN (SELECT video_id, COUNT(*) AS n FROM video_likes WHERE liked = 1 GROUP BY video_id) l ON l.video_id = v.id
 		WHERE COALESCE(s.like_count, 0) <> COALESCE(l.n, 0) ORDER BY v.id`).Scan(&wrong).Error; err != nil {
 		return 0, fmt.Errorf("核对点赞数失败: %w", err)
 	}
