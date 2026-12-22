@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gostream/internal/auth"
@@ -498,5 +499,46 @@ func TestSpreadAndMedian(t *testing.T) {
 	}
 	if !math.IsNaN(per(1, 0)) || per(6, 3) != 2 {
 		t.Fatal("per divides, and gives no value for nothing")
+	}
+}
+
+// TestWatchCounts: the watch goes on after the last like until every like is counted, or until the
+// time-out when nobody counts.
+func TestWatchCounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		done := make(chan struct{})
+		time.AfterFunc(2*time.Second, func() { close(done) })
+		// 100 likes a second for two seconds; the count is a second behind.
+		look := func(context.Context) (countPoint, error) {
+			at := time.Now()
+			likes := func(d time.Duration) int { return int(100 * min(max(d, 0), 2*time.Second).Seconds()) }
+			return countPoint{at: at, likes: likes(at.Sub(start)), counted: likes(at.Sub(start) - time.Second)}, nil
+		}
+		points, err := watchCounts(t.Context(), look, done, 500*time.Millisecond, 10*time.Second)
+		if err != nil || len(points) != 7 {
+			t.Fatalf("%d looks, %v; want one every 0.5 s until the count is complete after 3 s", len(points), err)
+		}
+		if got, want := countSummary(points, start, start.Add(2*time.Second), 100),
+			"点赞数（worker 同时在跑）：看了 5 次，计数表比实际最多少 100 个赞（约 1.0 秒的量），平均少 70 个；最后一个赞以后 1.0 秒数齐"; got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		done := make(chan struct{})
+		close(done)
+		nobodyCounts := func(context.Context) (countPoint, error) { return countPoint{at: time.Now(), likes: 5}, nil }
+		points, err := watchCounts(t.Context(), nobodyCounts, done, time.Second, 10*time.Second)
+		if err != nil || time.Since(start) != 10*time.Second {
+			t.Fatalf("gave up after %v, %v", time.Since(start), err)
+		}
+		if got := countSummary(points, start, start, 1); !strings.HasSuffix(got, "最后一个赞以后 10 秒还没数齐，差 5 个") {
+			t.Fatalf("got %s", got)
+		}
+	})
+	failure := errors.New("no such table")
+	if _, err := watchCounts(t.Context(), func(context.Context) (countPoint, error) { return countPoint{}, failure }, nil, time.Second, time.Second); !errors.Is(err, failure) {
+		t.Fatalf("a failing look must end the watch, got %v", err)
 	}
 }

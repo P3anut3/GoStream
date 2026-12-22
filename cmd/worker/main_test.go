@@ -387,16 +387,18 @@ func TestWorkerTurnsEventsIntoNotifications(t *testing.T) {
 	if err := mq.DeclareTopology(ch); err != nil {
 		t.Fatal(err)
 	}
-	for _, queue := range []string{mq.NotificationsQueue, mq.DeadLetterQueue} {
+	for _, queue := range []string{mq.NotificationsQueue, mq.LikeCountsQueue, mq.DeadLetterQueue} {
 		if _, err := ch.QueuePurge(queue, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Short waits keep the test quick.
-	quick := func(relay *outbox.Relay, consumer *mq.Consumer) {
+	quick := func(relay *outbox.Relay, consumers ...*mq.Consumer) {
 		relay.PollInterval = 100 * time.Millisecond
 		relay.MaxBackoff = 200 * time.Millisecond
-		consumer.MaxBackoff = 200 * time.Millisecond
+		for _, consumer := range consumers {
+			consumer.MaxBackoff = 200 * time.Millisecond
+		}
 	}
 	start := func(cfg config.WorkerConfig) (context.CancelFunc, chan error) {
 		workerCtx, stop := context.WithCancel(ctx)

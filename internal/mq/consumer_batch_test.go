@@ -126,10 +126,108 @@ func TestHandleBatchAcknowledgesOnce(t *testing.T) {
 	}
 }
 
-// TestHandleBatchFallsBackToSingleMessages: one bad message must not take the good ones with it, so
-// a batch that cannot be handled as a whole is handled message by message.
-func TestHandleBatchFallsBackToSingleMessages(t *testing.T) {
+// TestHandleBatchSplitsWhatFails: one bad message must not take the good ones with it, so a batch that
+// cannot be handled as a whole is split in halves, down to the bad message; everything else is still
+// handled in batches, in order.
+func TestHandleBatchSplitsWhatFails(t *testing.T) {
 	discardLogs(t)
+	batchOf := func(a *answers, n int) []amqp.Delivery {
+		batch := make([]amqp.Delivery, n)
+		for i := range batch {
+			batch[i] = tagged(a, uint64(i+1), strconv.Itoa(100+i+1))
+		}
+		return batch
+	}
+	t.Run("one_bad_event_among_eight", func(t *testing.T) {
+		a := &answers{}
+		c := &Consumer{
+			Handler: func(_ context.Context, e outbox.Event) error {
+				a.add(fmt.Sprintf("single %d", e.ID))
+				if e.ID == 106 {
+					return fmt.Errorf("%w: unknown type", ErrReject)
+				}
+				return nil
+			},
+			BatchHandler: func(_ context.Context, events []outbox.Event) error {
+				ids := eventIDs(events)
+				if slices.Contains(ids, 106) {
+					a.add(fmt.Sprintf("failed %v", ids))
+					return errors.New("one of them is invalid")
+				}
+				a.add(fmt.Sprintf("batch %v", ids))
+				return nil
+			},
+		}
+		if err := c.handleBatch(context.Background(), batchOf(a, 8)); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{
+			"failed [101 102 103 104 105 106 107 108]",
+			"batch [101 102 103 104]", "ack 4 multiple=true",
+			"failed [105 106 107 108]",
+			"failed [105 106]",
+			"single 105", "ack 5 multiple=false",
+			"single 106", "reject 6 requeue=false",
+			"batch [107 108]", "ack 8 multiple=true",
+		}; !slices.Equal(a.entries(), want) {
+			t.Fatalf("got\n%v\nwant\n%v", a.entries(), want)
+		}
+	})
+	// While the database is down the batch shrinks to its first message, which is retried in place;
+	// once it is back the rest goes on in batches again, not one by one.
+	t.Run("database_back_after_a_while", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			a := &answers{}
+			start := time.Now()
+			down := func() bool { return time.Since(start) < 2500*time.Millisecond }
+			batches, singles := 0, 0
+			c := &Consumer{
+				Handler: func(context.Context, outbox.Event) error {
+					if down() {
+						return errors.New("database unavailable")
+					}
+					singles++
+					return nil
+				},
+				BatchHandler: func(context.Context, []outbox.Event) error {
+					if down() {
+						return errors.New("database unavailable")
+					}
+					batches++
+					return nil
+				},
+			}
+			if err := c.handleBatch(context.Background(), batchOf(a, 1024)); err != nil {
+				t.Fatal(err)
+			}
+			if singles != 2 || batches != 9 {
+				t.Fatalf("got %d single messages and %d batches, want messages 1 and 2 alone and then batches of 2, 4, … 512", singles, batches)
+			}
+			if log := a.entries(); len(log) != 11 || log[10] != "ack 1024 multiple=true" {
+				t.Fatalf("answers: %v", log)
+			}
+			if waited := time.Since(start); waited != 3*time.Second {
+				t.Fatalf("waited %v, want the first message retried after 1 s and 2 s more", waited)
+			}
+		})
+	})
+	// A single message goes straight to Handler, which tells a bad message from a temporary failure.
+	t.Run("a_batch_of_one", func(t *testing.T) {
+		a := &answers{}
+		c := &Consumer{
+			Handler: func(context.Context, outbox.Event) error { return ErrReject },
+			BatchHandler: func(context.Context, []outbox.Event) error {
+				t.Error("one message is no batch")
+				return nil
+			},
+		}
+		if err := c.handleBatch(context.Background(), batchOf(a, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if log := a.entries(); !slices.Equal(log, []string{"reject 1 requeue=false"}) {
+			t.Fatalf("answers: %v", log)
+		}
+	})
 	t.Run("a_message_without_an_event_id", func(t *testing.T) {
 		a := &answers{}
 		var single []uint64
@@ -304,11 +402,12 @@ func TestConsumerBatchRabbitMQIntegration(t *testing.T) {
 	if err := DeclareTopology(ch); err != nil {
 		t.Fatal(err)
 	}
-	for _, queue := range []string{NotificationsQueue, DeadLetterQueue} {
+	for _, queue := range []string{NotificationsQueue, LikeCountsQueue, DeadLetterQueue} {
 		if _, err := ch.QueuePurge(queue, false); err != nil {
 			t.Fatal(err)
 		}
 	}
+	t.Cleanup(func() { purgeLikeCounts(t, url) }) // the like events below reach that queue too
 	ready := func(queue string) int {
 		t.Helper()
 		q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)
@@ -403,15 +502,16 @@ func TestConsumerBatchRabbitMQIntegration(t *testing.T) {
 		t.Fatalf("every event must arrive once and in order, got %d from %d to %d", len(all), all[0], all[len(all)-1])
 	}
 
-	// Event 1050 spoils its batch: the 99 others are handled one by one, only 1050 is dead-lettered,
-	// and the next batch is whole again.
+	// Event 1050 spoils its batch, which is split until 1050 is on its own: only its neighbour 1049 ends
+	// up alone too, the other 98 are still handled in batches, only 1050 is dead-lettered, and the next
+	// batch is whole again.
 	batches = nil
 	publish(1001, 1200)
 	stop = start(consumer)
 	waitUntil("199 events are handled", func() bool { inBatches, alone := counts(); return inBatches+alone >= 199 })
 	stop()
-	if inBatches, alone := counts(); inBatches != 100 || alone != 99 || slices.Contains(single, poison) {
-		t.Fatalf("got %d events in batches and %d alone, want 100 and 99", inBatches, alone)
+	if inBatches, alone := counts(); inBatches != 198 || !slices.Equal(single, []uint64{1049}) {
+		t.Fatalf("got %d events in batches and %d alone (%v), want 198 and event 1049", inBatches, alone, single)
 	}
 	waitUntil("event 1050 is dead-lettered", func() bool { return ready(DeadLetterQueue) == 1 })
 	if d, ok, err := ch.Get(DeadLetterQueue, true); err != nil || !ok || d.MessageId != strconv.Itoa(poison) {
@@ -441,7 +541,47 @@ func TestConsumerBatchRabbitMQIntegration(t *testing.T) {
 	}
 	stop()
 	waitUntil("the unfinished batch is back in the queue", func() bool { return ready(NotificationsQueue) == 50 })
+
+	// A consumer of the other queue gets the same like events from there, and leaves this queue alone.
+	counted := make(chan int, 100)
+	counter := &Consumer{URL: url, Queue: LikeCountsQueue, BatchSize: 5000, BatchWait: 300 * time.Millisecond, MaxBackoff: 50 * time.Millisecond,
+		Handler:      func(context.Context, outbox.Event) error { counted <- 1; return nil },
+		BatchHandler: func(_ context.Context, events []outbox.Event) error { counted <- len(events); return nil }}
+	stop = start(counter)
+	total := 0
+	for deadline := time.After(10 * time.Second); total < 1250; {
+		select {
+		case n := <-counted:
+			total += n
+		case <-deadline:
+			t.Fatalf("%s delivered %d of 1250 like events", LikeCountsQueue, total)
+		}
+	}
+	stop()
+	if left := ready(NotificationsQueue); total != 1250 || left != 50 {
+		t.Fatalf("got %d events from %s and %d left in %s, want 1250 and 50", total, LikeCountsQueue, left, NotificationsQueue)
+	}
 	if _, err := ch.QueuePurge(NotificationsQueue, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// purgeLikeCounts empties the like-counts queue of the disposable broker: every like event a test
+// publishes reaches it as well, and the next package's tests must not find it there.
+func purgeLikeCounts(t *testing.T, url string) {
+	t.Helper()
+	conn, err := amqp.Dial(url)
+	if err != nil {
+		t.Error("cannot connect to the disposable RabbitMQ")
+		return
+	}
+	defer conn.Close()
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if _, err := ch.QueuePurge(LikeCountsQueue, false); err != nil {
+		t.Error(err)
 	}
 }

@@ -67,6 +67,9 @@ test('real Vue → Gin → MySQL/media: publish/play, feed paging, two-account i
   expect(range.status()).toBe(206); expect((await range.body()).length).toBe(16)
   await page.getByRole('button', { name: '♡ 点赞', exact: true }).click()
   await expect(page.getByText('1 人点赞', { exact: true })).toBeVisible()
+  // The page counts the like itself; the worker writes the new total a second or two later.
+  const countedLikes = async () => (await (await page.request.get(`/videos/${published.id}/like`, { headers: { Authorization: `Bearer ${alice.token}` } })).json() as { like_count: number }).like_count
+  await expect.poll(countedLikes).toBe(1)
   await page.getByLabel('写下你的评论').fill('账号 A 的真实评论')
   const [commentResponse] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === `/videos/${published.id}/comments` && response.request().method() === 'POST'),
@@ -174,6 +177,7 @@ test('real Vue → Gin → MySQL/media: publish/play, feed paging, two-account i
   await expect(page.locator('.notification-item.unread')).toHaveCount(0)
   await expect(page.locator('#nav-notifications .nav-count')).toHaveCount(0)
 
+  await expect.poll(countedLikes).toBe(2)
   await page.goto(`/#/videos/${published.id}`)
   await expect(page.getByText('2 人点赞', { exact: true })).toBeVisible()
   await expect(page.locator('.follow-button')).toHaveCount(0) // authors cannot follow themselves

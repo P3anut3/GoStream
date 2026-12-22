@@ -210,9 +210,9 @@ func joinInts(values []int) string {
 }
 
 func writeReadSection(p func(string, ...any), cfg *hotConfig, reads []hotResult) {
-	p("## 一、读：热点视频的赞越多，读得越慢")
+	p("## 一、读：热点视频的赞从少到多，读得多快")
 	p("")
-	p("首页和详情页显示点赞数时，都用 `COUNT(*)` 把这条视频的赞现数一遍（`internal/feed/repository.go` 的 `LoadMetadata`、`internal/video/like_repository.go` 的 `GetLikeStatus`）。")
+	p("首页和详情页的点赞数读 `video_stats` 里数好的一行，不现数（`internal/feed/repository.go` 的 `LoadMetadata`、`internal/video/like_repository.go` 的 `GetLikeStatus`）。压测把赞直接插进 MySQL，再用 worker 对账的代码数好。镜像是 2026-12-22 以前的话，读的时候是 `COUNT(*)` 现数。")
 	p("")
 	p("### 首页，每秒 %d 个（游客）", cfg.rate)
 	p("")
@@ -387,6 +387,9 @@ func writeReplaySection(p func(string, ...any), cfg *hotConfig, r *replayResult)
 		p("- 整段的 CPU：MySQL 平均 %s 个、最高 %s 个；API 平均 %s 个、最高 %s 个", formatNumber(cores(r.cpu, "mysql"), 2),
 			formatNumber(peakCores(r.cpu, "mysql"), 2), formatNumber(cores(r.cpu, "api"), 2), formatNumber(peakCores(r.cpu, "api"), 2))
 	}
+	if len(r.counts) > 0 {
+		p("- %s", countSummary(r.counts, r.begin, r.begin.Add(r.elapsed), float64(cfg.replayLikes)/cfg.replayDuration.Seconds()))
+	}
 	p("")
 	p("按请求该发出的时刻分段：")
 	p("")
@@ -398,6 +401,27 @@ func writeReplaySection(p func(string, ...any), cfg *hotConfig, r *replayResult)
 			formatNumber(cores(b.cpu, "mysql"), 2), formatNumber(cores(b.cpu, "api"), 2))
 	}
 	p("")
+}
+
+// countSummary says how far the worker's like count stayed behind the likes between begin and end, in likes
+// and in seconds at rate likes per second, and how soon after end it had counted them all.
+func countSummary(points []countPoint, begin, end time.Time, rate float64) string {
+	looks, worst, sum := 0, 0, 0
+	for _, point := range points {
+		if point.at.Before(begin) || point.at.After(end) {
+			continue
+		}
+		looks++
+		worst = max(worst, point.likes-point.counted)
+		sum += point.likes - point.counted
+	}
+	last := points[len(points)-1]
+	finish := fmt.Sprintf("最后一个赞以后 %.1f 秒数齐", max(0, last.at.Sub(end).Seconds()))
+	if last.counted != last.likes {
+		finish = fmt.Sprintf("最后一个赞以后 %.0f 秒还没数齐，差 %d 个", last.at.Sub(end).Seconds(), last.likes-last.counted)
+	}
+	return fmt.Sprintf("点赞数（worker 同时在跑）：看了 %d 次，计数表比实际最多少 %d 个赞（约 %.1f 秒的量），平均少 %.0f 个；%s",
+		looks, worst, float64(worst)/rate, float64(sum)/float64(max(looks, 1)), finish)
 }
 
 // kindsSuffix lists the kinds of failure after a count, or nothing without failures.

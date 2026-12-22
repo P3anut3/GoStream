@@ -45,24 +45,34 @@ func (r *SQLLikeRepository) LikeVideo(ctx context.Context, userID, videoID uint6
 			return fmt.Errorf("查询视频作者失败: %w", err)
 		}
 		if authorID == userID {
-			return nil // 给自己点赞：点赞照常保存，不通知自己
+			// 给自己点赞：不通知自己，但点赞数要重新数
+			return outbox.Add(tx, outbox.TypeLikeChanged, outbox.LikeChanged{VideoID: videoID})
 		}
 		return outbox.Add(tx, outbox.TypeLikeCreated, outbox.LikeCreated{ActorID: userID, AuthorID: authorID, VideoID: videoID})
 	})
 }
+
+// UnLikeVideo 删掉点赞，并在同一个事务里写一条事件，让点赞数重新数一遍。
 func (r *SQLLikeRepository) UnLikeVideo(ctx context.Context, userID, videoID uint64) error {
-	result := r.DB.WithContext(ctx).Table("video_likes").Where("user_id = ? AND video_id = ?", userID, videoID).Delete(nil)
-	if result.Error != nil {
-		return fmt.Errorf("删除点赞记录失败: %w", result.Error)
-	}
-	return nil
+	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Table("video_likes").Where("user_id = ? AND video_id = ?", userID, videoID).Delete(nil)
+		if result.Error != nil {
+			return fmt.Errorf("删除点赞记录失败: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil // 本来就没点过：点赞数没变，不用写事件
+		}
+		return outbox.Add(tx, outbox.TypeLikeChanged, outbox.LikeChanged{VideoID: videoID})
+	})
 }
+
+// GetLikeStatus 查点赞数和 userID 点过没有。点赞数读 video_stats，是 worker 数好的，不在这里现数，
+// 所以刚点完赞的一两秒里可能还是旧的；“点过没有”按主键查 video_likes，总是准的。
 func (r *SQLLikeRepository) GetLikeStatus(ctx context.Context, userID, videoID uint64) (LikeStatus, error) {
 	var status LikeStatus
-	err := r.DB.WithContext(ctx).Raw(`SELECT
- (SELECT COUNT(*) FROM video_likes WHERE video_id = v.id),
- EXISTS(SELECT 1 FROM video_likes WHERE video_id = v.id AND user_id = ?)
- FROM videos AS v WHERE v.id = ?`, userID, videoID).Row().Scan(&status.LikeCount, &status.Liked)
+	err := r.DB.WithContext(ctx).Raw(`SELECT COALESCE(s.like_count, 0),
+ EXISTS(SELECT 1 FROM video_likes WHERE user_id = ? AND video_id = v.id)
+ FROM videos AS v LEFT JOIN video_stats AS s ON s.video_id = v.id WHERE v.id = ?`, userID, videoID).Row().Scan(&status.LikeCount, &status.Liked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LikeStatus{}, ErrLikeVideoNotFound
 	}

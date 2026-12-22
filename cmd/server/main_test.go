@@ -296,6 +296,12 @@ func TestGinGORMHTTPIntegration(t *testing.T) {
 	if status, _ := request(t, "PUT", path+"/like", other.Token, nil); status != 204 {
 		t.Fatal("repeat B like must be idempotent")
 	}
+	// The likes are counted by the worker, which does not run here: until then the count stays, while
+	// one's own like shows at once.
+	if status, data := request(t, "GET", path+"/like", other.Token, nil); status != 200 || !strings.Contains(string(data), `"like_count":0`) || !strings.Contains(string(data), `"liked":true`) {
+		t.Fatalf("before the count B must see its own like, got %d %s", status, data)
+	}
+	countLikes(t, db)
 	if status, data := request(t, "GET", path+"/like", login.Token, nil); status != 200 || !strings.Contains(string(data), `"like_count":1`) || !strings.Contains(string(data), `"liked":false`) {
 		t.Fatal("A must see B's like count without being personally liked")
 	}

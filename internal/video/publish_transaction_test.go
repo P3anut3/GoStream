@@ -152,7 +152,7 @@ type publishTransactionStore struct {
 func (s *publishTransactionStore) Connect(context.Context) (driver.Conn, error) {
 	return &publishTransactionConn{s: s}, nil
 }
-func (*publishTransactionStore) Driver() driver.Driver { return likeRepositoryDriver{} }
+func (*publishTransactionStore) Driver() driver.Driver { return txTestDriver{} }
 
 type publishTransactionConn struct{ s *publishTransactionStore }
 

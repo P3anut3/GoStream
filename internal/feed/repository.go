@@ -69,10 +69,15 @@ func (r *GORMRepository) LoadMetadata(ctx context.Context, videoIDs, authorIDs [
 	for _, author := range authors {
 		result.Authors[author.ID] = author.Username
 	}
+	// 点赞数读 video_stats 里 worker 数好的，不再现数，所以热门视频和普通视频一样快。
+	// 从 videos 开始连，不从 video_stats 开始：视频的第一个赞还没数进去时，也要看得到“我点过”。
 	var summaries []LikeSummary
-	err := r.DB.WithContext(ctx).Raw(`SELECT video_id, COUNT(*) AS like_count,
-		MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS liked
-		FROM video_likes WHERE video_id IN ? GROUP BY video_id`, viewerID, videoIDs).Scan(&summaries).Error
+	err := r.DB.WithContext(ctx).Raw(`SELECT v.id AS video_id, COALESCE(s.like_count, 0) AS like_count,
+		l.user_id IS NOT NULL AS liked
+		FROM videos v
+		LEFT JOIN video_stats s ON s.video_id = v.id
+		LEFT JOIN video_likes l ON l.user_id = ? AND l.video_id = v.id
+		WHERE v.id IN ?`, viewerID, videoIDs).Scan(&summaries).Error
 	if err != nil {
 		return Metadata{}, fmt.Errorf("批量查询点赞失败: %w", err)
 	}

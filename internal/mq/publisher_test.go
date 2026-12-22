@@ -13,11 +13,19 @@ import (
 )
 
 // Every event type the outbox writes needs a binding, or its messages would be returned and
-// stay in the outbox forever.
-func TestNotificationQueueReceivesEveryOutboxEventType(t *testing.T) {
-	for _, eventType := range []string{outbox.TypeLikeCreated, outbox.TypeCommentCreated} {
-		if !slices.Contains(NotificationEventTypes, eventType) {
-			t.Errorf("%s has no binding to %s", eventType, NotificationsQueue)
+// stay in the outbox forever. An event that notifies nobody must not reach the notifications queue,
+// where it would be rejected, and whatever changes a video's likes must reach the counts.
+func TestEveryOutboxEventTypeHasItsQueues(t *testing.T) {
+	for eventType, want := range map[string]struct{ notifies, counts bool }{
+		outbox.TypeLikeCreated:    {notifies: true, counts: true},
+		outbox.TypeLikeChanged:    {counts: true},
+		outbox.TypeCommentCreated: {notifies: true},
+	} {
+		if got := slices.Contains(NotificationEventTypes, eventType); got != want.notifies {
+			t.Errorf("%s bound to %s: %v, want %v", eventType, NotificationsQueue, got, want.notifies)
+		}
+		if got := slices.Contains(LikeCountEventTypes, eventType); got != want.counts {
+			t.Errorf("%s bound to %s: %v, want %v", eventType, LikeCountsQueue, got, want.counts)
 		}
 	}
 }
@@ -39,7 +47,8 @@ func TestPublisherReportsAnUnreachableBroker(t *testing.T) {
 }
 
 // TestPublisherRabbitMQIntegration publishes to a real RabbitMQ: confirmed events wait in the
-// notifications queue as persistent messages carrying the event ID, type and payload; a message
+// notifications queue as persistent messages carrying the event ID, type and payload, and the ones
+// about likes in the like-counts queue as well; a message
 // no queue receives is returned and not reported; a lost connection is restored on the next call;
 // and a rejected message moves to the dead-letter queue that step 3 relies on.
 // GOSTREAM_TEST_AMQP_URL must point to a disposable broker; the test empties its queues.
@@ -66,11 +75,12 @@ func TestPublisherRabbitMQIntegration(t *testing.T) {
 	if err := DeclareTopology(ch); err != nil {
 		t.Fatalf("declaring the same topology again must succeed: %v", err)
 	}
-	for _, queue := range []string{NotificationsQueue, DeadLetterQueue} {
+	for _, queue := range []string{NotificationsQueue, LikeCountsQueue, DeadLetterQueue} {
 		if _, err := ch.QueuePurge(queue, false); err != nil {
 			t.Fatal(err)
 		}
 	}
+	t.Cleanup(func() { purgeLikeCounts(t, url) }) // the like events below reach that queue too
 	get := func(queue string) (amqp.Delivery, bool) {
 		t.Helper()
 		// Dead-lettering is asynchronous, so poll for a moment before giving up.
@@ -105,6 +115,20 @@ func TestPublisherRabbitMQIntegration(t *testing.T) {
 			message.ContentType != "application/json" || message.DeliveryMode != amqp.Persistent ||
 			string(message.Body) != string(event.Payload) || !message.Timestamp.Equal(created) {
 			t.Fatalf("event %d arrived as %+v", event.ID, message)
+		}
+		if err := message.Ack(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The like also waits to be counted, the comment does not; an unlike waits only there.
+	if confirmed, err := p.Publish(ctx, []outbox.Event{{ID: 8, Type: outbox.TypeLikeChanged, Payload: []byte(`{"video_id":42}`), CreatedAt: created}}); err != nil || !slices.Equal(confirmed, []uint64{8}) {
+		t.Fatalf("the unlike must be confirmed: %v, %v", confirmed, err)
+	}
+	for _, want := range []string{"1", "8"} {
+		message, ok := get(LikeCountsQueue)
+		if !ok || message.MessageId != want {
+			t.Fatalf("event %s must wait in %s, got %+v", want, LikeCountsQueue, message)
 		}
 		if err := message.Ack(false); err != nil {
 			t.Fatal(err)

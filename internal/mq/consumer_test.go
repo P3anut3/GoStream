@@ -317,6 +317,7 @@ func TestConsumerRabbitMQIntegration(t *testing.T) {
 	if err := DeclareTopology(ch); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { purgeLikeCounts(t, url) }) // the like events below reach that queue too
 	purge := func() {
 		t.Helper()
 		for _, queue := range []string{NotificationsQueue, DeadLetterQueue} {

@@ -54,6 +54,9 @@ func TestPrepareHotAddsTheFansAndTheNewestVideo(t *testing.T) {
 		if got := likes(); got != step.to {
 			t.Fatalf("after adding fans %d to %d: %d likes", step.from, step.to, got)
 		}
+		if n, err := countRows(ctx, database.DB, "SELECT COALESCE(SUM(like_count), 0) FROM video_stats WHERE video_id = ?", hot.id); err != nil || n != step.to {
+			t.Fatalf("after adding fans %d to %d the count says %d, %v", step.from, step.to, n, err)
+		}
 	}
 	// A like through the API would also have left an event in the outbox.
 	if _, err := database.DB.ExecContext(ctx, "INSERT INTO outbox_events (event_type, payload) VALUES ('like.created', '{}')"); err != nil {
@@ -64,6 +67,9 @@ func TestPrepareHotAddsTheFansAndTheNewestVideo(t *testing.T) {
 	}
 	if got := likes(); got != 0 {
 		t.Fatalf("the reset must remove the hot video's likes: %d left", got)
+	}
+	if n, err := countRows(ctx, database.DB, "SELECT SUM(like_count) FROM video_stats"); err != nil || n != 60 {
+		t.Fatalf("after the reset only the 60 seeded likes may be counted: %d, %v", n, err)
 	}
 	if n, err := countRows(ctx, database.DB, "SELECT COUNT(*) FROM outbox_events"); err != nil || n != 0 {
 		t.Fatalf("the reset must empty the outbox: %d, %v", n, err)

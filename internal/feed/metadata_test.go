@@ -82,7 +82,8 @@ func TestRepositoryBatchMetadata(t *testing.T) {
 				}
 				return &feedRows{columns: []string{"id", "username"}, values: [][]driver.Value{{int64(2), "作者"}}}, nil
 			}
-			if calls != 2 || !strings.Contains(q, "GROUP BY video_id") || len(args) != 3 || args[0].Value != int64(7) || args[1].Value != int64(30) || args[2].Value != int64(29) {
+			// The counts come ready-made from video_stats: counting here gets slower with every like.
+			if calls != 2 || !strings.Contains(q, "video_stats") || strings.Contains(q, "COUNT(") || len(args) != 3 || args[0].Value != int64(7) || args[1].Value != int64(30) || args[2].Value != int64(29) {
 				t.Fatalf("unexpected like batch: %s", q)
 			}
 			return &feedRows{columns: []string{"video_id", "like_count", "liked"}, values: [][]driver.Value{{int64(30), int64(2), int64(1)}}}, nil

@@ -395,8 +395,26 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	// Every outbox event is sent and every queued message handled, the browser test's included,
 	// and none of them ends up in the dead-letter queue.
 	waitFor("the fan's like becomes a notification", func() bool { return notified("like.created") == "1" })
-	waitFor("the outbox and the notifications queue are empty", func() bool {
-		return pendingEvents() == "0" && queued("gostream.notifications") == "0"
+	waitFor("the outbox and the worker's queues are empty", func() bool {
+		return pendingEvents() == "0" && queued("gostream.notifications") == "0" && queued("gostream.like-counts") == "0"
+	})
+	// The worker counts the likes too, about a second after they arrive; the latest feed shows its count.
+	waitFor("the fan's like is counted in the feed", func() bool {
+		var page struct {
+			Videos []struct {
+				ID        uint64 `json:"id"`
+				LikeCount int    `json:"like_count"`
+			} `json:"videos"`
+		}
+		if err := json.Unmarshal(request(apiBase, "GET", "/feed", "", nil, "", 200, false), &page); err != nil {
+			t.Fatal("cannot read the latest feed")
+		}
+		for _, v := range page.Videos {
+			if v.ID == published.ID {
+				return v.LikeCount == 1
+			}
+		}
+		return false
 	})
 	if queued("gostream.notifications.dead") != "0" {
 		t.Fatal("no event may end up in the dead-letter queue")

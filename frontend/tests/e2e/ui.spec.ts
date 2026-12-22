@@ -278,6 +278,31 @@ test('detail uses escaped text and supports authenticated like/comment/delete', 
   await expect(page.getByLabel('写下你的评论')).toBeDisabled()
 })
 
+test('a like shows at once although the server counts it a moment later', async ({ page }) => {
+  // The worker writes the new total a second or two after the like; until then the server answers with the old one.
+  let liked = false, reads = 0, broken = false
+  await mockAPI(page, async (route, path, method) => {
+    if (path !== '/videos/1/like') return false
+    if (method === 'GET') { reads++; await ok(route, { like_count: 5, liked }) }
+    else if (broken) await ok(route, { error: '点赞失败' }, 500)
+    else { liked = method === 'PUT'; await route.fulfill({ status: 204 }) }
+    return true
+  })
+  await page.goto('/'); await login(page); await page.goto('/#/videos/1')
+  await expect(page.getByText('5 人点赞', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '♡ 点赞', exact: true }).click()
+  await expect(page.getByText('6 人点赞', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '♥ 已点赞', exact: true }).click()
+  await expect(page.getByText('5 人点赞', { exact: true })).toBeVisible()
+  // A like that fails changes nothing on the page.
+  broken = true
+  await page.getByRole('button', { name: '♡ 点赞', exact: true }).click()
+  await expect(page.getByText('点赞失败')).toBeVisible()
+  await expect(page.getByText('5 人点赞', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '♡ 点赞', exact: true })).toHaveAttribute('aria-pressed', 'false')
+  expect(reads).toBe(1)
+})
+
 test('mobile navigation remains usable and invalid cursor requires refresh', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await mockAPI(page, async (route, path) => {

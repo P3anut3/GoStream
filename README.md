@@ -79,7 +79,8 @@ docker compose --env-file .env.compose up -d --build --wait --wait-timeout 180
 都是单机 Docker Desktop（16 个 CPU）上的结果，不是生产数据；方法、完整数字和限制见链接。
 
 - Feed 首页（[缓存测量](docs/learning/14_feed_cache_benchmark.md)）：测出连接池用的是 `database/sql` 的默认值（只留 2 个空闲连接），设好参数以后，32 个并发时每秒成功的请求从 2983 提到 7290（不开缓存）、从 3748 提到 8521（缓存命中），失败从 6.89%、5.55% 降到 0；再让带参数的查询一次发出（`interpolateParams`），同一镜像前后对比又提高 30%～42%。缓存命中在 32 个并发时比不开缓存多成功 12%，每秒 200 个请求时反而慢约 0.1 毫秒：这个缓存的作用是给数据库减压。
-- 热点视频（[热点视频测量](docs/learning/20_hot_video_benchmark.md)）：一个视频一分钟 10 万个赞（每秒 1667 个）全部写进去，p99 49 毫秒；同一个视频每秒最多写进约 2250 个赞，卡在连接池和提交落盘上，不在锁上（行锁等待 0 次）。先出问题的是读：点赞数每次现数，10 万个赞时首页一个请求在 MySQL 里要 8.7 毫秒 CPU，32 个并发时每秒最多 724 个请求，比没有赞时少 94%。最慢的是通知：一个 worker 每秒写约 83 条，10 万条约要 20 分钟（按 10 分钟的速度推算）。
+- 热点视频（[热点视频测量](docs/learning/20_hot_video_benchmark.md)）：一个视频一分钟 10 万个赞（每秒 1667 个）全部写进去，p99 49 毫秒；同一个视频每秒最多写进约 2250 个赞，卡在连接池和提交落盘上，不在锁上（行锁等待 0 次）。先出问题的是读：点赞数每次现数，10 万个赞时首页一个请求在 MySQL 里要 8.7 毫秒 CPU，32 个并发时每秒最多 724 个请求，比没有赞时少 94%。最慢的是通知：一个 worker 每秒写约 83 条，10 万条约要 20 分钟（按 10 分钟的速度推算）。这两处后来都改了，见下面两条。
+- 点赞计数表（[点赞计数表](docs/learning/25_like_counts.md)）：点赞数改成由 worker 大约每秒重新数一遍、写进单独一张表，页面直接读。热门视频有 10 万个赞时，32 个并发刷首页每秒成功的请求从 621 个到 11553 个，和没有赞时一样；一分钟涌进 10 万个赞、worker 同时在跑时，首页中位数从约 300 毫秒到 8～19 毫秒，失败从二十多个到 0，点赞数最多落后 1.4 秒。
 - 通知批量写（[通知批量写](docs/learning/24_notification_batches.md)）：上面那一环改成攒批以后（一批最多 200 条、一次提交、一次确认，投递员每批从 100 条加到 500 条），同样 10 万条通知 17.1 秒写完，平均每秒 5847 条；混合负载每秒 12000 个请求时，没写成的通知从 7 万多条变成 276 条，不再越积越多。
 - 容量（[容量测量](docs/learning/21_capacity_benchmark.md)）：开环逐级加压，一次压一个接口，p99 不超过 100 毫秒时：首页最新流每秒约 14000 个，视频详情测到 20000 个还没到顶（进程内缓存），点赞每秒 1500 个（上限约 2300 个，卡在连接池和提交落盘），关注流只有 250～500 个、750 个时崩溃；按读多写少的比例混在一起，读请求在每秒 3000 个以内满足 100 毫秒，5000 个时崩溃。关注流崩溃的原因是 MySQL 的 `time_zone=SYSTEM`：按 TIMESTAMP 排序时每一行都要调 C 库的 `localtime_r`，里面有一把进程共用的锁；换成 `'+08:00'`（同一个时间）以后，同样的 SQL 在 16 个并发时每秒从 257 次到 5963 次，关注流每秒 3000 个时 p99 仍在 20 毫秒以内，混合负载测到每秒 12000 个也没崩。2026-12-16 已经把 Compose 里 MySQL 的时区改成 `'+08:00'`。
 - 首页时间线（[时间线增量更新](docs/learning/23_timeline_incremental_updates.md)）：原来发布、删除时整份删掉时间线，发布一多就“刚建就删”；改成增量更新以后，固定发布速度把首页读逐级加压，两种做法各测三遍：首页满足 p99 ≤ 100 毫秒的读，每秒发布 50、200 个时从每秒 12000 次提到 16000 次以上（梯子的最高一级，和不发布时一样），每秒发布 200 个时直接命中的读从 9%～34% 变成 100%；每秒发布 800 个以上时两种做法都被 MySQL 写入拖住（提交落盘时连接池被占满），每秒发布 2000 个时都撑不住。压测时逐页比对还抓到一个“过期重建和发布撞在一起会漏视频”的竞态，修好后三遍 120 级比对全部一致。
@@ -99,7 +100,8 @@ scripts/integration-test.sh
 ## 已知问题和限制
 
 - 故障演练发现、还没修的：RabbitMQ 恢复以后，worker 最坏还要等约 30 秒才重试。已修的也有边界：`lock_wait_timeout` 只管表锁，行锁和本身很慢的查询在 MySQL 那边没有上限，MySQL 也察觉不到客户端已经走了，只是每个等锁的查询最多等 5 秒；Redis 熔断按连续失败跳闸（部分失败时可能不跳），每 5 秒的试探仍要等满超时，Redis 回来以后要到下一次试探成功才重新用上（演练里 2.5～3.3 秒）；没发出去的通知提示只记在 worker 的内存里，worker 重启就没了，API 订阅提示的连接卡住时也不会自己重连。详见[故障演练](docs/learning/15_fault_drills.md)第 9～12 节。
-- 热点视频测出来的、还没改的：点赞数每次用 `COUNT(*)` 现数，成本和这个视频的赞数成正比，热点视频会拖慢首页和详情页；一个热点视频的赞一条一条通知，没有合并。详见[热点视频测量](docs/learning/20_hot_video_benchmark.md)第 4、7 节。
+- 点赞数由 worker 统计，正常情况下晚一两秒；一个视频的赞越多，数一遍越久（10 万个约 27 毫秒），到百万级要换办法。详见[点赞计数表](docs/learning/25_like_counts.md)第 6 节。
+- 热点视频测出来的、还没改的：点赞一个一个写，同一个视频每秒两千出头，数据库一出问题点赞就失败；一个热点视频的赞一条一条通知，没有合并。详见[热点视频测量](docs/learning/20_hot_video_benchmark.md)第 4、7 节。
 - 容量测量发现、还没改的：关注流每次把关注的作者的全部视频读出来、按发布时间排序取前 10 个，关注的人和作者的视频越多越贵（时区那一半已经修好，见上面的实测数据）。详见[容量测量](docs/learning/21_capacity_benchmark.md)第 4、5 节。
 - 首页时间线：每秒发布几百个以上时，读和写共用一个连接池，发布的事务等提交落盘时会占满连接，首页也跟着变慢；Redis 出错、删不掉时间线时，已删除的视频最多还会在首页出现 1 分钟。详见[时间线增量更新](docs/learning/23_timeline_incremental_updates.md)第 5、8 节。
 - 视频详情：删除作品时如果 Redis 写不进墓碑（比如熔断器开着），只记一条警告、不重试，已删除的视频最多约 11 分钟还能打开；多实例时，别的实例的进程内缓存最多再显示 5 秒。
@@ -120,6 +122,7 @@ scripts/integration-test.sh
 | [容量测量新手版](docs/learning/22_capacity_for_beginners.md) | QPS、p99 这些名词是什么意思，测出来的数字怎么看，面试时怎么说 |
 | [首页时间线的增量更新](docs/learning/23_timeline_incremental_updates.md) | 模拟面试里发现的“发布一多就刚建就删”：怎么改的，两种做法各自的极限，压测时发现的重建竞态和修法 |
 | [通知批量写](docs/learning/24_notification_batches.md) | 高流量改造第一步：消费者攒批写通知，一批里有坏消息、写完没确认就崩溃时怎么办，参数怎么定的，改前改后的数字 |
+| [点赞计数表](docs/learning/25_like_counts.md) | 高流量改造第二步：点赞数不再每次现数。为什么重新数而不是加 1，两个 worker 同时数怎么办，上线顺序，改前改后的数字 |
 | [Compose 开发环境](docs/learning/12_compose_environment.md)、[配置](docs/learning/08_config_management.md)、[健康检查](docs/learning/09_health_checks.md)、[API 镜像](docs/learning/10_container_basics.md) | 环境和运维 |
 | [Feed 设计](docs/learning/03_feed_design.md)、[模块设计与数据流](docs/learning/04_module_design.md)、[Vue 迁移](docs/learning/13_vue_migration.md) | 较早阶段的设计和验收记录 |
 | [frontend/README.md](frontend/README.md) | 前端开发和测试 |
@@ -184,7 +187,7 @@ mysql -h 127.0.0.1 -P 13306 -u root -p
 SOURCE D:/code/Golang/GoStream/scripts/schema.sql;
 ```
 
-脚本创建 `gostream` 数据库和全部 8 张表（`users`、`videos`、`uploads`、`video_likes`、`video_comments`、`follows`、`outbox_events`、`notifications`），不删除已有数据。`IF NOT EXISTS` 不会更新已有表的结构；它是初始建表脚本，不是数据库迁移系统。应用本身不会自动建表。视频作者外键关联 `users.id`，有视频记录的用户不能直接删除。
+脚本创建 `gostream` 数据库和全部 9 张表（`users`、`videos`、`uploads`、`video_likes`、`video_stats`、`video_comments`、`follows`、`outbox_events`、`notifications`），不删除已有数据。`IF NOT EXISTS` 不会更新已有表的结构；它是初始建表脚本，不是数据库迁移系统。应用本身不会自动建表。视频作者外键关联 `users.id`，有视频记录的用户不能直接删除。
 
 ### 2. 配置本地环境
 
@@ -370,7 +373,7 @@ token 缺失、格式不正确、签名校验失败或过期返回 401；token �
 
 Feed 游标签名使用独立的 `GOSTREAM_FEED_CURSOR_SECRET`，至少 32 字节，采用密码学随机源生成，与 JWT 密钥分开；部署多个实例时保持一致。密钥变化会使已有游标失效。公共页面已接入 Feed，“加载更多”追加结果，“刷新”和更改每批条数重新加载第一批；发布成功回到公共流刷新。“我的视频”仍使用独立页码分页。失败保留已有公共视频，游标失效时提示刷新，旧请求结果不能覆盖新列表。组合索引迁移和隔离执行计划验证见 [索引记录](docs/learning/05_feed_index_verification.md)。
 
-Feed 每条视频新增 `author_name`、`like_count`、`liked`，分别表示作者名、总点赞数和当前用户是否点赞。游客可查看作者和总数，`liked=false`；携带 token 时必须验证，错误凭证返回 401。非空批次共 3 次数据库读取：视频、批量作者、批量点赞聚合；空批次仅查询视频。个人状态不允许进入共享 HTTP 缓存。前端登录/退出时刷新列表，卡片展示作者、计数及已点赞标记。实现和测试证据见 [批量补全说明](docs/learning/06_feed_metadata.md)。
+Feed 每条视频新增 `author_name`、`like_count`、`liked`，分别表示作者名、总点赞数和当前用户是否点赞。游客可查看作者和总数，`liked=false`；携带 token 时必须验证，错误凭证返回 401。非空批次共 3 次数据库读取：视频、批量作者、批量点赞数；空批次仅查询视频。点赞数读 `video_stats`，由 worker 在点赞、取消点赞以后重新数出来，正常情况下晚一两秒；`liked` 直接查点赞记录，总是准的。个人状态不允许进入共享 HTTP 缓存。前端登录/退出时刷新列表，卡片展示作者、计数及已点赞标记。实现和测试证据见 [批量补全说明](docs/learning/06_feed_metadata.md)。
 
 `node scripts/web_feed_test.cjs` 使用模拟 DOM/API 验证游标传递、刷新、追加、失败重试、模式切换、退出登录和请求竞态；`node scripts/web_publish_test.cjs` 同时验证发布后刷新公共流。它们不替代实际浏览器的布局与播放验收。
 

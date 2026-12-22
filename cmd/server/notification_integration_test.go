@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"gostream/internal/database"
+	"gostream/internal/mq"
 	"gostream/internal/notification"
 	"gostream/internal/outbox"
 )
@@ -148,7 +150,8 @@ func TestNotificationHTTPMySQLIntegration(t *testing.T) {
 	expect(http.StatusNoContent, http.MethodDelete, fan, fmt.Sprintf("/videos/%d/like", videoID), nil)
 	expect(http.StatusNoContent, http.MethodPut, fan, fmt.Sprintf("/videos/%d/like", videoID), nil)
 
-	// Stand in for the worker: every outbox event goes through the same service it uses.
+	// Stand in for the worker: every outbox event that its queue receives goes through the same service it
+	// uses. The unlike only has the likes counted again, which is another queue.
 	rows, err := pool.QueryContext(ctx, "SELECT id, event_type, payload, created_at FROM outbox_events ORDER BY id")
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +162,9 @@ func TestNotificationHTTPMySQLIntegration(t *testing.T) {
 		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &e.CreatedAt); err != nil {
 			t.Fatal(err)
 		}
-		events = append(events, e)
+		if slices.Contains(mq.NotificationEventTypes, e.Type) {
+			events = append(events, e)
+		}
 	}
 	rows.Close()
 	if len(events) != 3 {

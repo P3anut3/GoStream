@@ -39,11 +39,12 @@ async function loadLikes() {
 async function toggleLike() {
   if (!session.token) { session.requireLogin(); return }
   if (likeBusy.value || likeLoading.value || !likes.value) return
-  const target = id.value, revision = session.revision
+  const target = id.value, revision = session.revision, liked = !likes.value.liked
   likeBusy.value = true; likeError.value = ''
   try {
-    await session.call(`/videos/${target}/like`, { method: likes.value.liked ? 'DELETE' : 'PUT' }, 'required')
-    if (target === id.value && revision === session.revision) await loadLikes()
+    await session.call(`/videos/${target}/like`, { method: liked ? 'PUT' : 'DELETE' }, 'required')
+    // 服务端的点赞数由后台统计，一两秒以后才变。这里自己加减，不重新查：马上查到的还是旧数字，看起来像没点上。
+    if (target === id.value && revision === session.revision && likes.value) likes.value = { liked, like_count: Math.max(0, likes.value.like_count + (liked ? 1 : -1)) }
   } catch (cause) { if (target === id.value && revision === session.revision) likeError.value = errorMessage(cause) }
   finally { likeBusy.value = false }
 }

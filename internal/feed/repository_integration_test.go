@@ -9,6 +9,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"gostream/internal/database"
 	"gostream/internal/testutil/mysqltest"
 )
 
@@ -100,4 +101,44 @@ func TestListLatestMySQLIntegration(t *testing.T) {
 	assertIDs(items, err, []uint64{})
 	items, err = repo.ListLatest(ctx, nil, 2)
 	assertIDs(items, err, []uint64{104, 103}) // Refresh sees the new head.
+}
+
+// TestLoadMetadataMySQLIntegration: the counts come from video_stats as the worker left them, whatever the
+// likes say by now, while a viewer's own like comes from the likes themselves, also when the video has
+// never been counted. Guests like nothing.
+func TestLoadMetadataMySQLIntegration(t *testing.T) {
+	pool := mysqltest.New(t).DB
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, statement := range []string{
+		"INSERT INTO users (id, username, password_hash) VALUES (1, 'meta_author', 'x'), (2, 'meta_viewer', 'x')",
+		"INSERT INTO videos (id, author_id, title, play_url, cover_url) VALUES (10, 1, 'a', '/v', '/c'), (11, 1, 'b', '/v', '/c'), (12, 1, 'c', '/v', '/c')",
+		"INSERT INTO video_likes (user_id, video_id) VALUES (2, 10), (2, 11), (1, 12)",
+		"INSERT INTO video_stats (video_id, like_count) VALUES (10, 100000), (12, 7)",
+	} {
+		if _, err := pool.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := &GORMRepository{DB: database.WrapSQL(pool)}
+	for _, tc := range []struct {
+		name   string
+		viewer uint64
+		want   map[uint64]LikeSummary
+	}{
+		{name: "viewer", viewer: 2, want: map[uint64]LikeSummary{
+			10: {VideoID: 10, LikeCount: 100000, Liked: true},
+			11: {VideoID: 11, LikeCount: 0, Liked: true}, // the first like, not counted yet
+			12: {VideoID: 12, LikeCount: 7},
+		}},
+		{name: "guest", want: map[uint64]LikeSummary{10: {VideoID: 10, LikeCount: 100000}, 11: {VideoID: 11}, 12: {VideoID: 12, LikeCount: 7}}},
+	} {
+		got, err := repo.LoadMetadata(ctx, []uint64{12, 99, 11, 10}, []uint64{1}, tc.viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Likes, tc.want) || got.Authors[1] != "meta_author" {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
 }

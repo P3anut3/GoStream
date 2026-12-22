@@ -1,6 +1,7 @@
 package video
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -32,12 +33,14 @@ func TestSQLLikeRepositoryLikeVideo(t *testing.T) {
 		authorError, outboxError error
 		wantError                error
 		wantStatements           []string
-		wantEvent                string
+		wantType, wantEvent      string // wantType: like.created unless the case says otherwise
 		wantCommit               bool
 	}{
 		{name: "like_writes_an_event_for_the_author", likeResult: driver.RowsAffected(1), authorID: 99, wantStatements: everything,
 			wantEvent: `{"actor_id":12,"author_id":99,"video_id":34}`, wantCommit: true},
-		{name: "own_video_writes_no_event", likeResult: driver.RowsAffected(1), authorID: 12, wantStatements: likeAndAuthor, wantCommit: true},
+		// Nobody is notified of their own like, but the video's likes have to be counted again.
+		{name: "own_video_only_asks_for_a_recount", likeResult: driver.RowsAffected(1), authorID: 12, wantStatements: everything,
+			wantType: "like.changed", wantEvent: `{"video_id":34}`, wantCommit: true},
 		{name: "duplicate_like", likeError: &mysql.MySQLError{Number: 1062}, wantError: ErrAlreadyLiked, wantStatements: likeOnly},
 		{name: "wrapped_duplicate_like", likeError: fmt.Errorf("driver: %w", &mysql.MySQLError{Number: 1062}), wantError: ErrAlreadyLiked, wantStatements: likeOnly},
 		{name: "video_not_found", likeResult: driver.RowsAffected(0), wantError: ErrLikeVideoNotFound, wantStatements: likeOnly},
@@ -62,8 +65,8 @@ func TestSQLLikeRepositoryLikeVideo(t *testing.T) {
 						}
 						return tc.likeResult, tc.likeError
 					case outboxInsertSQL:
-						if len(args) != 2 || args[0].Value != "like.created" {
-							t.Errorf("the event type must be like.created, got %v", args)
+						if len(args) != 2 || args[0].Value != cmp.Or(tc.wantType, "like.created") {
+							t.Errorf("the event type must be %s, got %v", cmp.Or(tc.wantType, "like.created"), args)
 						}
 						event, _ = args[1].Value.(string)
 						return driver.RowsAffected(1), tc.outboxError
@@ -115,32 +118,6 @@ func TestSQLLikeRepositoryTransactionFailures(t *testing.T) {
 			}
 		})
 	}
-}
-
-type likeRepositoryConnector struct {
-	exec func(context.Context, string, []driver.NamedValue) (driver.Result, error)
-}
-
-func (c likeRepositoryConnector) Connect(context.Context) (driver.Conn, error) {
-	return likeRepositoryConn{connector: c}, nil
-}
-func (likeRepositoryConnector) Driver() driver.Driver { return likeRepositoryDriver{} }
-
-type likeRepositoryDriver struct{}
-
-func (likeRepositoryDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("use connector")
-}
-
-type likeRepositoryConn struct{ connector likeRepositoryConnector }
-
-func (likeRepositoryConn) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("unexpected Prepare")
-}
-func (likeRepositoryConn) Begin() (driver.Tx, error) { return nil, errors.New("unexpected Begin") }
-func (likeRepositoryConn) Close() error              { return nil }
-func (c likeRepositoryConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	return c.connector.exec(ctx, query, args)
 }
 
 type likeRepositoryResult struct{ err error }

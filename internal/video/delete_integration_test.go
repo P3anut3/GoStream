@@ -2,6 +2,7 @@ package video
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -420,7 +421,15 @@ func TestDeleteIntegration(t *testing.T) {
 			}
 		}
 	})
+	// countLikes stands in for the worker, which counts the likes a moment after they changed.
+	countLikes := func(t *testing.T) {
+		t.Helper()
+		if err := (&LikeCounts{DB: database.WrapSQL(db)}).Recount(context.Background(), []uint64{published.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Run("status_counts_both_likes", func(t *testing.T) {
+		countLikes(t)
 		for _, token := range []string{ownerToken, otherToken} {
 			status, body := request(http.MethodGet, path+"/like", token, nil)
 			var result struct {
@@ -464,6 +473,7 @@ func TestDeleteIntegration(t *testing.T) {
 		})
 	}
 	t.Run("status_query_separates_total_and_identity_without_writes", func(t *testing.T) {
+		countLikes(t)
 		for _, tc := range []struct {
 			token string
 			liked bool
@@ -532,6 +542,9 @@ func TestDeleteIntegration(t *testing.T) {
 		var count int
 		if err := db.QueryRow("SELECT COUNT(*) FROM video_likes WHERE video_id = ?", published.ID).Scan(&count); err != nil || count != 0 {
 			t.Error("deleting the video must remove its likes")
+		}
+		if err := db.QueryRow("SELECT COUNT(*) FROM video_stats WHERE video_id = ?", published.ID).Scan(&count); err != nil || count != 0 {
+			t.Error("deleting the video must remove its like count")
 		}
 	})
 	t.Run("video_deletion_cascades_comments", func(t *testing.T) {

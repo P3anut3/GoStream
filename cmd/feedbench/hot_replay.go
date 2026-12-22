@@ -17,6 +17,7 @@ type replayResult struct {
 	likes, feeds   []timedSample  // every request, by when it fell due
 	elapsed        time.Duration  // from begin until the last request came back
 	stored, events int            // the hot video's likes and the outbox events afterwards
+	counts         []countPoint   // with -worker: how the worker's like count kept up
 	buckets        []replayBucket // the replay cut into slices of cfg.bucket
 	cpu            map[string]cpuStat
 }
@@ -31,6 +32,48 @@ type replayBucket struct {
 	cpu               map[string]cpuStat
 }
 
+// countPoint is one look at the hot video: the likes it has, and how many of them its count in
+// video_stats, which the worker writes, already includes.
+type countPoint struct {
+	at             time.Time
+	likes, counted int
+}
+
+// How often the replay looks at the like count, and how long it waits for the count after the last like.
+const (
+	countInterval = 500 * time.Millisecond
+	countTimeout  = 30 * time.Second
+)
+
+// watchCounts looks every interval until the likes are over (done is closed) and all of them are counted,
+// or until timeout has passed after the last one.
+func watchCounts(ctx context.Context, look func(context.Context) (countPoint, error), done <-chan struct{}, interval, timeout time.Duration) ([]countPoint, error) {
+	var points []countPoint
+	var over time.Time
+	for {
+		if over.IsZero() {
+			select {
+			case <-done:
+				over = time.Now()
+			default:
+			}
+		}
+		point, err := look(ctx)
+		if err != nil {
+			return points, err
+		}
+		points = append(points, point)
+		if !over.IsZero() && (point.counted == point.likes || time.Since(over) >= timeout) {
+			return points, nil
+		}
+		select {
+		case <-ctx.Done():
+			return points, ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
 // runReplay starts from a hot video without likes and sends cfg.replayLikes likes, every one by another
 // fan, spread evenly over cfg.replayDuration, and the latest feed at cfg.replayFeedRate meanwhile. Both
 // are open loops: a request goes out when it is due, whether or not the earlier ones have come back.
@@ -42,6 +85,19 @@ func runReplay(ctx context.Context, cfg *hotConfig, client *http.Client, hot hot
 	like := request(client, http.MethodPut, fmt.Sprintf("%s/videos/%d/like", cfg.api, hot.id), tokens, http.StatusNoContent)
 	feedSend := request(client, http.MethodGet, fmt.Sprintf("%s/feed?limit=%d", cfg.api, cfg.limit), nil, http.StatusOK)
 	r := &replayResult{}
+	var watching sync.WaitGroup
+	var watchErr error
+	likesDone := make(chan struct{})
+	if cfg.worker {
+		watching.Go(func() {
+			r.counts, watchErr = watchCounts(ctx, func(ctx context.Context) (countPoint, error) {
+				point := countPoint{at: time.Now()}
+				err := cfg.data.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM video_likes WHERE video_id = ?),
+					COALESCE((SELECT like_count FROM video_stats WHERE video_id = ?), 0)`, hot.id, hot.id).Scan(&point.likes, &point.counted)
+				return point, err
+			}, likesDone, countInterval, countTimeout)
+		})
+	}
 	o, err := observe(ctx, &cfg.meter, client, func(ctx context.Context) error {
 		r.begin = time.Now().Add(50 * time.Millisecond)
 		var wg sync.WaitGroup
@@ -53,8 +109,13 @@ func runReplay(ctx context.Context, cfg *hotConfig, client *http.Client, hot hot
 		r.elapsed = time.Since(r.begin)
 		return nil
 	})
+	close(likesDone)
+	watching.Wait()
 	if err != nil {
 		return nil, fmt.Errorf("replay: %w", err)
+	}
+	if watchErr != nil {
+		return nil, fmt.Errorf("replay: watch the like count: %w", watchErr)
 	}
 	r.observation = o
 	if r.stored, err = countRows(ctx, cfg.data, "SELECT COUNT(*) FROM video_likes WHERE video_id = ?", hot.id); err != nil {

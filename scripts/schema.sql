@@ -49,6 +49,14 @@ CREATE TABLE IF NOT EXISTS video_likes (
         ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS video_stats ( -- 视频的计数，由 worker 重新数出来写进去，API 只读；没有这一行就是 0 个赞
+    video_id BIGINT UNSIGNED NOT NULL,
+    like_count BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    PRIMARY KEY (video_id),
+    CONSTRAINT fk_video_stats_video FOREIGN KEY (video_id) REFERENCES videos(id)
+        ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS video_comments (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     video_id BIGINT UNSIGNED NOT NULL,

@@ -150,7 +150,7 @@ func TestWorkerStoresNotificationsInBatches(t *testing.T) {
 	if err := mq.DeclareTopology(ch); err != nil {
 		t.Fatal(err)
 	}
-	for _, queue := range []string{mq.NotificationsQueue, mq.DeadLetterQueue} {
+	for _, queue := range []string{mq.NotificationsQueue, mq.LikeCountsQueue, mq.DeadLetterQueue} {
 		if _, err := ch.QueuePurge(queue, false); err != nil {
 			t.Fatal(err)
 		}

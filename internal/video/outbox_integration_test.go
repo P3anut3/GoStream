@@ -18,8 +18,9 @@ import (
 )
 
 // TestOutboxMySQLIntegration runs likes and comments against a real MySQL and checks the
-// events they leave in the outbox: one per new like or comment on someone else's video, none
-// for duplicates, own videos or missing videos, and none without the like or comment itself.
+// events they leave in the outbox: one per new like or comment on someone else's video, one that only
+// has the likes counted again per own like and per unlike, none for duplicates, own comments or missing
+// videos, and none without the like or comment itself.
 // It also checks that the 007 migration creates the same table as scripts/schema.sql.
 // GOSTREAM_TEST_MYSQL_DSN must point to a disposable server; the test creates and drops its
 // own databases.
@@ -163,6 +164,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	likeEvent := func(actor uint64) event {
 		return event{outbox.TypeLikeCreated, map[string]uint64{"actor_id": actor, "author_id": author, "video_id": video}}
 	}
+	countEvent := event{outbox.TypeLikeChanged, map[string]uint64{"video_id": video}}
 	expectEvents := func(step string, want ...event) {
 		t.Helper()
 		got := events()
@@ -180,7 +182,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	if err := likes.LikeVideo(ctx, fan, video); err != nil {
 		t.Fatalf("a repeated like must still succeed, got %v", err)
 	}
-	// Liking your own video is kept, but nobody needs to be told.
+	// Liking your own video is kept; nobody needs to be told, only the likes have to be counted again.
 	if err := likes.LikeVideo(ctx, author, video); err != nil {
 		t.Fatal(err)
 	}
@@ -190,16 +192,19 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	if n := count("SELECT COUNT(*) FROM video_likes WHERE video_id = ?", video); n != 2 {
 		t.Fatalf("likes from the fan and the author must be stored, got %d", n)
 	}
-	expectEvents("duplicate, own and missing likes", likeEvent(fan))
-	// Unliking leaves no event; liking again is a new like and a new event.
-	if err := likes.UnLikeVideo(ctx, fan, video); err != nil {
-		t.Fatal(err)
+	expectEvents("duplicate, own and missing likes", likeEvent(fan), countEvent)
+	// Unliking has the likes counted again, once: there is nothing left for the second time. Liking
+	// again is a new like and a new event.
+	for range 2 {
+		if err := likes.UnLikeVideo(ctx, fan, video); err != nil {
+			t.Fatal(err)
+		}
 	}
-	expectEvents("unlike", likeEvent(fan))
+	expectEvents("unlike", likeEvent(fan), countEvent, countEvent)
 	if err := likes.LikeVideo(ctx, fan, video); err != nil {
 		t.Fatal(err)
 	}
-	expectEvents("like after unlike", likeEvent(fan), likeEvent(fan))
+	expectEvents("like after unlike", likeEvent(fan), countEvent, countEvent, likeEvent(fan))
 
 	// Comments follow the same rules and carry the comment ID.
 	created, err := comments.CreateComment(ctx, fan, video, "拍得真好")
@@ -213,7 +218,7 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	if _, err := comments.CreateComment(ctx, fan, missingVideo, "hello"); !errors.Is(err, ErrCommentVideoNotFound) {
 		t.Fatalf("commenting on a missing video must be ErrCommentVideoNotFound, got %v", err)
 	}
-	expectEvents("comments", likeEvent(fan), likeEvent(fan), commentEvent)
+	expectEvents("comments", likeEvent(fan), countEvent, countEvent, likeEvent(fan), commentEvent)
 
 	// Concurrent duplicate likes: one wins, the rest are duplicates, and there is one event.
 	rush := newUser("outbox_rush")
@@ -244,6 +249,12 @@ func TestOutboxMySQLIntegration(t *testing.T) {
 	}
 	if err := likes.LikeVideo(ctx, late, video); err == nil || errors.Is(err, ErrLikeVideoNotFound) {
 		t.Fatalf("a like whose event cannot be written must fail, got %v", err)
+	}
+	if err := likes.UnLikeVideo(ctx, fan, video); err == nil {
+		t.Fatal("an unlike whose event cannot be written must fail")
+	}
+	if n := count("SELECT COUNT(*) FROM video_likes WHERE user_id = ? AND video_id = ?", fan, video); n != 1 {
+		t.Fatalf("the unlike must roll back with its event, found %d likes", n)
 	}
 	if _, err := comments.CreateComment(ctx, late, video, "看不到我"); err == nil {
 		t.Fatal("a comment whose event cannot be written must fail")

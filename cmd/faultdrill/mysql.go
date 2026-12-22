@@ -89,6 +89,7 @@ type eventCounts struct {
 	likes         int // like events in the outbox, sent or not
 	notifications int // notifications of the author
 	missing       int // like events without a notification
+	miscounted    int // videos whose count in video_stats is not the number of their likes
 }
 
 // counts reads eventCounts; recipient is the author whose videos the fans like.
@@ -101,8 +102,10 @@ func (s *store) counts(ctx context.Context, recipient uint64) (eventCounts, erro
 		(SELECT COUNT(*) FROM outbox_events WHERE event_type = 'like.created'),
 		(SELECT COUNT(*) FROM notifications WHERE recipient_id = ?),
 		(SELECT COUNT(*) FROM outbox_events AS e LEFT JOIN notifications AS n ON n.event_id = e.id
-			WHERE e.event_type = 'like.created' AND n.id IS NULL)`, recipient).
-		Scan(&c.pending, &c.likes, &c.notifications, &c.missing)
+			WHERE e.event_type = 'like.created' AND n.id IS NULL),
+		(SELECT COUNT(*) FROM videos AS v LEFT JOIN video_stats AS s ON s.video_id = v.id
+			WHERE COALESCE(s.like_count, 0) <> (SELECT COUNT(*) FROM video_likes AS l WHERE l.video_id = v.id))`, recipient).
+		Scan(&c.pending, &c.likes, &c.notifications, &c.missing, &c.miscounted)
 	return c, err
 }
 

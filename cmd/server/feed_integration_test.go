@@ -95,6 +95,7 @@ func TestFeedHTTPMySQLIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	countLikes(t, pool)
 	// get reads one page as viewer (0 for a guest) and checks its videos, their like counts, the
 	// viewer's own likes, and that the page takes a fixed number of batch reads (no N+1).
 	get := func(query string, ids []uint64, more bool, token string, viewer uint64) feed.ListResponse {

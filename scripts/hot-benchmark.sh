@@ -12,7 +12,9 @@
 # "feedbench hot"; a short trial, for example:
 #   scripts/hot-benchmark.sh -fans 3000 -levels 0,1000,3000 -rounds 1 -duration 3s -replay-likes 3000 -replay-duration 10s
 # HOT_DRAIN=0 leaves out the worker part; HOT_DRAIN_TIMEOUT (10m by default) is how long it waits for the
-# worker before it estimates the rest from the pace so far. The APIs' pool settings and
+# worker before it estimates the rest from the pace so far. HOT_WORKER=1 starts RabbitMQ and the worker
+# before the phases instead, so that the replay runs against everything at once and the report says how
+# far the worker's like count stays behind; it leaves out the drain. The APIs' pool settings and
 # interpolateParams follow the same variables as in scripts/feed-benchmark.sh.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -100,9 +102,15 @@ out="bench-results/hot-$(date +%Y%m%d-%H%M%S).md"
   fi
   echo "- API 的 DSN：interpolateParams=${COMPOSE_MYSQL_INTERPOLATE_PARAMS:-true}（true 时 API 发的都是文本语句，每条语句的扫描行数和 CPU 才统计得到）"
   echo
-  bench hot -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 -stats-file /bench/stats.txt "$@"
+  worker=()
+  if [ "${HOT_WORKER:-0}" != 0 ]; then
+    echo "starting rabbitmq and worker" >&2
+    compose up --detach --wait --wait-timeout 180 --no-build --pull never worker >&2
+    worker=(-worker)
+  fi
+  bench hot -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 -stats-file /bench/stats.txt ${worker[@]+"${worker[@]}"} "$@"
 
-  if [ "${HOT_DRAIN:-1}" != 0 ]; then
+  if [ "${HOT_DRAIN:-1}" != 0 ] && [ "${HOT_WORKER:-0}" = 0 ]; then
     # Watch first, then start RabbitMQ and the worker, so that the watch sees the worker begin.
     bench drain -timeout "${HOT_DRAIN_TIMEOUT:-10m}" -stats-file /bench/stats.txt > "$work/drain.md" &
     drain=$!

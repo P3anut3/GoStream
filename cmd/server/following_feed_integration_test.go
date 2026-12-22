@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,6 +97,17 @@ func TestFollowingFeedHTTPMySQLIntegration(t *testing.T) {
 	}
 	if _, err := pool.ExecContext(ctx, string(migration)); err != nil {
 		t.Fatalf("006 migration failed: %v", err)
+	}
+	if migration, err = os.ReadFile("../../scripts/migrations/010_video_stats.sql"); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range strings.Split(string(migration), ";") {
+		if strings.TrimSpace(statement) == "" {
+			continue
+		}
+		if _, err := pool.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("010 migration failed: %v", err)
+		}
 	}
 
 	secret := []byte("test-only-jwt-secret-at-least-32-bytes")

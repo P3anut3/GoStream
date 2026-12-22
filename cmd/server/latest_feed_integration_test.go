@@ -162,6 +162,7 @@ func TestLatestFeedTimelineHTTPIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	countLikes(t, pool)
 	const timelineKey = "gostream:feed:latest:v1:ids"
 
 	// walk follows next_cursor with two videos per page and returns every page body and the

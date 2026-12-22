@@ -157,7 +157,7 @@ const (
 		"worker 把卡住期间发不出去的提示记下来，每秒补发一轮，熔断的冷却时间一到，补发就是试探，所以预期解冻后几秒内（最多约一个冷却期加一秒）作者的推送连接收到提示。"
 	rabbitIntro = "粉丝每秒点赞一次，`docker compose stop rabbitmq`，停一段时间再启动。" +
 		"点赞只写 MySQL：点赞和发件箱事件在同一个事务里，不碰 RabbitMQ。" +
-		"预期：点赞照常 204，事件留在发件箱；RabbitMQ 回来后 worker 把积压发完，作者的每个点赞事件正好一条通知。" +
+		"预期：点赞照常 204，事件留在发件箱；RabbitMQ 回来后 worker 把积压发完，作者的每个点赞事件正好一条通知，点赞数也追上来。" +
 		"worker 的发送和消费各自从 1 秒开始翻倍重试，最长隔 30 秒，所以 RabbitMQ 回来后可能还要等最多约 30 秒。"
 	workerIntro = "粉丝每秒点赞 3 次，`docker compose kill --signal SIGKILL worker`（不给它收尾的机会，相当于进程崩溃或被 OOM 杀掉），过一会儿再启动。" +
 		"预期：没确认的消息回到队列，没标记已发送的事件留在发件箱，worker 重启后重新处理；同一事件投递两次会撞上通知表的唯一键，所以作者的每个点赞事件正好一条通知。"
@@ -495,7 +495,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	u.finish()
 	r.event(r.end, "停止背景请求")
 	after, countErr := e.store.counts(ctx, e.author.id)
-	queues, queueErr := e.compose.queues(ctx)
+	queues, queueErr := e.settledQueues(ctx)
 
 	for _, kind := range background {
 		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（RabbitMQ 不在请求的路径上）")
@@ -506,7 +506,8 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	r.expect(drainErr == nil, "开始启动 RabbitMQ 以后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, restart, drainErr))
 	r.expect(countErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, countErr))
-	r.expect(queueErr == nil && queuesEmpty(queues), "通知队列和死信队列都是空的", formatQueues(queues, queueErr))
+	r.expect(countErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, countErr))
+	r.expect(queueErr == nil && queuesEmpty(queues), "通知队列、计数队列和死信队列都是空的", formatQueues(queues, queueErr))
 	first := u.stream.firstEventAfter(restart)
 	r.expect(!first.IsZero(), "恢复以后作者的推送连接收到提示", eventDelay(first, restart)+"（从开始启动算）")
 
@@ -525,8 +526,8 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	return r
 }
 
-// waitDrained waits until the outbox is empty (relayed) and every like event has its notification
-// (drained).
+// waitDrained waits until the outbox is empty (relayed) and every like event has its notification and is
+// counted (drained).
 func (e *drillEnv) waitDrained(ctx context.Context) (relayed, drained time.Time, err error) {
 	drained, err = waitFor(ctx, drainTimeout, 500*time.Millisecond, func(ctx context.Context) bool {
 		c, err := e.store.counts(ctx, e.author.id)
@@ -536,7 +537,7 @@ func (e *drillEnv) waitDrained(ctx context.Context) (relayed, drained time.Time,
 		if c.pending == 0 && relayed.IsZero() {
 			relayed = time.Now()
 		}
-		return c.pending == 0 && c.missing == 0
+		return c.pending == 0 && c.missing == 0 && c.miscounted == 0
 	})
 	return relayed, drained, err
 }
@@ -555,11 +556,37 @@ func countsState(c eventCounts, err error) string {
 	return fmt.Sprintf("点赞事件 %d 条，通知 %d 条，没有通知的事件 %d 条，待发送 %d 条", c.likes, c.notifications, c.missing, c.pending)
 }
 
-// notificationQueues are the queue of the worker and its dead letter queue (internal/mq/topology.go).
-var notificationQueues = []string{"gostream.notifications", "gostream.notifications.dead"}
+func miscountedState(c eventCounts, err error) string {
+	if err != nil {
+		return "没读到：" + err.Error()
+	}
+	return fmt.Sprintf("对不上的视频 %d 个", c.miscounted)
+}
+
+// workerQueues are the queues of the worker's two consumers and their dead letter queue (internal/mq/topology.go).
+var workerQueues = []string{"gostream.notifications", "gostream.like-counts", "gostream.notifications.dead"}
+
+// queueRefresh is a little longer than RabbitMQ takes to refresh what rabbitmqctl says about a quorum queue
+// (5 seconds): until then it can still show messages that have long been acknowledged, or not yet show new ones.
+const queueRefresh = 6 * time.Second
+
+// settledQueues reads the queues once their numbers are fresh, and then every second until they are empty,
+// for at most another queueRefresh.
+func (e *drillEnv) settledQueues(ctx context.Context) (map[string]queueDepth, error) {
+	if err := sleep(ctx, queueRefresh); err != nil {
+		return nil, err
+	}
+	var depths map[string]queueDepth
+	var err error
+	waitFor(ctx, queueRefresh, time.Second, func(ctx context.Context) bool {
+		depths, err = e.compose.queues(ctx)
+		return err == nil && queuesEmpty(depths)
+	})
+	return depths, err
+}
 
 func queuesEmpty(depths map[string]queueDepth) bool {
-	for _, name := range notificationQueues {
+	for _, name := range workerQueues {
 		depth, ok := depths[name]
 		if !ok || depth.ready != 0 || depth.unacked != 0 {
 			return false
@@ -572,8 +599,8 @@ func formatQueues(depths map[string]queueDepth, err error) string {
 	if err != nil {
 		return "没读到：" + err.Error()
 	}
-	parts := make([]string, 0, len(notificationQueues))
-	for _, name := range notificationQueues {
+	parts := make([]string, 0, len(workerQueues))
+	for _, name := range workerQueues {
 		depth, ok := depths[name]
 		if !ok {
 			parts = append(parts, name+" 不存在")
@@ -671,7 +698,7 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	u.finish()
 	r.event(r.end, "停止背景请求")
 	after, afterErr := e.store.counts(ctx, e.author.id)
-	queues, queuesErr := e.compose.queues(ctx)
+	queues, queuesErr := e.settledQueues(ctx)
 
 	for _, kind := range background {
 		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200")
@@ -681,10 +708,11 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	r.expect(drainErr == nil, "worker 启动后 "+formatSeconds(drainTimeout)+"内发完积压、写完通知", drainState(relayed, drained, started, drainErr))
 	r.expect(afterErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, afterErr))
-	r.expect(queuesErr == nil && queuesEmpty(queues), "通知队列和死信队列都是空的", formatQueues(queues, queuesErr))
+	r.expect(afterErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, afterErr))
+	r.expect(queuesErr == nil && queuesEmpty(queues), "通知队列、计数队列和死信队列都是空的", formatQueues(queues, queuesErr))
 
 	if queueErr == nil && countErr == nil {
-		depth := queuesBefore[notificationQueues[0]]
+		depth := queuesBefore[workerQueues[0]]
 		r.note("杀掉之前：发件箱待发送 %d 条；通知队列待消费 %d 条、worker 已取走未确认 %d 条（未确认的会在连接断开后回到队列，重新投递）。",
 			countsBefore.pending, depth.ready, depth.unacked)
 	}

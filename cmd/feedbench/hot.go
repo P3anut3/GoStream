@@ -69,6 +69,7 @@ type hotConfig struct {
 	replayFeedRate     int
 	bucket             time.Duration
 	maxInFlight        int
+	worker             bool // the worker runs during the replay: watch its like count
 }
 
 // observation is what MySQL and the API recorded while one round ran: the statements the API's MySQL
@@ -148,6 +149,7 @@ func runHot(args []string) error {
 	flags.DurationVar(&cfg.replayDuration, "replay-duration", time.Minute, "the replay spreads its likes over this time")
 	flags.IntVar(&cfg.replayFeedRate, "replay-feed-rate", 200, "feed requests per second during the replay")
 	flags.DurationVar(&cfg.bucket, "bucket", 5*time.Second, "the replay's table has a row per this much time")
+	flags.BoolVar(&cfg.worker, "worker", false, "the worker is running: during the replay, watch how far its like count stays behind")
 	flags.IntVar(&cfg.maxInFlight, "max-in-flight", 2000, "most requests an open loop keeps open at once")
 	if err := flags.Parse(args); err != nil {
 		return err

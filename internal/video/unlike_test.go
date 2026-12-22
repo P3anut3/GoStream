@@ -1,6 +1,7 @@
 package video
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -8,7 +9,6 @@ import (
 	"errors"
 	"gostream/internal/database"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -16,41 +16,45 @@ import (
 	ut "gostream/internal/testutil"
 )
 
+// TestSQLLikeRepositoryUnLikeVideo: the like and the event that has the video's likes counted again go
+// together, in one transaction; without a like there is nothing to count again.
 func TestSQLLikeRepositoryUnLikeVideo(t *testing.T) {
+	const deleteSQL = "DELETE FROM `video_likes` WHERE user_id = ? AND video_id = ?"
 	failure := errors.New("database unavailable")
 	for _, tc := range []struct {
-		name     string
-		affected int64
-		err      error
+		name                   string
+		affected               int64
+		deleteError, sendError error
+		wantStatements         []string
+		wantCommit             bool
 	}{
-		{name: "existing_like_deleted", affected: 1},
-		{name: "absent_like_is_success"},
-		{name: "database_error_preserved", err: failure},
+		{name: "existing_like_deleted", affected: 1, wantStatements: []string{deleteSQL, outboxInsertSQL}, wantCommit: true},
+		{name: "absent_like_is_success", wantStatements: []string{deleteSQL}, wantCommit: true},
+		{name: "database_error_preserved", deleteError: failure, wantStatements: []string{deleteSQL}},
+		{name: "outbox_failure_keeps_the_like", affected: 1, sendError: failure, wantStatements: []string{deleteSQL, outboxInsertSQL}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			calls := 0
-			db := sql.OpenDB(likeRepositoryConnector{exec: func(got context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-				calls++
-				if got != ctx {
-					t.Error("request context must reach database")
-				}
-				if strings.Join(strings.Fields(strings.ReplaceAll(query, "`", "")), " ") != "DELETE FROM video_likes WHERE user_id = ? AND video_id = ?" {
-					t.Errorf("unexpected DELETE: %s", query)
+			db := &txTestDB{ctx: ctx, exec: func(query string, args []driver.NamedValue) (driver.Result, error) {
+				if query == outboxInsertSQL {
+					if len(args) != 2 || args[0].Value != "like.changed" || args[1].Value != `{"video_id":34}` {
+						t.Errorf("unexpected event: %v", args)
+					}
+					return driver.RowsAffected(1), tc.sendError
 				}
 				if len(args) != 2 || args[0].Value != int64(12) || args[1].Value != int64(34) {
 					t.Error("DELETE must match both user ID 12 and video ID 34")
 				}
-				return driver.RowsAffected(tc.affected), tc.err
-			}})
-			t.Cleanup(func() { db.Close() })
-			if err := (&SQLLikeRepository{DB: database.WrapSQL(db)}).UnLikeVideo(ctx, 12, 34); !errors.Is(err, tc.err) {
-				t.Fatalf("expected cause %v, got %v", tc.err, err)
+				return driver.RowsAffected(tc.affected), tc.deleteError
+			}}
+			pool := sql.OpenDB(db)
+			t.Cleanup(func() { pool.Close() })
+			err := (&SQLLikeRepository{DB: database.WrapSQL(pool)}).UnLikeVideo(ctx, 12, 34)
+			if want := cmp.Or(tc.deleteError, tc.sendError); !errors.Is(err, want) {
+				t.Fatalf("expected cause %v, got %v", want, err)
 			}
-			if calls != 1 {
-				t.Errorf("expected one SQL call, got %d", calls)
-			}
+			db.expect(t, tc.wantStatements, tc.wantCommit)
 		})
 	}
 }

@@ -8,6 +8,9 @@ import (
 	"math/rand/v2"
 	"strings"
 	"time"
+
+	"gostream/internal/database"
+	"gostream/internal/video"
 )
 
 // seedOptions describes the data: users, of whom the first authors publish all the videos, spread
@@ -78,14 +81,24 @@ func seed(ctx context.Context, db *sql.DB, opts seedOptions, now time.Time) (see
 	if err := insertRows(ctx, db, "INSERT INTO video_likes (user_id, video_id) VALUES ", 2, likes); err != nil {
 		return seedCounts{}, err
 	}
+	if err := countLikes(ctx, db); err != nil {
+		return seedCounts{}, err
+	}
 	// Fresh statistics, so that MySQL plans the feed queries for the data that is there.
-	if _, err := db.ExecContext(ctx, "ANALYZE TABLE users, videos, video_likes"); err != nil {
+	if _, err := db.ExecContext(ctx, "ANALYZE TABLE users, videos, video_likes, video_stats"); err != nil {
 		return seedCounts{}, err
 	}
 	var counts seedCounts
 	err = db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM videos), (SELECT COUNT(*) FROM video_likes)").
 		Scan(&counts.users, &counts.videos, &counts.likes)
 	return counts, err
+}
+
+// countLikes brings video_stats in line with video_likes, with the worker's own code: the benchmark
+// writes and deletes likes straight in MySQL, without the events that tell the worker to count again.
+func countLikes(ctx context.Context, db *sql.DB) error {
+	_, err := (&video.LikeCounts{DB: database.WrapSQL(db)}).Reconcile(ctx)
+	return err
 }
 
 // insertRows inserts rows, each with width values, with one multi-row INSERT per 500 rows.

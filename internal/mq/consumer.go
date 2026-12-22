@@ -23,14 +23,15 @@ var ErrReject = errors.New("消息无法处理")
 type Handler func(ctx context.Context, e outbox.Event) error
 
 // BatchHandler 一次处理一批事件：要么全部处理完，返回 nil；要么一条都不算处理过，返回错误。
-// 返回错误时不用说明是哪一条的问题：消费者会改成一条一条交给 Handler，由它分辨。
+// 返回错误时不用说明是哪一条的问题：消费者会把这一批对半拆开再试，拆到只剩一条时交给 Handler 分辨。
 type BatchHandler func(ctx context.Context, events []outbox.Event) error
 
-// Consumer 从通知队列取消息，处理完再确认。设了 BatchHandler 就攒成一批一起处理、一起确认，
+// Consumer 从一个队列取消息，处理完再确认。设了 BatchHandler 就攒成一批一起处理、一起确认，
 // 没设就一条一条来。RabbitMQ 连不上或者连接断了，它等一会儿重新连接，不会退出。
 type Consumer struct {
 	URL          string        // amqp://用户名:密码@主机:端口/，里面有密码，不能打印
-	Handler      Handler       // 处理每条消息；攒批时也必须有，一批失败后靠它一条一条处理
+	Queue        string        // 从哪个队列取；为空时用通知队列
+	Handler      Handler       // 处理每条消息；攒批时也必须有，一批只有一条、或者拆到只剩一条时用它
 	BatchHandler BatchHandler  // 一次处理一批；为 nil 时不攒批
 	BatchSize    int           // 一批最多多少条；为 0 时用 200
 	BatchWait    time.Duration // 拿到一批的第一条以后，最多再等多久；为 0 时用 20 毫秒
@@ -51,7 +52,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		if subscribed {
 			backoff = c.firstBackoff()
 		}
-		log.Printf("消费通知队列中断: %v，%v 后重连", err, backoff)
+		log.Printf("消费队列 %s 中断: %v，%v 后重连", c.queue(), err, backoff)
 		select {
 		case <-ctx.Done():
 			return
@@ -61,7 +62,7 @@ func (c *Consumer) Run(ctx context.Context) {
 	}
 }
 
-// consume 连接 RabbitMQ、订阅通知队列，然后一批一批（没设 BatchHandler 时一条一条）处理，
+// consume 连接 RabbitMQ、订阅队列，然后一批一批（没设 BatchHandler 时一条一条）处理，
 // 直到连接出问题或 ctx 被取消。subscribed 表示这次订阅成功过。
 // 返回时关闭连接，还没确认的消息会回到队列。
 func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
@@ -82,9 +83,9 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 		return false, fmt.Errorf("设置 prefetch 失败: %w", err)
 	}
 	// autoAck 为 false：处理完由我们确认；没确认的消息在连接断开后回到队列，不会丢。
-	deliveries, err := ch.Consume(NotificationsQueue, "", false, false, false, false, nil)
+	deliveries, err := ch.Consume(c.queue(), "", false, false, false, false, nil)
 	if err != nil {
-		return false, fmt.Errorf("订阅队列 %s 失败: %w", NotificationsQueue, err)
+		return false, fmt.Errorf("订阅队列 %s 失败: %w", c.queue(), err)
 	}
 	for {
 		select {
@@ -129,44 +130,48 @@ func (c *Consumer) collect(ctx context.Context, first amqp.Delivery, deliveries 
 }
 
 // handleBatch 处理一批消息：一起处理，一起确认。
-// 有消息还原不了，或者这一批处理失败，就退回一条一条处理：好的照常处理、确认，只有坏的那条进死信队列；
-// 数据库连不上时，停在第一条上重试，和不攒批时一样。
-// 返回错误表示确认或拒绝没有送到（通道断了），需要重新连接；RabbitMQ 会重新投递这一批。
+// 有消息还原不了，或者这一批处理失败，就对半拆开，两半依次再试，直到只剩一条，交给 Handler 分辨：
+//   - 一批里有一条坏的：拆几次就能把它单独分出来送进死信队列，好的大多还是成批处理；
+//   - 数据库连不上：拆到第一条，在它上面原地重试；恢复以后剩下的还是一批一批处理，不会变成一条一条。
+//
+// 返回错误表示确认或拒绝没有送到（通道断了），需要重新连接；RabbitMQ 会重新投递没确认的消息。
 func (c *Consumer) handleBatch(ctx context.Context, batch []amqp.Delivery) error {
-	events := make([]outbox.Event, len(batch))
-	for i, d := range batch {
-		event, err := toEvent(d)
-		if err != nil {
-			return c.handleEach(ctx, batch)
-		}
-		events[i] = event
+	if ctx.Err() != nil {
+		return nil // 收到停止信号：不确认，连接关闭后消息回到队列
 	}
-	if err := c.BatchHandler(ctx, events); err != nil {
+	if len(batch) == 1 {
+		return c.handle(ctx, batch[0])
+	}
+	if err := c.tryBatch(ctx, batch); err != nil {
 		if ctx.Err() != nil {
-			return nil // 收到停止信号：不确认，连接关闭后消息回到队列
+			return nil
 		}
-		log.Printf("一次处理 %d 个事件失败，改成一条一条处理: %v", len(events), err)
-		return c.handleEach(ctx, batch)
+		log.Printf("一次处理 %d 个事件失败，对半拆开再试: %v", len(batch), err)
+		half := len(batch) / 2
+		if err := c.handleBatch(ctx, batch[:half]); err != nil {
+			return err
+		}
+		return c.handleBatch(ctx, batch[half:])
 	}
 	// 先处理完（数据库已经提交），再确认。multiple 为 true：这一条和它前面所有还没确认的，一次全部确认；
-	// 前面几批都已经确认过了，所以正好是这一批。
+	// 更早的都已经确认或拒绝过了，所以正好是这一批。
 	if err := batch[len(batch)-1].Ack(true); err != nil {
 		return fmt.Errorf("确认 %d 个事件失败: %w", len(batch), err)
 	}
 	return nil
 }
 
-// handleEach 把一批消息一条一条处理完；收到停止信号就停下，剩下的不确认，回到队列。
-func (c *Consumer) handleEach(ctx context.Context, batch []amqp.Delivery) error {
-	for _, d := range batch {
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err := c.handle(ctx, d); err != nil {
+// tryBatch 把一批消息还原成事件，一起交给 BatchHandler。
+func (c *Consumer) tryBatch(ctx context.Context, batch []amqp.Delivery) error {
+	events := make([]outbox.Event, len(batch))
+	for i, d := range batch {
+		event, err := toEvent(d)
+		if err != nil {
 			return err
 		}
+		events[i] = event
 	}
-	return nil
+	return c.BatchHandler(ctx, events)
 }
 
 // handle 处理一条消息，直到确认、拒绝，或者 ctx 被取消。
@@ -225,6 +230,13 @@ func toEvent(d amqp.Delivery) (outbox.Event, error) {
 		createdAt = now
 	}
 	return outbox.Event{ID: id, Type: d.Type, Payload: d.Body, CreatedAt: createdAt}, nil
+}
+
+func (c *Consumer) queue() string {
+	if c.Queue == "" {
+		return NotificationsQueue
+	}
+	return c.Queue
 }
 
 func (c *Consumer) batchSize() int {

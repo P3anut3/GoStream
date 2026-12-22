@@ -148,14 +148,15 @@ func TestFormatPointsTakesOnePerStep(t *testing.T) {
 }
 
 func TestQueues(t *testing.T) {
-	empty := map[string]queueDepth{"gostream.notifications": {}, "gostream.notifications.dead": {}, "other": {ready: 5}}
+	empty := map[string]queueDepth{"gostream.notifications": {}, "gostream.like-counts": {}, "gostream.notifications.dead": {}, "other": {ready: 5}}
 	if !queuesEmpty(empty) {
 		t.Error("empty queues are not empty")
 	}
 	for name, depths := range map[string]map[string]queueDepth{
-		"waiting":   {"gostream.notifications": {ready: 1}, "gostream.notifications.dead": {}},
-		"unacked":   {"gostream.notifications": {unacked: 1}, "gostream.notifications.dead": {}},
-		"dead":      {"gostream.notifications": {}, "gostream.notifications.dead": {ready: 1}},
+		"waiting":   {"gostream.notifications": {ready: 1}, "gostream.like-counts": {}, "gostream.notifications.dead": {}},
+		"unacked":   {"gostream.notifications": {unacked: 1}, "gostream.like-counts": {}, "gostream.notifications.dead": {}},
+		"uncounted": {"gostream.notifications": {}, "gostream.like-counts": {ready: 1}, "gostream.notifications.dead": {}},
+		"dead":      {"gostream.notifications": {}, "gostream.like-counts": {}, "gostream.notifications.dead": {ready: 1}},
 		"no queues": {},
 	} {
 		if queuesEmpty(depths) {
@@ -163,7 +164,7 @@ func TestQueues(t *testing.T) {
 		}
 	}
 	if got := formatQueues(map[string]queueDepth{"gostream.notifications": {ready: 2, unacked: 3}}, nil); got !=
-		"gostream.notifications 待消费 2、未确认 3；gostream.notifications.dead 不存在" {
+		"gostream.notifications 待消费 2、未确认 3；gostream.like-counts 不存在；gostream.notifications.dead 不存在" {
 		t.Errorf("formatQueues = %q", got)
 	}
 	if got := formatQueues(nil, errors.New("rabbitmqctl failed")); !strings.Contains(got, "rabbitmqctl failed") {
@@ -189,6 +190,12 @@ func TestStates(t *testing.T) {
 	}
 	if got := countsState(eventCounts{pending: 0, likes: 70, notifications: 70}, nil); got != "点赞事件 70 条，通知 70 条，没有通知的事件 0 条，待发送 0 条" {
 		t.Errorf("countsState = %q", got)
+	}
+	if got := miscountedState(eventCounts{miscounted: 2}, nil); got != "对不上的视频 2 个" {
+		t.Errorf("miscountedState = %q", got)
+	}
+	if got := miscountedState(eventCounts{}, errors.New("no answer")); !strings.Contains(got, "no answer") {
+		t.Errorf("miscountedState with an error = %q", got)
 	}
 	if got := workerState(serviceState{State: "exited", ExitCode: 137}, nil); got != "杀掉 3 秒后：exited，退出码 137" {
 		t.Errorf("workerState = %q", got)

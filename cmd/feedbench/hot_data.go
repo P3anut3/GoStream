@@ -65,9 +65,9 @@ func prepareHot(ctx context.Context, db *sql.DB, fans int, now time.Time) (hotVi
 	return hotVideo{id: uint64(video), author: uint64(author)}, fanIDs, nil
 }
 
-// addLikes makes fans like the video, with multi-row inserts straight into MySQL: the read phase
-// measures how many likes there are, not how they got there. Fresh statistics afterwards, so that
-// MySQL plans the counting queries for the rows that are there.
+// addLikes makes fans like the video, with multi-row inserts straight into MySQL, and has them counted:
+// the read phase measures how many likes there are, not how they got there. Fresh statistics afterwards,
+// so that MySQL plans its queries for the rows that are there.
 func addLikes(ctx context.Context, db *sql.DB, video uint64, fans []uint64) error {
 	rows := make([][]any, len(fans))
 	for i, fan := range fans {
@@ -76,14 +76,21 @@ func addLikes(ctx context.Context, db *sql.DB, video uint64, fans []uint64) erro
 	if err := insertRows(ctx, db, "INSERT INTO video_likes (user_id, video_id) VALUES ", 2, rows); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, "ANALYZE TABLE video_likes")
+	if err := countLikes(ctx, db); err != nil {
+		return err
+	}
+	_, err := db.ExecContext(ctx, "ANALYZE TABLE video_likes, video_stats")
 	return err
 }
 
-// resetHot removes the hot video's likes and every outbox event, so that each write round starts from
-// the same state. All the events come from the benchmark's likes: nothing seeded goes through the API.
+// resetHot removes the hot video's likes, sets its like count back to 0 and removes every outbox event,
+// so that each write round starts from the same state. All the events come from the benchmark's likes:
+// nothing seeded goes through the API.
 func resetHot(ctx context.Context, db *sql.DB, video uint64) error {
 	if _, err := db.ExecContext(ctx, "DELETE FROM video_likes WHERE video_id = ?", video); err != nil {
+		return err
+	}
+	if err := countLikes(ctx, db); err != nil {
 		return err
 	}
 	_, err := db.ExecContext(ctx, "DELETE FROM outbox_events")

@@ -16,10 +16,11 @@ flowchart TB
     subgraph worker["worker 进程（cmd/worker）"]
         relay["投递员：每秒领取待发送事件"]
         consumer["通知消费者：消息变成通知"]
+        counter["计数消费者：重新数点赞数"]
     end
-    mysql[("MySQL：8 张表<br/>含发件箱 outbox_events")]
+    mysql[("MySQL：9 张表<br/>含发件箱 outbox_events")]
     redis[("Redis：详情缓存、时间线、限流计数<br/>登录会话、上传会话、通知频道")]
-    mq[("RabbitMQ：交换机 gostream.events<br/>队列 gostream.notifications 和死信队列")]
+    mq[("RabbitMQ：交换机 gostream.events<br/>通知队列、计数队列和死信队列")]
     disk[("上传卷：videos、covers、chunks")]
     browser --> mw --> handlers
     handlers --> mysql
@@ -30,13 +31,15 @@ flowchart TB
     relay -- "FOR UPDATE SKIP LOCKED" --> mysql
     relay -- "发布并等确认" --> mq
     mq --> consumer
+    mq --> counter
+    counter -- "重新数，写 video_stats" --> mysql
     consumer -- "写通知，唯一键去重" --> mysql
     consumer -- "发布提示" --> redis
 ```
 
 - **API**（`cmd/server`）：一个进程，按业务分包（`internal/user`、`video`、`feed`、`follow`、`notification`），大部分模块是 Handler → Service → Repository 三层。所有请求先经过 `internal/observe` 的中间件：给请求一个 ID（`X-Request-ID`）、请求结束时写一行 JSON 访问日志、记 Prometheus 指标、把 panic 变成 500；再经过 `internal/httpx` 的两个：给普通请求的 context 设 10 秒截止时间（推送连接、上传、合并和媒体文件除外），限制请求体大小。客户端中途断开造成的 5xx，访问日志和指标记成 499，日志从 ERROR 降成 WARN。需要登录的路由用 `internal/auth` 的中间件验证 JWT，并在 Redis 里确认这个登录会话还在；写操作再经过 `internal/ratelimit` 的限流。API 和 worker 的 Redis 客户端都装了 `internal/breaker` 的熔断器（go-redis 的 Hook）：连续 5 次调用失败以后 5 秒内不访问 Redis，调用直接失败、各功能照常降级，之后放一个调用去试探。
 - **调试端口**：同一个进程的第二个监听地址，只提供 `/metrics` 和 `/debug/pprof`，用自己的路由表，公开端口上这两类路径是 404；Compose 里只映射到宿主机的 127.0.0.1。
-- **worker**（`cmd/worker`）：和 API 用同一个镜像、不同的入口，同时跑两件事。投递员（`internal/outbox`）每秒从发件箱领一批待发送事件（最多 500 条）发到 RabbitMQ；通知消费者（`internal/mq`、`internal/notification`）把通知队列里的消息攒成一批（最多 200 条、最多等 20 毫秒），一次写成作者的通知，再经 Redis 发布订阅告诉 API，一批里每个作者只提示一次；提示发不出去时记下接收者，每秒补发一轮，Redis 恢复后补上。
+- **worker**（`cmd/worker`）：和 API 用同一个镜像、不同的入口，同时跑三件事。投递员（`internal/outbox`）每秒从发件箱领一批待发送事件（最多 500 条）发到 RabbitMQ；通知消费者（`internal/mq`、`internal/notification`）把通知队列里的消息攒成一批（最多 200 条、最多等 20 毫秒），一次写成作者的通知，再经 Redis 发布订阅告诉 API，一批里每个作者只提示一次；计数消费者从另一个队列取点赞、取消点赞的事件，攒 1 秒，把点赞变了的视频重新数一遍，写进 `video_stats`，启动时和每小时再对一次账；提示发不出去时记下接收者，每秒补发一轮，Redis 恢复后补上。
 - **MySQL** 存全部业务数据，是唯一的事实来源。**Redis** 里是缓存、限流计数、登录会话、分片上传会话和通知提示这类能重建或重来的状态。**RabbitMQ** 只在 worker 内部用，API 不连它。
 
 ## 2. 关键流程
@@ -62,12 +65,12 @@ sequenceDiagram
     else 超出 500 条的窗口，或 Redis 出错
         A->>M: 按游标查视频
     end
-    A->>M: 批量查作者名，批量聚合点赞数和自己有没有点过
+    A->>M: 批量查作者名，批量读 video_stats 里数好的点赞数和自己有没有点过
     A-->>B: 200，videos、签名的 next_cursor、has_more
 ```
 
 - 游标用单独的密钥（`GOSTREAM_FEED_CURSOR_SECRET`）签名，客户端改不了；最新流和关注流的游标不能混用。
-- 时间线只缓存“最新 500 条的顺序和公开字段”，作者名和点赞数每次查 MySQL：点赞数变得快，放进缓存就要频繁失效。发布、删除作品时用 Lua 脚本增量更新（加入这一个、修剪到 500 条，或者只删这一个），失败时退回整条删掉；时间线 1 分钟过期，下一次读取时重建（多读一条，判断窗口外还有没有更早的视频）。重建要先读 MySQL 再写 Redis，这期间的发布记进 `recent`、删除记进 `removed`（各留 10 秒），写回的脚本把它们合并、剔除，已经有完整的时间线时不覆盖（[时间线增量更新](23_timeline_incremental_updates.md)）。
+- 时间线只缓存“最新 500 条的顺序和公开字段”，作者名和点赞数每次查 MySQL：点赞数变得快，放进缓存就要频繁失效。点赞数读的是 worker 数好的一行（`video_stats`），不现数，所以热门视频和普通视频一样快；代价是点赞以后一两秒才变（[点赞计数表](25_like_counts.md)）。发布、删除作品时用 Lua 脚本增量更新（加入这一个、修剪到 500 条，或者只删这一个），失败时退回整条删掉；时间线 1 分钟过期，下一次读取时重建（多读一条，判断窗口外还有没有更早的视频）。重建要先读 MySQL 再写 Redis，这期间的发布记进 `recent`、删除记进 `removed`（各留 10 秒），写回的脚本把它们合并、剔除，已经有完整的时间线时不覆盖（[时间线增量更新](23_timeline_incremental_updates.md)）。
 - 每个请求这一页从哪里来记在 `gostream_feed_timeline_reads_total{result}`（hit、rebuilt、fallback、error）。
 - 视频详情 `GET /videos/:id` 是另一套缓存：先查进程内缓存（go-cache，5 秒），再查 Redis，都没有时用 singleflight 合并同一个视频的并发回源；不存在的 ID 缓存 30 秒的“不存在”标记，防止反复打到 MySQL。删除作品时不是删掉缓存，而是写这个标记当墓碑；回写用 SET NX（key 不存在才写），删除前读到旧数据、删除后才写回的请求盖不掉它。
 
@@ -88,7 +91,7 @@ sequenceDiagram
     A->>M: 一个事务：写 video_likes，再写一条 outbox_events（like.created）
     A-->>F: 204
     loop 每秒
-        W->>M: 领取待发送事件（FOR UPDATE SKIP LOCKED，每批最多 100 条）
+        W->>M: 领取待发送事件（FOR UPDATE SKIP LOCKED，每批最多 500 条）
         W->>Q: 发到 gostream.events，等发布确认
         W->>M: 标记 published_at，提交
     end
@@ -101,9 +104,10 @@ sequenceDiagram
     U->>A: GET /notifications/unread-count
 ```
 
-- 点赞和发件箱事件在同一个事务里提交：要么都成功，要么都没有。重复点赞、给自己的视频点赞不写事件；评论也一样走这条路。
+- 点赞和发件箱事件在同一个事务里提交：要么都成功，要么都没有。重复点赞不写事件；给自己的视频点赞、取消点赞没有人要通知，写的是 `like.changed`，只进计数队列；评论也一样走这条路。
+- `like.created` 同时进两个队列：通知队列和计数队列（`gostream.like-counts`）。计数消费者攒 1 秒、最多 2000 条，把涉及的视频去重，每个只重新数一遍：先锁住 `video_stats` 里的行，再数，再写回。写的是数出来的结果，不是加减，所以重复投递无害。
 - 投递员只有在 RabbitMQ 确认收到、而且没有因为无队列接收被退回时，才标记 `published_at`。RabbitMQ 不可用时事件留在发件箱，退避（1、2、4…最多 30 秒）后重试。
-- 消费者攒批：一批最多 200 条，从第一条起最多等 20 毫秒，一条 INSERT 写完、提交一次，再一次确认整批（prefetch 是两批的量，400）。一批里有坏消息、或者写入失败时，退回一条一条处理。同一个事件只会有一条通知（唯一键 `(recipient_id, event_id)`），所以重复投递无害；事件本身有问题的消息进死信队列；数据库暂时不可用时原地退避重试，不退回队列。
+- 消费者攒批：一批最多 200 条，从第一条起最多等 20 毫秒，一条 INSERT 写完、提交一次，再一次确认整批（prefetch 是两批的量，400）。一批里有坏消息、或者写入失败时，对半拆开再试，直到把坏的那条单独分出来。同一个事件只会有一条通知（唯一键 `(recipient_id, event_id)`），所以重复投递无害；事件本身有问题的消息进死信队列；数据库暂时不可用时原地退避重试，不退回队列。
 - 推送只是“有新东西”的提示，通知以 MySQL 为准。Hub 给每条连接一个容量为 1 的通道，满了就合并；每人最多 5 条推送连接；每 25 秒一行心跳，心跳时复查会话；API 重新订阅成功时给所有连接补发一个提示。worker 发不出去的提示记下接收者（同一个人只记一次，最多 1 万人），每秒补发一轮；熔断打开时补发直接被拒绝，冷却时间到了，补发的那次调用就是试探。Redis 卡住时 API 的订阅连接不断、不会重新订阅，那时靠的就是这个补发。页面在推送断开、在后台或服务端没有推送时，每 60 秒查一次。
 
 ### 2.3 登录、刷新和退出
@@ -209,6 +213,7 @@ erDiagram
     USERS ||--o{ UPLOADS : "上传"
     USERS ||--o{ VIDEO_LIKES : "点赞"
     VIDEOS ||--o{ VIDEO_LIKES : "被赞"
+    VIDEOS ||--o| VIDEO_STATS : "数好的计数"
     USERS ||--o{ VIDEO_COMMENTS : "评论"
     VIDEOS ||--o{ VIDEO_COMMENTS : "下面的评论"
     USERS ||--o{ FOLLOWS : "关注别人"
@@ -240,6 +245,10 @@ erDiagram
         bigint user_id PK
         bigint video_id PK
     }
+    VIDEO_STATS {
+        bigint video_id PK
+        bigint like_count "worker 重新数出来写进去"
+    }
     VIDEO_COMMENTS {
         bigint id PK
         bigint video_id FK
@@ -252,7 +261,7 @@ erDiagram
     }
     OUTBOX_EVENTS {
         bigint id PK
-        varchar event_type "like.created、comment.created"
+        varchar event_type "like.created、like.changed、comment.created"
         json payload "只存 ID"
         timestamp published_at "NULL 表示还没发出"
     }
@@ -267,10 +276,11 @@ erDiagram
     }
 ```
 
-- 删除视频时，它的点赞、评论和通知由外键级联删除；文件不删。
+- 删除视频时，它的点赞、点赞数、评论和通知由外键级联删除；文件不删。
+- `video_stats` 是从 `video_likes` 数出来的，丢了可以重建；没有某个视频的行就当 0 个赞。只有 worker 写它。
 - `video_likes`、`follows` 用联合主键防止重复，`follows` 还有“不能关注自己”的 CHECK 约束。
 - `outbox_events` 不和别的表建外键：它只是待发送的事件，发出满 7 天由投递员删除；`notifications.event_id` 也就不设外键，靠和 `recipient_id` 的唯一键去重。`notifications.comment_id` 不设外键，评论删了通知还在，页面显示“评论已删除”。
-- 只有 `scripts/schema.sql` 一个初始建表脚本，已有的库按 `scripts/migrations/` 的编号手动升级（目前到 009）。
+- 只有 `scripts/schema.sql` 一个初始建表脚本，已有的库按 `scripts/migrations/` 的编号手动升级（目前到 010）。
 
 ## 5. 主要的设计取舍
 
@@ -278,7 +288,8 @@ erDiagram
 | --- | --- | --- | --- |
 | 点赞、评论和事件同一个事务写进发件箱，再由 worker 投递，而不是在请求里直接发 MQ | 点赞成功和“要发通知”要么都发生、要么都不发生；RabbitMQ 挂了也不影响点赞 | 通知至少晚一个轮询间隔（1 秒）；发件箱要定期清理 | 开发记录“事件发件箱（M4 第一步）”“投递员 worker（M4 第二步）” |
 | 最少一次投递，消费者靠唯一键做到幂等 | 投递员和消费者崩溃、重连时都可能重复，与其避免重复，不如让重复无害 | 每个消费者都要能安全地重复处理 | 开发记录“通知消费者（M4 第三步）”，[故障演练](15_fault_drills.md)演练 4 |
-| 消费者攒一批再写，失败才退回一条一条 | 慢在每条通知单独提交、单独等落盘；一批合用一次提交，同一台机器上消费者从每秒约 81 条到 11193 条 | 没确认的消息从最多 10 条变成最多 400 条，崩溃时要重来的更多；有坏消息的那一批会慢下来 | [通知批量写](24_notification_batches.md) |
+| 点赞数单独一张表，由 worker 重新数出来 | 现数的成本和赞数成正比，10 万个赞的视频会拖慢整个首页。在点赞的事务里直接加 1 更糟：同一个视频的赞都要排队等同一行的锁，原型里从每秒 2214 个掉到 106 个。重新数而不是加减，消息重复也不会错 | 点赞数晚一两秒；赞越多，数一遍越久（10 万个约 27 毫秒），到百万级要换办法；多一张表和一个队列 | [点赞计数表](25_like_counts.md) |
+| 消费者攒一批再写，失败时对半拆开再试 | 慢在每条通知单独提交、单独等落盘；一批合用一次提交，同一台机器上消费者从每秒约 81 条到 11193 条 | 没确认的消息从最多 10 条变成最多 400 条，崩溃时要重来的更多；有坏消息的那一批会慢下来 | [通知批量写](24_notification_batches.md) |
 | 实时提醒用 Redis 发布订阅加进程内 Hub，推送只是提示 | worker 和 API 是不同的进程，API 也可能有多个实例；数据以 MySQL 为准，提示丢了不丢数据 | 提示可能丢：Redis 停掉时 API 重新订阅以后提醒所有连接，卡住时靠 worker 补发，都补不上时页面靠重连和轮询 | 开发记录“实时提醒（M4 第五步）”，故障演练演练 2 |
 | SSE 而不是 WebSocket | 只需要服务端到浏览器的单向提示，走普通 HTTP；用 fetch 带 Authorization，不把 token 放进 URL | HTTP/1.1 下每个标签页占一个连接，所以页面在后台时断开改轮询；每人最多 5 条 | 同上 |
 | 15 分钟的 JWT 加服务端会话 | 带会话 ID、每个请求查一次 Redis，退出立刻生效；refresh token 轮换，旧的再出现就注销整个会话 | 每个请求多一次 Redis 调用；Redis 故障时只能按签名放行，退出会失败（503，要等 Redis 恢复再退） | 开发记录“登录会话：刷新与撤销”“退出登录在 Redis 出问题时返回 503” |
