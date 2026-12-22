@@ -96,3 +96,29 @@ func TestNewCreatesTheSchemaAndDropsTheDatabase(t *testing.T) {
 		t.Fatal("the subtest did not create its databases")
 	}
 }
+
+// RowsRead counts what MySQL read for the function, not what it returned, and nothing of the counting itself.
+func TestRowsRead(t *testing.T) {
+	test := New(t)
+	if _, err := test.DB.Exec("INSERT INTO users (username, password_hash) VALUES ('a', 'x'), ('b', 'x'), ('c', 'x'), ('d', 'x'), ('e', 'x')"); err != nil {
+		t.Fatal(err)
+	}
+	query := func(query string) func() {
+		return func() {
+			var id uint64
+			if err := test.DB.QueryRow(query).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if n := test.RowsRead(t, func() {}); n != 0 {
+		t.Errorf("doing nothing read %d rows", n)
+	}
+	if n := test.RowsRead(t, query("SELECT id FROM users WHERE username = 'c'")); n != 1 {
+		t.Errorf("one row by a unique key: %d", n)
+	}
+	// No index helps here: MySQL reads all five to return one.
+	if n := test.RowsRead(t, query("SELECT id FROM users ORDER BY password_hash, id DESC LIMIT 1")); n < 5 || n > 9 {
+		t.Errorf("sorting five rows to return one: %d", n)
+	}
+}

@@ -75,7 +75,7 @@ func TestFollowingFeedHTTPMySQLIntegration(t *testing.T) {
 			cover_url VARCHAR(1024) NOT NULL,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (id),
-			KEY idx_videos_author_id (author_id),
+			KEY idx_videos_author_created (author_id, created_at),
 			KEY idx_videos_created_at_id (created_at, id),
 			CONSTRAINT fk_videos_author FOREIGN KEY (author_id) REFERENCES users(id)
 		)`,

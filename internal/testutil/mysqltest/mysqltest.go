@@ -102,6 +102,28 @@ func New(t testing.TB) Database {
 	return Database{DB: db, DSN: config.FormatDSN(), Name: name}
 }
 
+// RowsRead runs fn and returns how many rows and index entries MySQL read for it, its own temporary tables included:
+// a query that reads and sorts more than it returns shows here, however small the test's tables are. The pool is
+// limited to one connection meanwhile, because MySQL counts per connection; fn must not need two at once.
+func (d Database) RowsRead(t testing.TB, fn func()) int {
+	t.Helper()
+	d.DB.SetMaxOpenConns(1)
+	defer d.DB.SetMaxOpenConns(0)
+	count := func() (n int) {
+		t.Helper()
+		if err := d.DB.QueryRow(`SELECT SUM(VARIABLE_VALUE) FROM performance_schema.session_status WHERE VARIABLE_NAME IN
+			('Handler_read_first', 'Handler_read_key', 'Handler_read_last', 'Handler_read_next', 'Handler_read_prev',
+			'Handler_read_rnd', 'Handler_read_rnd_next')`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	first := count()
+	before := count() // counting reads a little itself
+	fn()
+	return count() - before - (before - first)
+}
+
 // moduleRoot finds the directory with go.mod, starting from the package being tested.
 func moduleRoot(t testing.TB) string {
 	t.Helper()

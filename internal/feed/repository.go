@@ -30,22 +30,35 @@ func (r *GORMRepository) ListLatest(ctx context.Context, position *Position, lim
 }
 
 // ListFollowing 只取 viewerID 关注的作者的作品，排序和续读条件与最新流相同。
+//
+// 先从每个作者那里取最新的 limit 个，再合在一起取前 limit 个：就算这一页全是同一个作者的，也够用。
+// 关注 200 人、每人 200 个视频时，读 2200 条索引就行；把这些作者的视频都读出来排序，要读 40000 行。
+//
+// 里层的 ORDER BY 要把 author_id 也写上。它在里层是固定的，写不写结果都一样；但是不写，MySQL 就认不出
+// 这是索引 (author_id, created_at) 的倒序，又会把这个作者的视频全部读出来排序。
+// 用 EXPLAIN ANALYZE 看，读 videos 的那一行带 (reverse) 才是倒着读索引。
 func (r *GORMRepository) ListFollowing(ctx context.Context, viewerID uint64, position *Position, limit int) ([]FeedItem, error) {
-	items := make([]FeedItem, 0)
-	query := r.DB.WithContext(ctx).Table("videos AS v").
-		Select("v.id,v.author_id,v.title,v.play_url,v.cover_url,v.created_at").
-		Joins("JOIN follows AS f ON f.followee_id = v.author_id").
-		Where("f.follower_id = ?", viewerID).
-		Order("v.created_at desc").
-		Order("v.id desc").
-		Limit(limit)
-
+	after, args := "", make([]any, 0, 6)
 	if position != nil {
-		// 外层括号不能省：AND 比 OR 优先，漏掉括号会让 OR 后半段绕过上面的关注者条件。
-		query = query.Where("((v.created_at < ?) OR (v.created_at = ? AND v.id < ?))", position.CreatedAt, position.CreatedAt, position.ID)
+		// 外层括号不能省：AND 比 OR 优先，漏掉括号会让 OR 后半段绕过前面的作者条件。
+		after = " AND (created_at < ? OR (created_at = ? AND id < ?))"
+		args = append(args, position.CreatedAt, position.CreatedAt, position.ID)
 	}
-
-	if err := query.Find(&items).Error; err != nil {
+	args = append(args, limit, viewerID, limit)
+	items := make([]FeedItem, 0)
+	err := r.DB.WithContext(ctx).Raw(`SELECT v.id, v.author_id, v.title, v.play_url, v.cover_url, v.created_at
+		FROM (
+			SELECT t.id FROM follows AS f
+			JOIN LATERAL (
+				SELECT id, created_at FROM videos WHERE author_id = f.followee_id`+after+`
+				ORDER BY author_id DESC, created_at DESC, id DESC LIMIT ?
+			) AS t
+			WHERE f.follower_id = ?
+			ORDER BY t.created_at DESC, t.id DESC LIMIT ?
+		) AS page
+		JOIN videos AS v ON v.id = page.id
+		ORDER BY v.created_at DESC, v.id DESC`, args...).Scan(&items).Error
+	if err != nil {
 		return nil, fmt.Errorf("查询关注流失败: %w", err)
 	}
 	return items, nil

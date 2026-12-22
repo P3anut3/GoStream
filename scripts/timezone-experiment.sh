@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Why the following feed collapsed: the API's following query run by c mysql clients at once, inside
+# Why the following feed collapsed: the API's following query of that time run by c mysql clients at once, inside
 # the MySQL container (no API in the way), with the server's time_zone SYSTEM (MySQL's default, which
 # Compose used until 2026-12-16; MySQL runs with TZ=Asia/Shanghai) and then '+08:00' (what compose.yaml
 # sets now: the same clock, but MySQL converts TIMESTAMPs itself instead of asking the C library, which
 # takes a lock of the whole process). The script sets the time zone itself, whatever compose.yaml says.
-#   A: the API's query: the videos of the authors a visitor follows, sorted by created_at (a
-#      TIMESTAMP), the first 11;
+#   A: the API's query until 2026-12-22 (migration 012): all the videos of the authors a visitor follows,
+#      sorted by created_at (a TIMESTAMP), the first 11;
 #   B: the same index entries counted, without created_at;
-#   C: the first 11 ids sorted inside an extra index (author_id, created_at), then only those 11 rows
-#      fetched (the extra index exists only in this experiment's database).
+#   C: the first 11 ids sorted inside the index (author_id, created_at), then only those 11 rows fetched.
+# A and B use the index of that time, on author_id alone, which exists only in this experiment's database.
 # Every version is 300 statements for 300 visitors; each client runs them twice from its own place in
 # the list. Before the runs, the script checks that SYSTEM and '+08:00' read the same times back.
 # Runs on a disposable Compose project like scripts/capacity-benchmark.sh, removed afterwards, also when
@@ -77,7 +77,7 @@ put() { MSYS_NO_PATHCONV=1 compose exec -T mysql sh -c "cat > $1"; }
 bench seed >&2
 bench ramp -api http://api:8080 -redis redis:6379 -endpoints following -following-steps 50 -step 1s -warmup 0s -pause 0s > /dev/null
 
-echo "ALTER TABLE videos ADD INDEX idx_videos_author_created (author_id, created_at); ANALYZE TABLE videos, follows;" | sql > /dev/null
+echo "ALTER TABLE videos ADD INDEX idx_videos_author_id (author_id); ANALYZE TABLE videos, follows;" | sql > /dev/null
 echo "UPDATE performance_schema.setup_consumers SET ENABLED = 'YES' WHERE NAME = 'events_statements_cpu';" | sql
 echo "SELECT id FROM users WHERE username LIKE 'visitor\\_%' ORDER BY id" | sql | awk 'NR % 33 == 1' | head -n 300 > "$work/picked.txt"
 awk '{printf "SELECT v.id,v.author_id,v.title,v.play_url,v.cover_url,v.created_at FROM videos AS v JOIN follows AS f ON f.followee_id = v.author_id WHERE f.follower_id = %s ORDER BY v.created_at desc,v.id desc LIMIT 11;\n", $1}' "$work/picked.txt" | put /tmp/A.sql
@@ -143,6 +143,6 @@ out="bench-results/timezone-$(date +%Y%m%d-%H%M%S).md"
     done
   done
   echo
-  echo "A：API 的关注流查询，按 created_at（TIMESTAMP）排序取前 11 个；B：同样的索引项只数个数，不碰 created_at；C：在额外的索引 (author_id, created_at) 里排好序，只回表取 11 行（这个索引只加在实验的库里）。"
+  echo "A：2026-12-22 以前 API 的关注流查询，按 created_at（TIMESTAMP）排序取前 11 个；B：同样的索引项只数个数，不碰 created_at；C：在索引 (author_id, created_at) 里排好序，只回表取 11 行。A、B 用的索引 (author_id) 只加在实验的库里。"
 } | tee "$out"
 echo "report: $out" >&2

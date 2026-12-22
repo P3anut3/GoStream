@@ -62,9 +62,10 @@ const (
 	redoFsyncs   = "Innodb_os_log_fsyncs"  // fsync() calls on the redo log
 	redoBytes    = "Innodb_os_log_written" // bytes written to the redo log
 	dataFsyncs   = "Innodb_data_fsyncs"    // fsync() calls of InnoDB, the redo log's included
+	rowsRead     = "Innodb_rows_read"      // rows and index entries read from InnoDB tables, whoever asked
 )
 
-var statusNames = []string{rowLockWaits, rowLockTime, redoFsyncs, redoBytes, dataFsyncs}
+var statusNames = []string{rowLockWaits, rowLockTime, redoFsyncs, redoBytes, dataFsyncs, rowsRead}
 
 // readStatus reads the counters in statusNames from MySQL's global status.
 func readStatus(ctx context.Context, db *sql.DB) (map[string]float64, error) {

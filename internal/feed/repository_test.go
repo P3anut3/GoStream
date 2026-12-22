@@ -173,18 +173,20 @@ func TestRepositoryListFollowing(t *testing.T) {
 					t.Error("request context did not reach database")
 				}
 				compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(query, "`", ""), " ", ""))
-				for _, part := range []string{"fromvideosasv", "joinfollowsasfonf.followee_id=v.author_id", "f.follower_id=?", "orderbyv.created_atdesc,v.iddesc"} {
+				compact = strings.Join(strings.Fields(compact), "")
+				// The inner order names author_id, or MySQL would not read the index backwards.
+				for _, part := range []string{"fromfollowsasfjoinlateral", "fromvideoswhereauthor_id=f.followee_id", "orderbyauthor_iddesc,created_atdesc,iddesclimit?", "wheref.follower_id=?orderbyt.created_atdesc,t.iddesclimit?", "orderbyv.created_atdesc,v.iddesc"} {
 					if !strings.Contains(compact, part) {
 						t.Errorf("following query is missing %q: %s", part, query)
 					}
 				}
-				want := []any{int64(7), int64(11)}
+				want := []any{int64(11), int64(7), int64(11)}
 				if tc.position != nil {
-					// The outer parentheses keep the cursor's OR inside the follower filter.
-					if !strings.Contains(compact, "((v.created_at<?)or(v.created_at=?andv.id<?))") {
+					// The outer parentheses keep the cursor's OR inside the author filter.
+					if !strings.Contains(compact, "author_id=f.followee_idand(created_at<?or(created_at=?andid<?))orderby") {
 						t.Errorf("missing parenthesized composite boundary: %s", query)
 					}
-					want = []any{int64(7), stamp, stamp, int64(24), int64(11)}
+					want = []any{stamp, stamp, int64(24), int64(11), int64(7), int64(11)}
 				}
 				values := make([]any, len(args))
 				for i := range args {

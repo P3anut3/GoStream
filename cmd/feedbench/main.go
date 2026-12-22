@@ -8,9 +8,10 @@
 // objective. "churn" reads the latest feed at a fixed rate while videos are published at rising rates
 // (scripts/churn-benchmark.sh): what publishing does to the Redis timeline; "churn-limits" raises the
 // reads at fixed publish rates, and the publishes at a fixed read rate, step by step until a step is
-// more than the API can take, so that two builds can be compared by their limits. The scripts run it on
-// disposable Compose projects; it is not meant for the dev stack, since it writes many rows and deletes
-// the timeline, likes and events.
+// more than the API can take, so that two builds can be compared by their limits. "following" measures the
+// following feed for readers who follow few and many authors (scripts/following-benchmark.sh). The scripts
+// run it on disposable Compose projects; it is not meant for the dev stack, since it writes many rows and
+// deletes the timeline, likes and events.
 //
 //	feedbench seed [-users 1000 -authors 200 -videos 10000 -likes 30000 ...]
 //	feedbench run -api http://api:8080 -nocache http://api-nocache:8080 [-rate 200 ...]
@@ -20,10 +21,11 @@
 //	feedbench mix -api http://api:8080 -redis redis:6379 [-steps 1000,2000,4000 ...]
 //	feedbench churn -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 [-publish-rates 0,1,5,20,50 ...]
 //	feedbench churn-limits -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 [-read-ladders 0,50,200,800 -publish-ladders 2000 ...]
+//	feedbench following -api http://api:8080 -redis redis:6379 [-groups 20,200,1000 -concurrency 1,64 ...]
 //
 // Secrets come from the environment, never from flags: FEEDBENCH_MYSQL_DSN (a root DSN without a
-// database, for seeding and for performance_schema), FEEDBENCH_REDIS_PASSWORD and, for "hot", "ramp",
-// "mix", "churn" and "churn-limits", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
+// database, for seeding and for performance_schema), FEEDBENCH_REDIS_PASSWORD and, for every command but
+// "seed", "run" and "drain", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
 package main
 
 import (
@@ -43,7 +45,7 @@ import (
 )
 
 func main() {
-	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix|churn|churn-limits [flags]"
+	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix|churn|churn-limits|following [flags]"
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -66,6 +68,8 @@ func main() {
 		err = runChurn(os.Args[2:])
 	case "churn-limits":
 		err = runChurnLimits(os.Args[2:])
+	case "following":
+		err = runFollowing(os.Args[2:])
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)

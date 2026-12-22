@@ -152,7 +152,8 @@ func (h *Handler) ListMine(c *gin.Context) {
 	}
 	offset := (page - 1) * pageSize
 	videos := make([]Video, 0)
-	err = h.DB.WithContext(ctx).Where("author_id = ?", userID).Order("id DESC").Limit(pageSize).Offset(offset).Find(&videos).Error
+	// 按发布时间排，正好是索引 (author_id, created_at) 的倒序，只读这一页；按 id 排的话，要先把这个作者的视频都读出来。
+	err = h.DB.WithContext(ctx).Where("author_id = ?", userID).Order("created_at DESC, id DESC").Limit(pageSize).Offset(offset).Find(&videos).Error
 	if err != nil {
 		slog.ErrorContext(c.Request.Context(), "视频列表查询失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "视频列表查询失败"})

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 
 	"gostream/internal/database"
@@ -58,9 +59,10 @@ func seed(ctx context.Context, db *sql.DB, opts seedOptions, now time.Time) (see
 	for i := range videos {
 		author := userIDs[rng.IntN(opts.authors)]
 		at := now.Add(-time.Duration(rng.Int64N(span)) * time.Second).Truncate(time.Second)
-		videos[i] = []any{author, fmt.Sprintf("bench video %d", i+1), fmt.Sprintf("/media/videos/bench-%d.mp4", i+1), "/cover.svg", at}
+		videos[i] = []any{i + 1, author, fmt.Sprintf("bench video %d", i+1), fmt.Sprintf("/media/videos/bench-%d.mp4", i+1), "/cover.svg", at}
 	}
-	if err := insertRows(ctx, db, "INSERT INTO videos (author_id, title, play_url, cover_url, created_at) VALUES ", 5, videos); err != nil {
+	// With ids of their own the rows can go in side by side, and the same seed still gives the same data.
+	if err := insertRowsAtOnce(ctx, db, "INSERT INTO videos (id, author_id, title, play_url, cover_url, created_at) VALUES ", 6, videos); err != nil {
 		return seedCounts{}, err
 	}
 	videoIDs, err := ids(ctx, db, "SELECT id FROM videos ORDER BY id")
@@ -101,27 +103,52 @@ func countLikes(ctx context.Context, db *sql.DB) error {
 	return err
 }
 
-// insertRows inserts rows, each with width values, with one multi-row INSERT per 500 rows.
+// insertBatch is how many rows go into one multi-row INSERT.
+const insertBatch = 500
+
+// insertRows inserts rows, each with width values, with one multi-row INSERT per insertBatch rows, one
+// after the other: AUTO_INCREMENT ids follow the order of rows.
 func insertRows(ctx context.Context, db *sql.DB, prefix string, width int, rows [][]any) error {
-	const batch = 500
-	placeholder := "(" + strings.TrimSuffix(strings.Repeat("?,", width), ",") + ")"
-	for start := 0; start < len(rows); start += batch {
-		end := min(start+batch, len(rows))
-		var query strings.Builder
-		query.WriteString(prefix)
-		args := make([]any, 0, (end-start)*width)
-		for i, row := range rows[start:end] {
-			if i > 0 {
-				query.WriteByte(',')
-			}
-			query.WriteString(placeholder)
-			args = append(args, row...)
-		}
-		if _, err := db.ExecContext(ctx, query.String(), args...); err != nil {
+	for start := 0; start < len(rows); start += insertBatch {
+		if err := insertOnce(ctx, db, prefix, width, rows[start:min(start+insertBatch, len(rows))]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// insertRowsAtOnce is insertRows over eight connections at once, for rows that bring their own keys: the
+// order they go in does not matter. The first failure stops the rest.
+func insertRowsAtOnce(ctx context.Context, db *sql.DB, prefix string, width int, rows [][]any) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	starts := make(chan int)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for start := range starts {
+				if err := insertOnce(ctx, db, prefix, width, rows[start:min(start+insertBatch, len(rows))]); err != nil {
+					cancel(err)
+				}
+			}
+		})
+	}
+	for start := 0; start < len(rows) && ctx.Err() == nil; start += insertBatch {
+		starts <- start
+	}
+	close(starts)
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+func insertOnce(ctx context.Context, db *sql.DB, prefix string, width int, rows [][]any) error {
+	placeholder := "(" + strings.TrimSuffix(strings.Repeat("?,", width), ",") + ")"
+	args := make([]any, 0, len(rows)*width)
+	for _, row := range rows {
+		args = append(args, row...)
+	}
+	_, err := db.ExecContext(ctx, prefix+strings.TrimSuffix(strings.Repeat(placeholder+",", len(rows)), ","), args...)
+	return err
 }
 
 func ids(ctx context.Context, db *sql.DB, query string) ([]uint64, error) {

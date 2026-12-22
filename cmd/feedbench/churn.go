@@ -369,7 +369,7 @@ func (cfg *churnConfig) checkNewest(ctx context.Context, client *http.Client) (n
 	return check, nil
 }
 
-// feedPage is one page of the latest feed, as a guest sees it.
+// feedPage is one page of a feed.
 type feedPage struct {
 	Videos []struct {
 		ID uint64 `json:"id"`
@@ -380,14 +380,22 @@ type feedPage struct {
 
 // feedPage reads the page after cursor ("" for the first) as a guest.
 func (cfg *churnConfig) feedPage(ctx context.Context, client *http.Client, cursor string) (feedPage, error) {
-	var page feedPage
 	target := fmt.Sprintf("%s/feed?limit=%d", cfg.api, cfg.limit)
 	if cursor != "" {
 		target += "&cursor=" + url.QueryEscape(cursor)
 	}
+	return readFeedPage(ctx, client, target, "")
+}
+
+// readFeedPage reads one page of a feed from target, with an access token ("" as a guest).
+func readFeedPage(ctx context.Context, client *http.Client, target, token string) (feedPage, error) {
+	var page feedPage
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return page, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := client.Do(req)
 	if err != nil {
