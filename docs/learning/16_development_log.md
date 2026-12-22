@@ -856,3 +856,27 @@ bash scripts/capacity-benchmark.sh
 - 熔断关闭，api 和 worker 没有 ERROR、WARN，通知队列 1 个消费者、没有积压；MySQL、Redis、RabbitMQ 没动。
 
 删不掉会话返回 503 这条路，要等 Redis 真出问题才会走到；没有为了验证去冻 dev 的 Redis，也没有在 dev 里建账号、建会话。
+
+### 通知批量写（2026-12-22，M7 第一步）
+
+模拟面试第二轮第 8 题讲完容量以后，用户问"对于大型项目真的撑得住吗"，接着要求按高访问量一步一步迭代，做出面试官可以深挖的亮点。计划见 [00 号文档](00_project_roadmap.md)的 M7，这是第一步。用户说"你直接改"，所以业务代码也由 AI 助手写入。设计、参数怎么定的、完整数字和面试说法见[通知批量写](24_notification_batches.md)。
+
+- 问题：消费者拿一条、写一条、确认一条，每条通知单独提交、单独等落盘，一个 worker 每秒约 83 条。它是整个系统最短的板：混合负载每秒 2000 个请求时就跟不上。
+- 改法：
+  - `internal/mq/consumer.go`：新增 `BatchHandler`、`BatchSize`（200）、`BatchWait`（20 毫秒）。攒一批，一次处理，一次 `Ack(true)`；有消息还原不了、或者整批失败时，退回原来的 `handle` 一条一条处理。prefetch 默认是两批的量（400）。
+  - `internal/notification`：`HandleEvents` 和 `CreateBatch`。先查视频是否还在，再用一条 INSERT 写完，撞上唯一键的跳过（`ON DUPLICATE KEY UPDATE`，不用会吞掉外键错误的 `INSERT IGNORE`）。
+  - `cmd/worker/main.go`：接上批量处理；一批里每个接收者只提示一次，提示发不出去时一批只记一行日志。
+  - `internal/outbox/relay.go`：消费者变快以后投递员成了最慢的一环，每批从 100 条加到 500 条。
+- 过程里踩到的：
+  - 原型第一版攒批时不等待，拿到第一条就看有没有下一条，几乎总是没有，每秒只写进两百多个。
+  - 新测试数 MySQL 执行了几条 INSERT，开始时只看 `Com_insert`，变异测试发现"不用批量"也能通过：单条写入是 `INSERT … SELECT`，记在 `Com_insert_select` 里。两个都数以后才抓住。
+  - Linux 的 race 检测抓到新测试 `TestCollect` 自己的数据竞争（两个定时器一个发消息、一个关通道，没有先后约定），改成一个协程按顺序发、最后关，和真实的客户端一样。
+- 验证：
+  - Windows 全量（一次性 MySQL 和 RabbitMQ）601 个通过、4 个跳过，比上一次多 12 个，都是新测试；Linux 模拟 CI（gofmt、vet、编译、-race）第一遍只报了上面那个测试自己的竞争，改好以后全量重跑，603 个通过、2 个跳过、没有数据竞争。
+  - 变异测试 20 个，全部被抓住。
+  - 10 万个赞的回放：通知 17.1 秒写完，平均每秒 5847 条（改前约 20 分钟，每秒 83 条）。
+  - 混合负载：每秒 2000、8000、12000 个请求时，没写成的通知是 81、134、276 条（改前 1088、41365、71631 条）。
+  - 故障演练：6 个演练 63 项检查全部通过，包括 worker 被 SIGKILL、RabbitMQ 停 60 秒、Redis 卡住 30 秒、表被锁住 15 秒。
+  - 测量和演练用的是 `gostream-api:dev` 镜像，只把 worker 换成从工作区新编译的；镜像没有重建，gostream-dev 没动。
+- 没有迁移，没有改 Compose 和前端。
+- 顺便修了 `scripts/integration-test.sh`：删容器时没加 `-v`，每跑一次就留下 2 个匿名数据卷，本机攒了三百多个、约 38 GB。加上以后再跑，数量不再增加；已经留下的没有删。

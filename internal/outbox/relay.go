@@ -35,12 +35,12 @@ type Relay struct {
 	Retention    time.Duration // 已发送的事件保留多久
 }
 
-// NewRelay 返回默认设置的投递员：每批 100 条，每秒查一次，失败最多等 30 秒再试，已发送的事件保留 7 天。
+// NewRelay 返回默认设置的投递员：每批 500 条，每秒查一次，失败最多等 30 秒再试，已发送的事件保留 7 天。
 func NewRelay(db *gorm.DB, publisher Publisher) *Relay {
 	return &Relay{
 		DB:           db,
 		Publisher:    publisher,
-		BatchSize:    100,
+		BatchSize:    500,
 		PollInterval: time.Second,
 		MaxBackoff:   30 * time.Second,
 		Retention:    7 * 24 * time.Hour,

@@ -225,7 +225,7 @@ func newTestRelay(db *relayTestDB, publisher Publisher) (*Relay, *sql.DB) {
 
 func TestNewRelayDefaults(t *testing.T) {
 	r := NewRelay(nil, nil)
-	if r.BatchSize != 100 || r.PollInterval != time.Second || r.MaxBackoff != 30*time.Second || r.Retention != 7*24*time.Hour {
+	if r.BatchSize != 500 || r.PollInterval != time.Second || r.MaxBackoff != 30*time.Second || r.Retention != 7*24*time.Hour {
 		t.Fatalf("unexpected defaults %+v", r)
 	}
 }
@@ -305,7 +305,7 @@ func TestRelayOnce(t *testing.T) {
 			if tc.markErr == nil && !slices.Equal(marked, tc.wantMarked) {
 				t.Errorf("marked %v, want %v", marked, tc.wantMarked)
 			}
-			if tc.claimErr == nil && (len(db.limits) != 1 || db.limits[0] != 100) {
+			if tc.claimErr == nil && (len(db.limits) != 1 || db.limits[0] != 500) {
 				t.Errorf("the claim must be limited to the batch size, got %v", db.limits)
 			}
 		})

@@ -10,6 +10,7 @@ import (
 // Repository 是 Service 需要的数据访问能力；GORMRepository 是它的 MySQL 实现。
 type Repository interface {
 	Create(ctx context.Context, n Notification) error
+	CreateBatch(ctx context.Context, batch []Notification) error
 	List(ctx context.Context, recipientID, before uint64, limit int) ([]Item, error)
 	CountUnread(ctx context.Context, recipientID uint64) (int64, error)
 	MarkRead(ctx context.Context, recipientID, id uint64) error
@@ -43,6 +44,21 @@ func (s *Service) HandleEvent(ctx context.Context, e outbox.Event) error {
 		return err
 	}
 	return s.repository.Create(ctx, n)
+}
+
+// HandleEvents 一次处理一批事件：全部转换成通知，再一起保存。
+// 只要有一个事件无效，或者保存失败，就返回错误，一条都不写；不说明是哪一个的问题，
+// 调用方改用 HandleEvent 一个一个处理，就能分辨出来。
+func (s *Service) HandleEvents(ctx context.Context, events []outbox.Event) error {
+	batch := make([]Notification, len(events))
+	for i, e := range events {
+		n, err := FromEvent(e)
+		if err != nil {
+			return err
+		}
+		batch[i] = n
+	}
+	return s.repository.CreateBatch(ctx, batch)
 }
 
 // List 返回 recipientID 的一页通知，新的在前。limit 为 0 时用默认值；

@@ -50,7 +50,7 @@ flowchart LR
 | 最新流时间线 | internal/feed/timeline.go、service.go、internal/video/handler.go、cmd/server/main.go | Redis 时间线缓存最新 500 条（ZSET 存补零 ID 与毫秒发布时间、HASH 存公开字段、底部哨兵 end/more），发布/删除时用 Lua 脚本增量更新（2026-12-16 起；原来整条失效），1 分钟过期后读时 singleflight 重建，重建期间的发布和删除写回时合并，超出窗口或故障回源 MySQL；miniredis、与无缓存路径逐页对比的 MySQL 端到端、真实 Redis 与隔离 Compose 浏览器验收通过 | 关注流 |
 | 限流 | internal/ratelimit/limiter.go、middleware.go、cmd/server/main.go | 固定窗口计数（MULTI 里 INCR + EXPIRE NX + PTTL）；登录、注册按 IP，写操作按用户共用额度；超限 429 + Retry-After；Redis 故障降级为单机计数；miniredis、单机并发计数、路由限额与 Redis 停机测试、真实 Redis 与隔离 Compose 浏览器验收通过 | 滑动窗口或令牌桶、按账号限流、熔断 |
 | 事件发件箱与投递员 | internal/outbox、internal/mq、cmd/worker、scripts/migrations/007_outbox_events.sql | 点赞、评论事件与业务数据同一事务写入 outbox_events，只存 ID；独立 worker 用 FOR UPDATE SKIP LOCKED 领取，RabbitMQ 确认后才标记，失败退避重试，已发送 7 天后分批删除；真实 MySQL、RabbitMQ 集成与隔离 Compose 验收通过 | — |
-| 通知消费者 | internal/notification、internal/mq/consumer.go、cmd/worker、scripts/migrations/008_notifications.sql | worker 的第二个任务把通知队列里的事件写成 notifications（唯一键按接收者和事件 ID 去重，视频删除时级联删除），数据库提交后 ACK；无效事件拒绝进死信，数据库错误原地退避重试、不退回队列；单元、真实 MySQL 与 RabbitMQ 集成、端到端和变异测试通过 | — |
+| 通知消费者 | internal/notification、internal/mq/consumer.go、cmd/worker、scripts/migrations/008_notifications.sql | worker 的第二个任务把通知队列里的事件写成 notifications，2026-12-22 起攒批写（一批最多 200 条，一次提交、一次确认；失败时退回一条一条）（唯一键按接收者和事件 ID 去重，视频删除时级联删除），数据库提交后 ACK；无效事件拒绝进死信，数据库错误原地退避重试、不退回队列；单元、真实 MySQL 与 RabbitMQ 集成、端到端和变异测试通过 | — |
 | 通知列表与已读 | internal/notification/handler.go 等、scripts/migrations/009_notifications_unread_index.sql、frontend/src/views/NotificationsView.vue、stores/notifications.ts | GET /notifications（id 倒序游标、JOIN 带出展示字段）、未读数（(recipient_id, read_at) 覆盖索引，EXPLAIN 已验证）、单条已读（幂等，别人的和不存在的都 404）、全部已读（只到 up_to）；侧栏未读数与通知页（第五步起由推送提示刷新）；单元、真实 MySQL、HTTP 端到端、前端单元与夹具、真实浏览器和变异测试通过 | 删除通知、免打扰 |
 | RabbitMQ、SSE | internal/mq、internal/notification 的 hub.go/stream.go/signal.go、compose.yaml 的 rabbitmq 与 worker 服务、frontend/src/api/stream.ts | amqp091-go 发布端与消费端已接入（发布确认、mandatory、仲裁队列、手动确认、死信队列）；SSE 已实现（M4 第五步）：worker 经 Redis 发布订阅提示 API，进程内 Hub 推给 GET /notifications/stream，前端用 fetch 读流，断开时退回轮询 | 跨标签页共用连接、HTTP/2、连接规模压测 |
 | 配置/部署/观测 | internal/config、internal/health、Dockerfile、compose.yaml、.github/workflows/ci.yml | 配置、健康检查、镜像、SIGTERM、Compose 持久化及 Vue 部署完成；基础 CI 已在 GitHub Actions 运行通过 | pprof 待完成 |
@@ -208,6 +208,19 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
 - 进度（2026-12-15）：容量测量完成，起因是用户问“具体的 QPS 还没测”。cmd/feedbench 新增 ramp（1 万个访客每人关注 20 个作者，一次压一个接口：首页、关注流、视频详情、点赞；开环逐级加压，每级预热 3 秒、测 20 秒，p99 超过 1 秒、失败超过 1% 或每秒成功不到 95% 就停；算出满足 p99 ≤ 20、100 毫秒的最大 QPS；每级记下每请求的 MySQL 时间和扫描的行、连接池等待、goroutine、内存、GC 和 CPU）和 mix（启动 RabbitMQ 和 worker 以后十种请求按读 95%、写 5% 混在一起，读写分开算延迟目标，每级记下通知积压），新脚本 scripts/capacity-benchmark.sh（一次性 Compose 项目，约 15 分钟）和 scripts/timezone-experiment.sh。结果（单机，两遍）：p99 ≤ 100 毫秒时首页约 14000/s、视频详情测到 20000/s 还没到顶、点赞 1500/s（上限约 2300/s）、关注流 250～500/s（750/s 崩溃），混合负载（只看读）约 3000/s、5000/s 崩溃，worker 在混合负载 2000/s 时开始积压通知。关注流的排查：连接池缩到 8 更糟，只回表 11 行的写法照样崩，只数索引的对照线性扩展，原因是 MySQL 的 time_zone=SYSTEM 时按 TIMESTAMP 排序每行都调 glibc 的 localtime_r 抢进程锁；换成 '+08:00' 以后同样的 SQL 在 16 个并发时每秒 257 → 5963 次，关注流满足 20 毫秒的到 3000/s，混合负载（只看读）满足 100 毫秒的到 10000/s。顺带修了两处测量工具的问题：docker stats 的读数按“时间戳加 1 秒”对齐；报告里的错误汇总改成读 API 的请求计数器（Docker 的日志会轮转）。75 处变异全部抓住。详见 21_capacity_benchmark.md。
 - 进度（2026-12-16）：按容量测量的结果修 MySQL 时区，用户选了“数据库设固定时区”。compose.yaml 的 mysql 加 `--default-time-zone=${COMPOSE_MYSQL_TIME_ZONE:-+08:00}`（和上海时间是同一个钟，读出来的时间不变；设 SYSTEM 可以换回去对比），compose.bench.yaml 跟着走；Compose 验收加了时区检查（默认值改回 SYSTEM 时失败）；gostream-dev 只重建 mysql 容器，前后表的行数、时间和 GET /feed 的 JSON 都一样。验证：Windows 全量 556 个通过、4 个跳过；Linux 模拟 CI（-race）558 个通过、2 个跳过、没有数据竞争；隔离 Compose 真实浏览器验收通过；镜像没有重建。还没改：关注流的写法（索引内排序的写法吞吐是现在的 2.3 倍，长远是时间线）、通知批量写；做不做由用户决定。
 - 进度（2026-12-16）：首页时间线改成增量更新，起因是模拟面试第二轮第 2 题之后用户追问“发布频繁时会不会刚建就删”，用户说“你直接写”，所以 timeline.go、service.go 也由 AI 助手写入。发布事务里读回 MySQL 生成的发布时间；发布、删除时用 Lua 脚本加入或删掉这一个视频、修剪到 500 条，失败时退回整条删除；1 分钟过期保留。新加 feedbench churn（固定读速度、逐档加大发布）和 churn-limits（固定发布速度逐级加大首页读、固定读速度逐级加大发布），脚本 scripts/churn-benchmark.sh。两种做法交替各测三遍、按多数算：首页满足 p99 ≤ 100 毫秒的读，每秒发布 50、200 个时旧做法 12000/s，新做法 16000/s 以上（和不发布时一样）；每秒发布 800 个时两种做法都是 8000/s（MySQL 写入占满连接池）；发布的梯子上首页满足 100 毫秒，旧做法到每秒 400 个、新做法 1200 个，每秒 2000 个时都撑不住。测完逐页和 MySQL 比对抓到“过期重建和发布撞在一起会漏视频”的竞态（旧做法也有），改成重建期间的发布、删除先记进留 10 秒的名单，重建写回时用 Lua 脚本合并、剔除，已有完整时间线时不覆盖；修好后三遍 120 级比对全部一致。详见 23 号文档。
+
+### M7：高流量改造（进行中，2026-12-22 开始）
+
+- 起因：用户问“应该怎么改造，才能适配高访问量的软件”，要能让面试官深挖的亮点，一步一步迭代。
+- 做法：按已有的测量找最短的板，一块一块换；每一步都用原来的压测脚本做前后对比。前三步的改法先写成原型在一次性容器里测过，再定顺序。
+- 五步：
+  1. 通知批量写（已完成）：消费者攒批，一次提交、一次确认。
+  2. 点赞数改成计数表：点赞、取消点赞都发事件，后台把有变化的视频重新数一遍、写进计数表；首页和详情不再每次 `COUNT(*)`。不能在点赞的事务里直接给计数加 1：原型里同一个视频从每秒 2214 个赞掉到 106 个，都在等同一行的锁。
+  3. 点赞先进队列、后台批量写库：MySQL 出问题时点赞不受影响。这会改变 HANDOFF 第 12 节“点赞、评论保留同步 MySQL 成功语义”的约定，做之前先和用户确认。
+  4. 关注流推拉结合：先加 `(author_id, created_at)` 索引，再做收件箱。
+  5. 多个 API 实例加网关，滚动发布；前提是上传的文件不再放在某一台的磁盘上。
+- 不做：分库分表、微服务拆分、K8s。现在的瓶颈不在这些地方，做了也量不出好处。
+- 进度（2026-12-22）：第一步通知批量写完成，用户说“你直接改”，业务代码也由 AI 助手写入。internal/mq/consumer.go 新增 BatchHandler、BatchSize（200）、BatchWait（20 毫秒），攒批后一次处理、一次 Ack(multiple)，失败时退回原来的一条一条；internal/notification 新增 HandleEvents 和 CreateBatch（一条 INSERT，撞上唯一键的跳过）；一批里每个接收者只提示一次；投递员每批从 100 条加到 500 条。同样 10 万条通知从约 20 分钟到 17.1 秒，混合负载每秒 12000 个请求时的通知积压从 71631 条到 276 条。详见 24 号文档。
 
 ## 7. 技术栈对齐清单
 

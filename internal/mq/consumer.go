@@ -22,14 +22,21 @@ var ErrReject = errors.New("消息无法处理")
 //   - 返回其他错误（比如数据库连不上）：消息本身没问题，等一会儿再处理同一条，不退回队列。
 type Handler func(ctx context.Context, e outbox.Event) error
 
-// Consumer 从通知队列取消息交给 Handler，处理完一条确认一条。
-// RabbitMQ 连不上或者连接断了，它等一会儿重新连接，不会退出。
+// BatchHandler 一次处理一批事件：要么全部处理完，返回 nil；要么一条都不算处理过，返回错误。
+// 返回错误时不用说明是哪一条的问题：消费者会改成一条一条交给 Handler，由它分辨。
+type BatchHandler func(ctx context.Context, events []outbox.Event) error
+
+// Consumer 从通知队列取消息，处理完再确认。设了 BatchHandler 就攒成一批一起处理、一起确认，
+// 没设就一条一条来。RabbitMQ 连不上或者连接断了，它等一会儿重新连接，不会退出。
 type Consumer struct {
-	URL        string        // amqp://用户名:密码@主机:端口/，里面有密码，不能打印
-	Handler    Handler       // 处理每条消息
-	Prefetch   int           // 最多同时拿着多少条还没确认的消息；为 0 时用 10
-	MaxBackoff time.Duration // 重连、重试最长等多久；为 0 时用 30 秒
-	Timeout    time.Duration // 建立连接最多等多久；为 0 时用 5 秒
+	URL          string        // amqp://用户名:密码@主机:端口/，里面有密码，不能打印
+	Handler      Handler       // 处理每条消息；攒批时也必须有，一批失败后靠它一条一条处理
+	BatchHandler BatchHandler  // 一次处理一批；为 nil 时不攒批
+	BatchSize    int           // 一批最多多少条；为 0 时用 200
+	BatchWait    time.Duration // 拿到一批的第一条以后，最多再等多久；为 0 时用 20 毫秒
+	Prefetch     int           // 最多同时拿着多少条还没确认的消息；为 0 时用 10，攒批时用两批的量
+	MaxBackoff   time.Duration // 重连、重试最长等多久；为 0 时用 30 秒
+	Timeout      time.Duration // 建立连接最多等多久；为 0 时用 5 秒
 }
 
 // Run 一直消费，直到 ctx 被取消（收到停止信号）才返回。
@@ -54,8 +61,9 @@ func (c *Consumer) Run(ctx context.Context) {
 	}
 }
 
-// consume 连接 RabbitMQ、订阅通知队列，然后一条一条处理，直到连接出问题或 ctx 被取消。
-// subscribed 表示这次订阅成功过。返回时关闭连接，还没确认的消息会回到队列。
+// consume 连接 RabbitMQ、订阅通知队列，然后一批一批（没设 BatchHandler 时一条一条）处理，
+// 直到连接出问题或 ctx 被取消。subscribed 表示这次订阅成功过。
+// 返回时关闭连接，还没确认的消息会回到队列。
 func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 	conn, err := amqp.DialConfig(c.URL, amqp.Config{Dial: amqp.DefaultDial(c.timeout())})
 	if err != nil {
@@ -86,11 +94,79 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 			if !open {
 				return true, errors.New("RabbitMQ 关闭了连接或取消了订阅")
 			}
-			if err := c.handle(ctx, d); err != nil {
+			if c.BatchHandler == nil {
+				err = c.handle(ctx, d)
+			} else {
+				err = c.handleBatch(ctx, c.collect(ctx, d, deliveries))
+			}
+			if err != nil {
 				return true, err
 			}
 		}
 	}
+}
+
+// collect 从第一条消息开始攒一批：攒够 BatchSize 条，或者从拿到第一条起等满 BatchWait，就不再等了。
+// 这一小会儿不能省：消息是一条一条送到的，不等的话，几乎每次都只有一条，等于没有攒。
+func (c *Consumer) collect(ctx context.Context, first amqp.Delivery, deliveries <-chan amqp.Delivery) []amqp.Delivery {
+	batch := []amqp.Delivery{first}
+	timer := time.NewTimer(c.batchWait())
+	defer timer.Stop()
+	for len(batch) < c.batchSize() {
+		select {
+		case d, open := <-deliveries:
+			if !open {
+				return batch // 连接断了：照样处理，但确认会失败；重连以后 RabbitMQ 会再送一次
+			}
+			batch = append(batch, d)
+		case <-timer.C:
+			return batch
+		case <-ctx.Done():
+			return batch
+		}
+	}
+	return batch
+}
+
+// handleBatch 处理一批消息：一起处理，一起确认。
+// 有消息还原不了，或者这一批处理失败，就退回一条一条处理：好的照常处理、确认，只有坏的那条进死信队列；
+// 数据库连不上时，停在第一条上重试，和不攒批时一样。
+// 返回错误表示确认或拒绝没有送到（通道断了），需要重新连接；RabbitMQ 会重新投递这一批。
+func (c *Consumer) handleBatch(ctx context.Context, batch []amqp.Delivery) error {
+	events := make([]outbox.Event, len(batch))
+	for i, d := range batch {
+		event, err := toEvent(d)
+		if err != nil {
+			return c.handleEach(ctx, batch)
+		}
+		events[i] = event
+	}
+	if err := c.BatchHandler(ctx, events); err != nil {
+		if ctx.Err() != nil {
+			return nil // 收到停止信号：不确认，连接关闭后消息回到队列
+		}
+		log.Printf("一次处理 %d 个事件失败，改成一条一条处理: %v", len(events), err)
+		return c.handleEach(ctx, batch)
+	}
+	// 先处理完（数据库已经提交），再确认。multiple 为 true：这一条和它前面所有还没确认的，一次全部确认；
+	// 前面几批都已经确认过了，所以正好是这一批。
+	if err := batch[len(batch)-1].Ack(true); err != nil {
+		return fmt.Errorf("确认 %d 个事件失败: %w", len(batch), err)
+	}
+	return nil
+}
+
+// handleEach 把一批消息一条一条处理完；收到停止信号就停下，剩下的不确认，回到队列。
+func (c *Consumer) handleEach(ctx context.Context, batch []amqp.Delivery) error {
+	for _, d := range batch {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := c.handle(ctx, d); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // handle 处理一条消息，直到确认、拒绝，或者 ctx 被取消。
@@ -151,11 +227,31 @@ func toEvent(d amqp.Delivery) (outbox.Event, error) {
 	return outbox.Event{ID: id, Type: d.Type, Payload: d.Body, CreatedAt: createdAt}, nil
 }
 
+func (c *Consumer) batchSize() int {
+	if c.BatchSize <= 0 {
+		return 200
+	}
+	return c.BatchSize
+}
+
+func (c *Consumer) batchWait() time.Duration {
+	if c.BatchWait <= 0 {
+		return 20 * time.Millisecond
+	}
+	return c.BatchWait
+}
+
+// prefetch 攒批时默认是两批的量：至少要有一批，不然永远凑不满；多出一批，是为了写这一批的时候，
+// 下一批已经送到手边了。
 func (c *Consumer) prefetch() int {
-	if c.Prefetch <= 0 {
+	switch {
+	case c.Prefetch > 0:
+		return c.Prefetch
+	case c.BatchHandler != nil:
+		return 2 * c.batchSize()
+	default:
 		return 10
 	}
-	return c.Prefetch
 }
 
 func (c *Consumer) maxBackoff() time.Duration {

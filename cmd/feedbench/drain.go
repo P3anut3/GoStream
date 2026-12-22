@@ -148,7 +148,7 @@ func writeDrainReport(w io.Writer, total int, start time.Time, points []drainPoi
 		p("")
 		return
 	}
-	p("回放结束后，发件箱里有 %d 个待发送的点赞事件（回放里成功的赞，每个一条），都是给热点视频作者的。这时才启动 RabbitMQ 和 worker。worker 只有 1 个：投递员每批最多领 100 条，消费者一次处理 1 条。每 %s 看一次发件箱和通知表。", total, interval)
+	p("回放结束后，发件箱里有 %d 个待发送的点赞事件（回放里成功的赞，每个一条），都是给热点视频作者的。这时才启动 RabbitMQ 和 worker。worker 只有 1 个：投递员每批最多领 500 条，消费者每批最多写 200 条。每 %s 看一次发件箱和通知表。", total, interval)
 	p("")
 	began, published, written := drainTimes(points, total)
 	if began < 0 {

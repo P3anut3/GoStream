@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // GORMRepository 只负责读写 notifications 表，并把数据库错误翻译成业务结果。
@@ -113,4 +114,41 @@ func (r *GORMRepository) Create(ctx context.Context, n Notification) error {
 		}
 	}
 	return fmt.Errorf("写入通知失败: %w", err)
+}
+
+// CreateBatch 用一条 INSERT 保存一批通知：只提交一次，只等一次落盘。
+// 和 Create 一样，视频已经删除的、以前写过的，都跳过，也算处理完了。
+// 出错时这一批一条都没有写进去；不分辨是哪一条的问题，调用方改用 Create 一条一条写。
+func (r *GORMRepository) CreateBatch(ctx context.Context, batch []Notification) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	// 1、先查这些视频里哪些还在：视频已经删除的，没有要通知的
+	videoIDs := make([]uint64, len(batch))
+	for i, n := range batch {
+		videoIDs[i] = n.VideoID
+	}
+	var found []uint64
+	if err := r.DB.WithContext(ctx).Raw(`SELECT id FROM videos WHERE id IN ?`, videoIDs).Scan(&found).Error; err != nil {
+		return fmt.Errorf("查询视频是否还在失败: %w", err)
+	}
+	exists := make(map[uint64]bool, len(found))
+	for _, id := range found {
+		exists[id] = true
+	}
+	rows := make([]Notification, 0, len(batch))
+	for _, n := range batch {
+		if exists[n.VideoID] {
+			rows = append(rows, n)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	// 2、一条 INSERT 写完。OnConflict 在 MySQL 上是 ON DUPLICATE KEY UPDATE 某列 = 它自己：
+	// 撞上唯一键的那一行什么都不改，其他行照常插入。不用 INSERT IGNORE：它会把外键错误也一起忽略掉。
+	if err := r.DB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
+		return fmt.Errorf("批量写入通知失败: %w", err)
+	}
+	return nil
 }

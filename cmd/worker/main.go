@@ -69,7 +69,11 @@ func run(ctx context.Context, cfg config.WorkerConfig, tune func(*outbox.Relay, 
 	notifications := notification.NewService(&notification.GORMRepository{DB: db})
 	signals, closeSignals := newSignals(ctx, cfg.Redis)
 	defer closeSignals()
-	consumer := &mq.Consumer{URL: cfg.AMQPURL, Handler: handleEvent(notifications, signals)}
+	consumer := &mq.Consumer{
+		URL:          cfg.AMQPURL,
+		Handler:      handleEvent(notifications, signals),
+		BatchHandler: handleEvents(notifications, signals),
+	}
 	if tune != nil {
 		tune(relay, consumer)
 	}
@@ -180,16 +184,41 @@ func handleEvent(s *notification.Service, signals signaler) mq.Handler {
 	}
 }
 
-// notify 告诉 API：这个事件的接收者有新通知了。通知已经写进数据库，所以发送失败只记日志、照常确认消息：
-// 重新处理这条消息也只会重复写同一条通知。发不出去的提示由补发器记下，Redis 恢复后补发。
-func notify(ctx context.Context, signals signaler, e outbox.Event) {
-	n, err := notification.FromEvent(e)
-	if err != nil {
-		return // HandleEvent 刚刚接受了这个事件，不会走到这里
+// handleEvents 是 handleEvent 的批量版：一批通知一起写好以后，再提示 API。
+// 出错时一条都没有写进去，消费者会改成一条一条交给 handleEvent，所以这里不用分辨错误的种类。
+func handleEvents(s *notification.Service, signals signaler) mq.BatchHandler {
+	return func(ctx context.Context, events []outbox.Event) error {
+		if err := s.HandleEvents(ctx, events); err != nil {
+			return err
+		}
+		if signals != nil {
+			notify(ctx, signals, events...)
+		}
+		return nil
 	}
+}
+
+// notify 告诉 API：这些事件的接收者有新通知了；同一个人在一批里有很多条，也只提示一次。
+// 通知已经写进数据库，所以发送失败只记一行日志、照常确认消息：重新处理也只会重复写同样的通知。
+// 发不出去的提示由补发器记下，Redis 恢复后补发。
+func notify(ctx context.Context, signals signaler, events ...outbox.Event) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if err := signals.Publish(ctx, n.RecipientID); err != nil {
-		log.Printf("提示 API 有新通知失败，等 Redis 恢复后补发: %v", err)
+	told := make(map[uint64]bool)
+	failed := 0
+	var lastErr error
+	for _, e := range events {
+		n, err := notification.FromEvent(e)
+		if err != nil || told[n.RecipientID] {
+			continue // 这些事件刚刚写成了通知，不会转换失败
+		}
+		told[n.RecipientID] = true
+		if err := signals.Publish(ctx, n.RecipientID); err != nil {
+			failed++
+			lastErr = err
+		}
+	}
+	if failed > 0 {
+		log.Printf("提示 API 有新通知失败（%d 个人），等 Redis 恢复后补发: %v", failed, lastErr)
 	}
 }

@@ -80,6 +80,7 @@ docker compose --env-file .env.compose up -d --build --wait --wait-timeout 180
 
 - Feed 首页（[缓存测量](docs/learning/14_feed_cache_benchmark.md)）：测出连接池用的是 `database/sql` 的默认值（只留 2 个空闲连接），设好参数以后，32 个并发时每秒成功的请求从 2983 提到 7290（不开缓存）、从 3748 提到 8521（缓存命中），失败从 6.89%、5.55% 降到 0；再让带参数的查询一次发出（`interpolateParams`），同一镜像前后对比又提高 30%～42%。缓存命中在 32 个并发时比不开缓存多成功 12%，每秒 200 个请求时反而慢约 0.1 毫秒：这个缓存的作用是给数据库减压。
 - 热点视频（[热点视频测量](docs/learning/20_hot_video_benchmark.md)）：一个视频一分钟 10 万个赞（每秒 1667 个）全部写进去，p99 49 毫秒；同一个视频每秒最多写进约 2250 个赞，卡在连接池和提交落盘上，不在锁上（行锁等待 0 次）。先出问题的是读：点赞数每次现数，10 万个赞时首页一个请求在 MySQL 里要 8.7 毫秒 CPU，32 个并发时每秒最多 724 个请求，比没有赞时少 94%。最慢的是通知：一个 worker 每秒写约 83 条，10 万条约要 20 分钟（按 10 分钟的速度推算）。
+- 通知批量写（[通知批量写](docs/learning/24_notification_batches.md)）：上面那一环改成攒批以后（一批最多 200 条、一次提交、一次确认，投递员每批从 100 条加到 500 条），同样 10 万条通知 17.1 秒写完，平均每秒 5847 条；混合负载每秒 12000 个请求时，没写成的通知从 7 万多条变成 276 条，不再越积越多。
 - 容量（[容量测量](docs/learning/21_capacity_benchmark.md)）：开环逐级加压，一次压一个接口，p99 不超过 100 毫秒时：首页最新流每秒约 14000 个，视频详情测到 20000 个还没到顶（进程内缓存），点赞每秒 1500 个（上限约 2300 个，卡在连接池和提交落盘），关注流只有 250～500 个、750 个时崩溃；按读多写少的比例混在一起，读请求在每秒 3000 个以内满足 100 毫秒，5000 个时崩溃。关注流崩溃的原因是 MySQL 的 `time_zone=SYSTEM`：按 TIMESTAMP 排序时每一行都要调 C 库的 `localtime_r`，里面有一把进程共用的锁；换成 `'+08:00'`（同一个时间）以后，同样的 SQL 在 16 个并发时每秒从 257 次到 5963 次，关注流每秒 3000 个时 p99 仍在 20 毫秒以内，混合负载测到每秒 12000 个也没崩。2026-12-16 已经把 Compose 里 MySQL 的时区改成 `'+08:00'`。
 - 首页时间线（[时间线增量更新](docs/learning/23_timeline_incremental_updates.md)）：原来发布、删除时整份删掉时间线，发布一多就“刚建就删”；改成增量更新以后，固定发布速度把首页读逐级加压，两种做法各测三遍：首页满足 p99 ≤ 100 毫秒的读，每秒发布 50、200 个时从每秒 12000 次提到 16000 次以上（梯子的最高一级，和不发布时一样），每秒发布 200 个时直接命中的读从 9%～34% 变成 100%；每秒发布 800 个以上时两种做法都被 MySQL 写入拖住（提交落盘时连接池被占满），每秒发布 2000 个时都撑不住。压测时逐页比对还抓到一个“过期重建和发布撞在一起会漏视频”的竞态，修好后三遍 120 级比对全部一致。
 - 故障（[故障演练](docs/learning/15_fault_drills.md)）：6 个演练 63 项检查全部通过（补发提示以后）。停掉或卡住 Redis 时首页、详情仍然 200，登录明确返回 503；RabbitMQ 停 60 秒、worker 被 SIGKILL，点赞和通知都不丢不重。演练发现的问题修好以后，同一个演练前后对比：表被锁住 15 秒时，客户端放弃的 32 个请求从记成 500 和 ERROR 变成 499 和 WARN，MySQL 里等锁的连接从一直累积到 33 个变成停在 20 个左右、解锁之前清零；加了 Redis 熔断以后，Redis 卡住 30 秒时首页中位数从 303 毫秒回到 2.1 毫秒，等过超时的请求从 478 个降到 15 个（共 540 个）；worker 补发没发出去的提示以后，Redis 卡住期间的通知，作者的页面在解冻后 0.1 秒收到提示（这次赶巧，按设计最晚约 6 秒；原来一次都收不到）。
@@ -98,8 +99,8 @@ scripts/integration-test.sh
 ## 已知问题和限制
 
 - 故障演练发现、还没修的：RabbitMQ 恢复以后，worker 最坏还要等约 30 秒才重试。已修的也有边界：`lock_wait_timeout` 只管表锁，行锁和本身很慢的查询在 MySQL 那边没有上限，MySQL 也察觉不到客户端已经走了，只是每个等锁的查询最多等 5 秒；Redis 熔断按连续失败跳闸（部分失败时可能不跳），每 5 秒的试探仍要等满超时，Redis 回来以后要到下一次试探成功才重新用上（演练里 2.5～3.3 秒）；没发出去的通知提示只记在 worker 的内存里，worker 重启就没了，API 订阅提示的连接卡住时也不会自己重连。详见[故障演练](docs/learning/15_fault_drills.md)第 9～12 节。
-- 热点视频测出来的、还没改的：点赞数每次用 `COUNT(*)` 现数，成本和这个视频的赞数成正比，热点视频会拖慢首页和详情页；worker 一条一条写通知、每条单独提交，在测量的机器上每秒约 83 条，积压时别人的通知也排在后面；一个热点视频的赞一条一条通知，没有合并。详见[热点视频测量](docs/learning/20_hot_video_benchmark.md)第 4、7 节。
-- 容量测量发现、还没改的：关注流每次把关注的作者的全部视频读出来、按发布时间排序取前 10 个，关注的人和作者的视频越多越贵（时区那一半已经修好，见上面的实测数据）；混合负载每秒 2000 个请求时，一个 worker 就跟不上通知了。详见[容量测量](docs/learning/21_capacity_benchmark.md)第 4、5 节。
+- 热点视频测出来的、还没改的：点赞数每次用 `COUNT(*)` 现数，成本和这个视频的赞数成正比，热点视频会拖慢首页和详情页；一个热点视频的赞一条一条通知，没有合并。详见[热点视频测量](docs/learning/20_hot_video_benchmark.md)第 4、7 节。
+- 容量测量发现、还没改的：关注流每次把关注的作者的全部视频读出来、按发布时间排序取前 10 个，关注的人和作者的视频越多越贵（时区那一半已经修好，见上面的实测数据）。详见[容量测量](docs/learning/21_capacity_benchmark.md)第 4、5 节。
 - 首页时间线：每秒发布几百个以上时，读和写共用一个连接池，发布的事务等提交落盘时会占满连接，首页也跟着变慢；Redis 出错、删不掉时间线时，已删除的视频最多还会在首页出现 1 分钟。详见[时间线增量更新](docs/learning/23_timeline_incremental_updates.md)第 5、8 节。
 - 视频详情：删除作品时如果 Redis 写不进墓碑（比如熔断器开着），只记一条警告、不重试，已删除的视频最多约 11 分钟还能打开；多实例时，别的实例的进程内缓存最多再显示 5 秒。
 - 只有单机上的测量和演练，没有生产流量，也没有多实例部署。
@@ -113,11 +114,12 @@ scripts/integration-test.sh
 | [架构说明](docs/learning/17_architecture.md) | 组件、关键流程的时序图、部署、数据表、设计取舍 |
 | [演示流程](docs/learning/18_demo.md) | 10 分钟的演示脚本，每一步讲哪个技术点 |
 | [项目经历与面试准备](docs/learning/19_project_experience.md) | 简历条目、口头介绍、常见追问，以及不能说的话 |
-| [项目主线与阶段计划](docs/learning/00_project_roadmap.md) | M0～M6 的计划和每一步的进度 |
+| [项目主线与阶段计划](docs/learning/00_project_roadmap.md) | M0～M7 的计划和每一步的进度 |
 | [开发记录](docs/learning/16_development_log.md) | 每一步做了什么、怎么验证（原来写在 README 里） |
 | [Feed 首页缓存测量](docs/learning/14_feed_cache_benchmark.md)、[热点视频测量](docs/learning/20_hot_video_benchmark.md)、[容量测量](docs/learning/21_capacity_benchmark.md)、[故障演练](docs/learning/15_fault_drills.md) | 实测的方法、结果和发现 |
 | [容量测量新手版](docs/learning/22_capacity_for_beginners.md) | QPS、p99 这些名词是什么意思，测出来的数字怎么看，面试时怎么说 |
 | [首页时间线的增量更新](docs/learning/23_timeline_incremental_updates.md) | 模拟面试里发现的“发布一多就刚建就删”：怎么改的，两种做法各自的极限，压测时发现的重建竞态和修法 |
+| [通知批量写](docs/learning/24_notification_batches.md) | 高流量改造第一步：消费者攒批写通知，一批里有坏消息、写完没确认就崩溃时怎么办，参数怎么定的，改前改后的数字 |
 | [Compose 开发环境](docs/learning/12_compose_environment.md)、[配置](docs/learning/08_config_management.md)、[健康检查](docs/learning/09_health_checks.md)、[API 镜像](docs/learning/10_container_basics.md) | 环境和运维 |
 | [Feed 设计](docs/learning/03_feed_design.md)、[模块设计与数据流](docs/learning/04_module_design.md)、[Vue 迁移](docs/learning/13_vue_migration.md) | 较早阶段的设计和验收记录 |
 | [frontend/README.md](frontend/README.md) | 前端开发和测试 |

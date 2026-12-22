@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the Go tests with a disposable MySQL 8.4.9 and RabbitMQ 4.2, as the CI integration job does,
 # and removes both containers afterwards (also when the tests fail or are interrupted). The
-# containers have random names, no volumes and random ports on 127.0.0.1; nothing else is touched.
+# containers have random names, no named volumes and random ports on 127.0.0.1; nothing else is touched.
 #
 # Usage, from anywhere in the repository (bash; Git Bash on Windows):
 #   scripts/integration-test.sh                     # all packages
@@ -14,7 +14,8 @@ cd "$(dirname "$0")/.."
 suffix="$RANDOM$RANDOM"
 mysql_name="gostream-it-mysql-$suffix"
 rabbit_name="gostream-it-rabbitmq-$suffix"
-cleanup() { docker rm -f "$mysql_name" "$rabbit_name" > /dev/null 2>&1 || true; }
+# -v: both images declare a volume, and docker rm -f leaves it behind although the containers run with --rm.
+cleanup() { docker rm -f -v "$mysql_name" "$rabbit_name" > /dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 docker run -d --rm --name "$mysql_name" -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 127.0.0.1::3306 mysql:8.4.9 > /dev/null
