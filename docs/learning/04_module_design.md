@@ -109,8 +109,10 @@ Handler 不决定客户端传入的 author_id 是否可信，当前用户身份�
 - 操作者 follower_id 只来自 JWT，目标 followee_id 来自路径；请求体中的身份字段被忽略。
 - 接口约定：PUT /users/:id/follow 首次与重复均为 204，自关注 400，目标不存在 404；DELETE /users/:id/follow 一律 204（关系不存在即已达成目标）；GET /users/:id/follow 返回 {"following": bool}，目标不存在 404，禁止共享缓存。
 - Repository 用 INSERT … SELECT 在一条语句中检查目标存在并插入，用主键冲突 1062 识别重复；Service 拒绝自关注，并把重复关注视为成功。Repository 仍区分"新建"和"已存在"，M4 只对首次关注产生通知事件。
-- 关注流：GET /feed/following 需登录，JOIN follows 只取当前用户关注的作者，沿用 created_at、id 稳定排序、limit+1 与批量元数据。Service 的 list 由两种流共用，fetch 决定数据来源。游标在签名内记录 latest/following，不能混用，也不携带身份。续读没有快照，翻页期间关系变化会影响后续页。
-- 不把关注关系和缓存同时当作两份事实；MySQL 是事实，Redis 是后续加速层。
+- 关注流：GET /feed/following 需登录，只取当前用户关注的作者，沿用 created_at、id 稳定排序、limit+1 与批量元数据。Service 的 list 由两种流共用，fetch 决定数据来源。游标在签名内记录 latest/following，不能混用，也不携带身份。续读没有快照，翻页期间关系变化会影响后续页。
+- 关注流的取法（2026-12-22 起，见[关注流](27_following_feed.md)）：每个关注的作者用索引 (author_id, created_at) 取最新的 limit+1 个，合起来排序；关注超过 100 人的读者在 Redis 里有收件箱，作者发布时由 worker 推进去，粉丝超过 1 万的作者（表 big_authors）不推，读的时候取。
+- 不把关注关系和缓存同时当作两份事实；MySQL 是事实，收件箱只放视频 ID，每次读都去 MySQL 核对，拿不准就直接查 MySQL。
+- 发布视频、关注别人时，在同一个事务里写发件箱事件 video.published、follow.created，由 worker 更新收件箱。
 - 页面：详情页作者信息下方的关注按钮；游客先登录，作者本人不显示，状态以后端 GET 结果为准。
 - 验收：关系 API 已由单元、HTTP、真实 MySQL 集成和端到端测试覆盖（有向、幂等、自关注、目标不存在、未登录、非法 ID、跨账号隔离）；关注按钮、关注流与关注标签页已通过 Chromium 夹具与隔离 Compose 真实浏览器验收；MySQL 集成和端到端测试验证多账号筛选、同一时间边界不越界、取关后不可见和游标不能混用。
 

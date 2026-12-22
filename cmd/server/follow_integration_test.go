@@ -54,7 +54,7 @@ func TestFollowHTTPMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	// users mirrors scripts/schema.sql; follows comes from the real migration file.
+	// users mirrors scripts/schema.sql; follows and outbox_events come from the real migration files.
 	if _, err := pool.ExecContext(ctx, `CREATE TABLE users (
 		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 		username VARCHAR(32) NOT NULL,
@@ -65,12 +65,14 @@ func TestFollowHTTPMySQLIntegration(t *testing.T) {
 	)`); err != nil {
 		t.Fatal(err)
 	}
-	migration, err := os.ReadFile("../../scripts/migrations/006_follows.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.ExecContext(ctx, string(migration)); err != nil {
-		t.Fatalf("006 migration failed: %v", err)
+	for _, file := range []string{"006_follows.sql", "007_outbox_events.sql"} {
+		migration, err := os.ReadFile("../../scripts/migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.ExecContext(ctx, string(migration)); err != nil {
+			t.Fatalf("%s failed: %v", file, err)
+		}
 	}
 
 	secret := []byte("test-only-jwt-secret-at-least-32-bytes")

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -478,6 +479,49 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatalf("the author's notification list must show the fan's like as unread, got %v and count %d", unread, count)
 	}
 	t.Log("worker turned the fan's like into a notification the author reads through the API")
+
+	// Somebody who follows more than 100 authors reads the following feed from an inbox in Redis. The worker pushes
+	// new videos into it, and heartbeats, which go the same way as the videos, say that the inbox has them all.
+	mysqlValue("INSERT INTO users (username, password_hash) WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 101) SELECT CONCAT('compose_other', i), '!' FROM n")
+	mysqlValue(fmt.Sprintf("INSERT INTO follows (follower_id, followee_id) SELECT %d, id FROM users WHERE username LIKE 'compose_other%%'", fan.ID))
+	request(apiBase, "PUT", fmt.Sprintf("/users/%d/follow", author.ID), fanLogin.Token, nil, "", 204, false)
+	pagesFromInbox := func() string {
+		t.Helper()
+		_, value, _ := strings.Cut(string(request(debugBase, "GET", "/metrics", "", nil, "", 200, false)), "\ngostream_feed_following_pages_total{source=\"inbox\"} ")
+		value, _, _ = strings.Cut(value, "\n")
+		return value
+	}
+	// followingFromInbox waits until the fan's following feed is exactly the given videos and comes from the inbox.
+	followingFromInbox := func(what string, want ...uint64) {
+		t.Helper()
+		waitFor(what, func() bool {
+			var page struct {
+				Videos []struct {
+					ID uint64 `json:"id"`
+				} `json:"videos"`
+			}
+			before := pagesFromInbox()
+			if err := json.Unmarshal(request(apiBase, "GET", "/feed/following", fanLogin.Token, nil, "", 200, false), &page); err != nil {
+				t.Fatal("cannot read the fan's following feed")
+			}
+			var got []uint64
+			for _, v := range page.Videos {
+				got = append(got, v.ID)
+			}
+			return before != "" && pagesFromInbox() != before && slices.Equal(got, want)
+		})
+	}
+	followingFromInbox("the fan's following feed comes from an inbox", published.ID)
+	var pushed struct {
+		ID uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(jsonRequest(apiBase, "POST", "/videos", login.Token, map[string]string{"title": "Compose push", "play_url": upload.PlayURL, "cover_url": "/cover.svg"}, 201, false), &pushed); err != nil || pushed.ID == 0 {
+		t.Fatal("Compose second publish failed")
+	}
+	followingFromInbox("the worker has pushed the new video into the fan's inbox", pushed.ID, published.ID)
+	request(apiBase, "DELETE", fmt.Sprintf("/videos/%d", pushed.ID), login.Token, nil, "", 204, false)
+	followingFromInbox("the deleted video is gone from the fan's following feed", published.ID)
+	t.Log("the fan's following feed comes from an inbox in Redis, into which the worker pushed a new video")
 
 	// Chunked uploads keep their sessions in Redis, so the script that checks the per-user limit and
 	// creates a session runs on real Redis here, not only on miniredis: three unfinished uploads are

@@ -38,6 +38,8 @@ func TestPublishTransaction(t *testing.T) {
 		{name: "video_lookup_error_is_500", fail: "video_query", want: 500},
 		{name: "cover_lookup_error_is_500", videoStatus: "pending", cover: true, fail: "cover_query", want: 500},
 		{name: "insert_failure_rolls_back", videoStatus: "pending", fail: "insert", want: 500},
+		// Without the event the followers' inboxes would miss the video: then it must not be published either.
+		{name: "event_failure_rolls_back_insert", videoStatus: "pending", fail: "event", want: 500},
 		{name: "video_status_failure_rolls_back_insert", videoStatus: "pending", fail: "video_update", want: 500},
 		{name: "cover_status_failure_rolls_back_video_status_and_insert", videoStatus: "pending", coverStatus: "pending", cover: true, fail: "cover_update", want: 500},
 		// Not knowing the publish time only costs the feed's cache a rebuild: the video is still published.
@@ -68,8 +70,8 @@ func TestPublishTransaction(t *testing.T) {
 				t.Errorf("expected HTTP %d, got %d: %s", tc.want, resp.StatusCode(), resp.Body())
 			}
 			if tc.want == 201 {
-				if !store.committed || store.rolledBack || !store.inserted || !store.videoUpdated || store.coverUpdated != tc.cover {
-					t.Error("success must commit the video and all supplied upload statuses")
+				if !store.committed || store.rolledBack || !store.inserted || !store.announced || !store.videoUpdated || store.coverUpdated != tc.cover {
+					t.Error("success must commit the video, its event and all supplied upload statuses")
 				}
 				if _, marked := cache.items[99]; marked || !cache.clearedAfterCommit {
 					t.Error("publishing must clear the new video's missing marker after the commit")
@@ -143,10 +145,10 @@ var publishedTime = time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 // A transactional driver injects failures at each stage and observes Commit/Rollback.
 // Actual MySQL persistence is checked separately by TestDeleteIntegration.
 type publishTransactionStore struct {
-	t                                                                   *testing.T
-	videoStatus, coverStatus, fail                                      string
-	active, inserted, videoUpdated, coverUpdated, committed, rolledBack bool
-	createdRead                                                         bool
+	t                                                           *testing.T
+	videoStatus, coverStatus, fail                              string
+	inserted, videoUpdated, coverUpdated, committed, rolledBack bool
+	createdRead, announced                                      bool
 }
 
 func (s *publishTransactionStore) Connect(context.Context) (driver.Conn, error) {
@@ -154,22 +156,26 @@ func (s *publishTransactionStore) Connect(context.Context) (driver.Conn, error) 
 }
 func (*publishTransactionStore) Driver() driver.Driver { return txTestDriver{} }
 
-type publishTransactionConn struct{ s *publishTransactionStore }
+// active belongs to the connection: a write through another one would not be undone with the transaction.
+type publishTransactionConn struct {
+	s      *publishTransactionStore
+	active bool
+}
 
 func (*publishTransactionConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("unexpected Prepare")
 }
 func (*publishTransactionConn) Close() error                { return nil }
-func (c *publishTransactionConn) Begin() (driver.Tx, error) { c.s.active = true; return c, nil }
-func (c *publishTransactionConn) Commit() error             { c.s.committed = true; c.s.active = false; return nil }
+func (c *publishTransactionConn) Begin() (driver.Tx, error) { c.active = true; return c, nil }
+func (c *publishTransactionConn) Commit() error             { c.s.committed = true; c.active = false; return nil }
 func (c *publishTransactionConn) Rollback() error {
 	c.s.rolledBack = true
-	c.s.active = false
+	c.active = false
 	return nil
 }
 func (c *publishTransactionConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	s := c.s
-	if !s.active {
+	if !c.active {
 		s.t.Error("lookup must execute inside transaction")
 	}
 	q := strings.Join(strings.Fields(strings.ReplaceAll(query, "`", "")), " ")
@@ -208,7 +214,7 @@ func (c *publishTransactionConn) QueryContext(_ context.Context, query string, a
 }
 func (c *publishTransactionConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	s := c.s
-	if !s.active {
+	if !c.active {
 		s.t.Error("write must execute inside transaction")
 	}
 	q := strings.Join(strings.Fields(strings.ReplaceAll(query, "`", "")), " ")
@@ -218,6 +224,16 @@ func (c *publishTransactionConn) ExecContext(_ context.Context, query string, ar
 		}
 		s.inserted = true
 		return publishTransactionResult{}, nil
+	}
+	if q == "INSERT INTO outbox_events (event_type, payload) VALUES (?, ?)" {
+		if s.fail == "event" {
+			return nil, errors.New("private storage failure")
+		}
+		if !s.inserted || len(args) != 2 || args[0].Value != "video.published" || args[1].Value != `{"video_id":99,"author_id":123}` {
+			s.t.Errorf("the event must name the new video and its author, got %v", args)
+		}
+		s.announced = true
+		return driver.RowsAffected(1), nil
 	}
 	if q != "UPDATE uploads SET status=? WHERE id = ?" || len(args) != 2 || args[0].Value != "published" {
 		return nil, errors.New("unexpected upload status update")

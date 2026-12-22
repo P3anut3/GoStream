@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -57,18 +58,41 @@ func TestFollowingCheck(t *testing.T) {
 }
 
 // followingAPI serves GET /feed/following from MySQL for the user of the access token, the cursor being the offset,
-// and counts who asked. It leaves out the video hidden, which makes its pages wrong.
+// and counts who asked. It leaves out the video hidden, which makes its pages wrong. Its /metrics say that the first
+// three pages of every reader lacked an inbox and that the others came from one, and a video that was published while
+// it runs shows only some time after it was first looked for.
 type followingAPI struct {
 	t      *testing.T
 	secret []byte
 	data   mysqltest.Database
 	hidden uint64
+	late   time.Duration
 
 	mu    sync.Mutex
 	asked map[uint64]int
+	seen  map[uint64]time.Time
+}
+
+func (f *followingAPI) shows(id uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, found := f.seen[id]; !found {
+		f.seen[id] = time.Now()
+	}
+	return time.Since(f.seen[id]) >= f.late
 }
 
 func (f *followingAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/metrics" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		missing, inbox := 0, 0
+		for _, n := range f.asked {
+			missing, inbox = missing+min(n, 3), inbox+max(n-3, 0)
+		}
+		fmt.Fprintf(w, "gostream_feed_following_pages_total{source=\"missing\"} %d\ngostream_feed_following_pages_total{source=\"inbox\"} %d\n", missing, inbox)
+		return
+	}
 	user, _, err := auth.ParseToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), f.secret)
 	if err != nil || r.URL.Path != "/feed/following" {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -79,7 +103,7 @@ func (f *followingAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
-	rows, err := f.data.DB.QueryContext(r.Context(), `SELECT v.id FROM videos v JOIN follows f ON f.followee_id = v.author_id
+	rows, err := f.data.DB.QueryContext(r.Context(), `SELECT v.id, v.title = 'just published' FROM videos v JOIN follows f ON f.followee_id = v.author_id
 		WHERE f.follower_id = ? AND v.id <> ? ORDER BY v.created_at DESC, v.id DESC LIMIT ? OFFSET ?`, user, f.hidden, limit, offset)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -89,10 +113,13 @@ func (f *followingAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	videos := []map[string]uint64{}
 	for rows.Next() {
 		var id uint64
-		if err := rows.Scan(&id); err != nil {
+		var published bool
+		if err := rows.Scan(&id, &published); err != nil {
 			f.t.Error(err)
 		}
-		videos = append(videos, map[string]uint64{"id": id})
+		if !published || f.shows(id) {
+			videos = append(videos, map[string]uint64{"id": id})
+		}
 	}
 	next := ""
 	if len(videos) == limit {
@@ -110,15 +137,15 @@ func TestFollowingRunMeasuresEveryGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := []byte("following-test-secret")
-	api := &followingAPI{t: t, secret: secret, data: database, asked: map[uint64]int{}}
+	api := &followingAPI{t: t, secret: secret, data: database, late: 30 * time.Millisecond, asked: map[uint64]int{}, seen: map[uint64]time.Time{}}
 	server := httptest.NewServer(api)
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	defer client.Close()
 	stats, user, _ := apiConnection(t, database, true)
-	cfg := &followingConfig{meter: meter{stats: stats, schema: database.Name, mysqlUser: user}, api: server.URL, redis: client, data: database.DB,
+	cfg := &followingConfig{meter: meter{stats: stats, schema: database.Name, mysqlUser: user, metrics: server.URL + "/metrics"}, api: server.URL, redis: client, data: database.DB,
 		secret: secret, groups: []int{2, 5}, readers: 3, concurrency: []int{1, 4}, limit: 10, duration: 50 * time.Millisecond, rounds: 2,
-		checkReaders: 2, checkPages: 3, seed: 1}
+		publishes: 5, checkReaders: 2, checkPages: 3, seed: 1}
 	run, err := cfg.run(ctx, server.Client(), io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -127,9 +154,23 @@ func TestFollowingRunMeasuresEveryGroup(t *testing.T) {
 		t.Fatalf("2 rounds of 2 groups at 2 numbers of requests at once: %d results", len(run.results))
 	}
 	for _, r := range run.results {
-		if r.summary.count == 0 || r.summary.errors != 0 {
-			t.Errorf("round %d, group %d, %d at once: %+v", r.round, r.follows, r.concurrency, r.summary)
+		// Every reader asked at least four times before the first loop: none lacks an inbox any more.
+		if r.summary.count == 0 || r.summary.errors != 0 || r.fromInbox != 100 {
+			t.Errorf("round %d, group %d, %d at once: %+v, %v of 100 pages from inboxes", r.round, r.follows, r.concurrency, r.summary, r.fromInbox)
 		}
+	}
+	if !run.inboxes || run.building <= 0 {
+		t.Errorf("the API has inboxes: %v, built in %v", run.inboxes, run.building)
+	}
+	for _, follows := range cfg.groups {
+		delays := run.delays[follows]
+		if len(delays) != 5 || !slices.IsSorted(delays) || delays[0] < api.late {
+			t.Errorf("5 videos were published for the readers of %d authors and showed 30 ms after they were asked for, got %v", follows, delays)
+		}
+	}
+	if n, err := countRows(ctx, database.DB, `SELECT COUNT(*) FROM outbox_events e JOIN videos v ON v.id = e.payload->'$.video_id' AND v.author_id = e.payload->'$.author_id'
+		WHERE e.event_type = 'video.published' AND v.title = 'just published'`); err != nil || n != 10 {
+		t.Errorf("10 videos were published, %d with their event, %v", n, err)
 	}
 	if run.checked != 2*2*3 || run.wrong != 0 {
 		t.Fatalf("3 pages of 2 readers of 2 groups compared, none wrong: %d, %d", run.checked, run.wrong)
@@ -148,6 +189,24 @@ func TestFollowingRunMeasuresEveryGroup(t *testing.T) {
 	}
 	if len(api.asked) != 2*cfg.readers {
 		t.Errorf("all %d readers ask for their own feed: %v", 2*cfg.readers, api.asked)
+	}
+	// They take turns in the loops too, and not only while the inboxes are built: a third of the pages for each.
+	for _, follows := range cfg.groups {
+		readers, err := ids(ctx, database.DB, fmt.Sprintf(`SELECT id FROM users WHERE username LIKE 'reader\_%d\_%%'`, follows))
+		if err != nil {
+			t.Fatal(err)
+		}
+		measured := 0
+		for _, r := range run.results {
+			if r.follows == follows {
+				measured += r.summary.count
+			}
+		}
+		for _, reader := range readers {
+			if api.asked[reader] < measured/cfg.readers/2 {
+				t.Errorf("the %d readers of %d authors took turns for %d pages, but reader %d asked for %d", cfg.readers, follows, measured, reader, api.asked[reader])
+			}
+		}
 	}
 
 	// A feed that leaves out the newest video of a reader of the check is wrong from the first page on.
@@ -187,20 +246,55 @@ func TestInsertRowsAtOnceStopsAtAFailure(t *testing.T) {
 	}
 }
 
+// An API without inboxes gets no events, which its worker would not know, and there is nothing to wait for.
+func TestFollowingRunWithoutInboxes(t *testing.T) {
+	database := mysqltest.New(t)
+	ctx := context.Background()
+	if _, err := seed(ctx, database.DB, seedOptions{users: 6, authors: 5, videos: 100, likes: 10, days: 9, seed: 3}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("following-test-secret")
+	server := httptest.NewServer(&followingAPI{t: t, secret: secret, data: database, asked: map[uint64]int{}, seen: map[uint64]time.Time{}})
+	defer server.Close()
+	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer client.Close()
+	stats, user, _ := apiConnection(t, database, true)
+	cfg := &followingConfig{meter: meter{stats: stats, schema: database.Name, mysqlUser: user}, api: server.URL, redis: client, data: database.DB,
+		secret: secret, groups: []int{2}, readers: 2, concurrency: []int{1}, limit: 10, duration: 20 * time.Millisecond, rounds: 1, publishes: 3, checkPages: 1, seed: 1}
+	run, err := cfg.run(ctx, server.Client(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.inboxes || !math.IsNaN(run.results[0].fromInbox) || len(run.delays[2]) != 3 {
+		t.Fatalf("inboxes %v, %v of 100 pages from them, delays %v", run.inboxes, run.results[0].fromInbox, run.delays)
+	}
+	if n, err := countRows(ctx, database.DB, "SELECT COUNT(*) FROM outbox_events"); err != nil || n != 0 {
+		t.Fatalf("%d events, %v", n, err)
+	}
+}
+
 // The CPU time of the API comes from its /metrics and that of Redis from INFO; what cannot be read is not a number.
-func TestFollowingCPUTimes(t *testing.T) {
-	body := "# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 12.5\n"
+func TestFollowingState(t *testing.T) {
+	body := "# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 12.5\n" +
+		"gostream_feed_following_pages_total{source=\"inbox\"} 30\ngostream_feed_following_pages_total{source=\"light\"} 10\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr(), MaxRetries: -1})
 	defer client.Close()
 	cfg := &followingConfig{meter: meter{metrics: server.URL}, redis: client}
-	if api, redisServer := cfg.cpuTimes(context.Background(), server.Client()); api != 12500 || !math.IsNaN(redisServer) {
-		t.Fatalf("12.5 seconds of the API, and nothing from a Redis that does not tell: %v, %v", api, redisServer)
+	state := cfg.state(context.Background(), server.Client())
+	if state.apiCPU != 12500 || !math.IsNaN(state.redisCPU) || state.pages["inbox"] != 30 || state.pages["light"] != 10 {
+		t.Fatalf("12.5 seconds of the API, and nothing from a Redis that does not tell: %+v", state)
+	}
+	if share := inboxShare(map[string]float64{"inbox": 27, "light": 9}, state.pages); share != 75 {
+		t.Fatalf("3 of 4 pages came from an inbox, got %v of 100", share)
+	}
+	if !math.IsNaN(inboxShare(nil, nil)) || !math.IsNaN(inboxShare(state.pages, state.pages)) {
+		t.Fatal("without inboxes, or without a page, there is no share")
 	}
 	cfg.metrics = ""
-	if api, _ := cfg.cpuTimes(context.Background(), server.Client()); !math.IsNaN(api) {
-		t.Fatalf("without /metrics the API's CPU is unknown, got %v", api)
+	if state := cfg.state(context.Background(), server.Client()); !math.IsNaN(state.apiCPU) || state.pages != nil {
+		t.Fatalf("without /metrics nothing is known of the API, got %+v", state)
 	}
 	if total, ok := redisCPUTime("# CPU\r\nused_cpu_sys:1.250000\r\nused_cpu_user:2.500000\r\nused_cpu_sys_children:9.0\r\n"); !ok || total != 3.75 {
 		t.Fatalf("1.25 + 2.5 seconds: %v, %v", total, ok)
@@ -212,9 +306,9 @@ func TestFollowingCPUTimes(t *testing.T) {
 
 func TestWriteFollowingReport(t *testing.T) {
 	cfg := &followingConfig{groups: []int{20, 200}, readers: 100, concurrency: []int{1, 64}, limit: 10, duration: 3 * time.Second,
-		rounds: 2, checkReaders: 20, checkPages: 3}
+		rounds: 2, publishes: 4, checkReaders: 20, checkPages: 3}
 	loop := func(follows, workers, round, count, errors int, p50 time.Duration) followingResult {
-		r := followingResult{follows: follows, concurrency: workers, round: round, elapsed: 2 * time.Second, apiCPU: float64(count) / 4, redisCPU: math.NaN(),
+		r := followingResult{follows: follows, concurrency: workers, round: round, elapsed: 2 * time.Second, apiCPU: float64(count) / 4, redisCPU: math.NaN(), fromInbox: 100 * float64(follows/200),
 			summary: summary{count: count, errors: errors, p50: p50, p99: 2 * p50}}
 		if errors > 0 {
 			r.summary.errorKinds = map[string]int{"status 500": errors}
@@ -223,7 +317,8 @@ func TestWriteFollowingReport(t *testing.T) {
 		r.digests = []digestStat{{count: int64(count), cpu: time.Duration(count) * 500 * time.Microsecond}}
 		return r
 	}
-	run := &followingRun{checked: 120, results: []followingResult{
+	run := &followingRun{checked: 120, inboxes: true, building: 1500 * time.Millisecond, delays: map[int][]time.Duration{
+		20: {time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond, 4 * time.Millisecond}}, results: []followingResult{
 		loop(20, 1, 1, 1000, 0, time.Millisecond), loop(20, 1, 2, 1200, 0, 2*time.Millisecond),
 		loop(20, 64, 1, 8000, 0, 5*time.Millisecond), loop(20, 64, 2, 8000, 0, 5*time.Millisecond),
 		loop(200, 1, 1, 400, 0, 3*time.Millisecond), loop(200, 1, 2, 400, 0, 3*time.Millisecond),
@@ -233,8 +328,10 @@ func TestWriteFollowingReport(t *testing.T) {
 	writeFollowingReport(&out, cfg, run)
 	report := out.String()
 	for _, want := range []string{
-		"| 20 | 1 | 550（500～600） | 1.50（1.00～2.00） | 3.00（2.00～4.00） | 0 | 270 | 0.50 | 0.25 | — |",
-		"| 200 | 64 | 1950 | 9.00 | 18.0 | 100 | 270 | 0.50 | 0.25 | — |",
+		"| 20 | 1 | 550（500～600） | 1.50（1.00～2.00） | 3.00（2.00～4.00） | 0 | 0% | 270 | 0.50 | 0.25 | — |",
+		"| 200 | 64 | 1950 | 9.00 | 18.0 | 100 | 100% | 270 | 0.50 | 0.25 | — |",
+		"直到该有收件箱的都有了，用了 1.5s",
+		"| 20 | 2.00 | 4.00 | 4.00 |",
 		"失败的请求：`status 500` 200",
 		"120 页全部一致",
 	} {

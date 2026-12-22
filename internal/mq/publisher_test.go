@@ -14,13 +14,20 @@ import (
 
 // Every event type the outbox writes needs a binding, or its messages would be returned and
 // stay in the outbox forever. An event that notifies nobody must not reach the notifications queue,
-// where it would be rejected, and whatever changes a video's likes must reach the counts.
+// where it would be rejected, and whatever changes a video's likes must reach the counts. The relay's heartbeat
+// is only for the queue whose order tells how far the inboxes are.
 func TestEveryOutboxEventTypeHasItsQueues(t *testing.T) {
-	for eventType, want := range map[string]struct{ notifies, counts bool }{
+	for eventType, want := range map[string]struct{ notifies, counts, feeds bool }{
 		outbox.TypeLikeCreated:    {notifies: true, counts: true},
 		outbox.TypeLikeChanged:    {counts: true},
 		outbox.TypeCommentCreated: {notifies: true},
+		outbox.TypeVideoPublished: {feeds: true},
+		outbox.TypeFollowCreated:  {feeds: true},
+		outbox.TypeHeartbeat:      {feeds: true},
 	} {
+		if got := slices.Contains(FeedInboxEventTypes, eventType); got != want.feeds {
+			t.Errorf("%s bound to %s: %v, want %v", eventType, FeedInboxQueue, got, want.feeds)
+		}
 		if got := slices.Contains(NotificationEventTypes, eventType); got != want.notifies {
 			t.Errorf("%s bound to %s: %v, want %v", eventType, NotificationsQueue, got, want.notifies)
 		}

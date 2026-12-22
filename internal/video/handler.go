@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gostream/internal/outbox"
 )
 
 type Handler struct { // 持有数据库连接池，后续提供处理方法
@@ -304,6 +305,12 @@ func (h *Handler) Publish(c *gin.Context) {
 	if err := tx.Create(&item).Error; err != nil {
 		slog.ErrorContext(c.Request.Context(), "保存视频失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存视频失败"})
+		return
+	}
+	// 和视频一起提交：worker 收到这个事件，就把视频推进粉丝的关注流收件箱。
+	if err := outbox.Add(tx, outbox.TypeVideoPublished, outbox.VideoPublished{VideoID: item.ID, AuthorID: authorID}); err != nil {
+		slog.ErrorContext(c.Request.Context(), "写入发布事件失败", "error", err)
+		c.JSON(http.StatusInternalServerError, map[string]string{"error": "发布视频失败"})
 		return
 	}
 	// 发布时间由 MySQL 生成（DEFAULT CURRENT_TIMESTAMP），Create 不会把它读回来，item.CreatedAt 还是零值。

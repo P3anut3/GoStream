@@ -12,8 +12,10 @@ import (
 func writeReport(w io.Writer, info setupInfo, results []drillResult) {
 	fmt.Fprintln(w, "## 准备")
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "- 通过 API 注册 %d 个用户（1 个作者、%d 个粉丝）并各登录一次；用 root 直接给作者写入 %d 个视频，再请求一次首页，让 API 建好 Redis 里的时间线。\n",
-		info.users, info.users-1, info.videos)
+	fmt.Fprintf(w, "- 通过 API 注册 %d 个用户（1 个作者、%d 个粉丝、1 个关注流的读者）并各登录一次；用 root 直接给作者写入 %d 个视频，再请求一次首页，让 API 建好 Redis 里的时间线。\n",
+		info.users, info.users-2, info.videos)
+	fmt.Fprintf(w, "- 读者关注了作者和另外 %d 个人（也用 root 写入，每人 2 个更早的视频），所以在 Redis 里有自己的关注流收件箱。Redis、RabbitMQ 和 worker 的演练里，作者每 2 秒通过 API 发布一个视频，读者每秒打开 5 次关注流的第一页。\n",
+		followedAuthors-1)
 	fmt.Fprintf(w, "- 停止、卡住和杀掉服务的演练都有背景请求：游客首页每秒 10 个，登录用户首页每秒 2 个，视频详情每秒 5 个（轮流读这 %d 个视频），/me 每秒 1 个。每个请求单独发出、单独计时，前一个慢不会推迟后一个；客户端等 5 秒。\n",
 		info.videos)
 	fmt.Fprintf(w, "- 时长：故障前 %s，Redis 停止或卡住 %s，恢复后再看 %s；RabbitMQ 停止 %s、卡住 %s；worker 停 %s；MySQL 卡住 %s；锁表 %s。\n",

@@ -15,12 +15,20 @@ type Repository interface {
 // 编译期检查：GORMRepository 必须实现 Repository，方法签名对不上时这里直接编译失败。
 var _ Repository = (*GORMRepository)(nil)
 
-type Service struct {
-	repository Repository
+// FollowingFeed 让关注流跟上关注关系；feed.Inboxes 实现了它，由 main.go 装配进来。
+// 接口定义在使用它的 follow 包里，follow 包就不需要 import feed 包。
+type FollowingFeed interface {
+	// Followed 在关注成功以后调用。取消关注不用告诉它：关注流每次读都会核对还关不关注。
+	Followed(ctx context.Context, followerID uint64)
 }
 
-func NewService(repository Repository) *Service {
-	return &Service{repository: repository}
+type Service struct {
+	repository Repository
+	feed       FollowingFeed // 可以为 nil
+}
+
+func NewService(repository Repository, feed FollowingFeed) *Service {
+	return &Service{repository: repository, feed: feed}
 }
 
 // Follow 拒绝关注自己，重复关注视为成功，保证 PUT 可以安全重试
@@ -32,6 +40,9 @@ func (s *Service) Follow(ctx context.Context, followerID, followeeID uint64) err
 	// 业务规则：已经关注也算成功
 	if errors.Is(err, ErrAlreadyFollowing) {
 		return nil
+	}
+	if err == nil && s.feed != nil {
+		s.feed.Followed(ctx, followerID)
 	}
 	return err
 }

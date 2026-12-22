@@ -27,9 +27,11 @@ const (
 const (
 	kindGuestFeed = "游客首页"
 	kindUserFeed  = "登录用户首页"
+	kindFollowing = "关注流"
 	kindDetail    = "视频详情"
 	kindMe        = "我的信息 /me"
 	kindLike      = "点赞"
+	kindPublish   = "发布视频"
 	kindLogin     = "登录"
 	kindUpload    = "开始分片上传"
 	kindImpatient = "游客首页（300 毫秒放弃）"
@@ -39,10 +41,11 @@ const (
 	kindStream    = "推送连接"
 )
 
-var kindOrder = []string{kindGuestFeed, kindUserFeed, kindDetail, kindMe, kindLike, kindLogin, kindUpload,
+var kindOrder = []string{kindGuestFeed, kindUserFeed, kindFollowing, kindDetail, kindMe, kindLike, kindPublish, kindLogin, kindUpload,
 	kindImpatient, kindPatient, kindReady, kindLive, kindStream}
 
-// durations are the lengths of the drills' stretches.
+// durations are the lengths of the drills' stretches. RabbitMQ and the worker are away for more than 10 seconds, so that
+// the reader's inbox is no longer believed before they are back.
 type durations struct {
 	before     time.Duration // background requests before a fault
 	after      time.Duration // background requests after a service is back
@@ -59,10 +62,10 @@ type durations struct {
 
 var (
 	normalDurations = durations{before: 10 * time.Second, after: 20 * time.Second, redisDown: 30 * time.Second,
-		rabbitDown: 60 * time.Second, rabbitHang: 20 * time.Second, workerDown: 10 * time.Second, mysqlDown: 10 * time.Second,
+		rabbitDown: 60 * time.Second, rabbitHang: 20 * time.Second, workerDown: 15 * time.Second, mysqlDown: 10 * time.Second,
 		lockHold: 15 * time.Second, lockRequests: 8 * time.Second}
 	quickDurations = durations{before: 3 * time.Second, after: 8 * time.Second, redisDown: 10 * time.Second,
-		rabbitDown: 15 * time.Second, rabbitHang: 8 * time.Second, workerDown: 5 * time.Second, mysqlDown: 5 * time.Second,
+		rabbitDown: 15 * time.Second, rabbitHang: 12 * time.Second, workerDown: 12 * time.Second, mysqlDown: 5 * time.Second,
 		lockHold: 10 * time.Second, lockRequests: 3 * time.Second}
 )
 
@@ -95,6 +98,7 @@ type drillEnv struct {
 	progress io.Writer
 
 	author *account
+	reader *account // follows the author and many others, and so has an inbox for the following feed
 	fans   []*account
 	videos []uint64
 	pairs  *pairPool
@@ -105,7 +109,7 @@ type drillEnv struct {
 }
 
 func (e *drillEnv) accounts() []*account {
-	return append([]*account{e.author}, e.fans...)
+	return append([]*account{e.author, e.reader}, e.fans...)
 }
 
 // say writes a progress line with the time.
@@ -122,8 +126,8 @@ type setupInfo struct {
 	d       durations
 }
 
-// setup waits for the API, registers the author and the fans, signs them in, writes the author's
-// videos and builds the Redis timeline with a first page.
+// setup waits for the API, registers the author, the fans and the reader, signs them in, writes the author's
+// videos and whom the reader follows, and builds the Redis timeline and the reader's inbox with a first page each.
 func (e *drillEnv) setup(ctx context.Context) (setupInfo, error) {
 	if _, err := waitFor(ctx, 2*time.Minute, 500*time.Millisecond, func(ctx context.Context) bool {
 		status, err := e.api.get(ctx, "/readyz", "", 2*time.Second)
@@ -133,6 +137,9 @@ func (e *drillEnv) setup(ctx context.Context) (setupInfo, error) {
 	}
 	var err error
 	if e.author, err = e.register(ctx, "drill_author"); err != nil {
+		return setupInfo{}, err
+	}
+	if e.reader, err = e.register(ctx, "drill_reader"); err != nil {
 		return setupInfo{}, err
 	}
 	for i := 1; i <= fanCount; i++ {
@@ -150,10 +157,16 @@ func (e *drillEnv) setup(ctx context.Context) (setupInfo, error) {
 	if e.videos, err = e.store.seedVideos(ctx, e.author.id, videoCount); err != nil {
 		return setupInfo{}, err
 	}
+	if err := e.store.seedFollowing(ctx, e.reader.id, e.author.id, followedAuthors); err != nil {
+		return setupInfo{}, err
+	}
 	e.pairs = newPairPool(e.fans, e.videos)
 	// The first page builds the Redis timeline, which the drills' pages then read.
 	if status, err := e.api.get(ctx, "/feed?limit=10", "", requestTimeout); err != nil || status != http.StatusOK {
 		return setupInfo{}, fmt.Errorf("first page of the feed: status %d, %v", status, err)
+	}
+	if _, status, err := e.followingPage(ctx, ""); err != nil || status != http.StatusOK {
+		return setupInfo{}, fmt.Errorf("first page of the following feed: status %d, %v", status, err)
 	}
 	info := setupInfo{users: len(e.accounts()), videos: len(e.videos), d: e.d}
 	info.skew, info.skewErr = e.measureSkew(ctx)

@@ -47,9 +47,12 @@ func (f followingFixture) exec(query string, args ...any) {
 
 func (f followingFixture) follow(follower uint64, followees ...uint64) {
 	f.t.Helper()
-	for _, followee := range followees {
-		f.exec("INSERT INTO follows (follower_id, followee_id) VALUES (?, ?)", follower, followee)
+	marks, args := make([]string, len(followees)), make([]any, 0, 2*len(followees))
+	for i, followee := range followees {
+		marks[i] = "(?, ?)"
+		args = append(args, follower, followee)
 	}
+	f.exec("INSERT INTO follows (follower_id, followee_id) VALUES "+strings.Join(marks, ", "), args...)
 }
 
 type fixtureVideo struct {
@@ -166,9 +169,11 @@ func TestListFollowingMatchesThePlainQuery(t *testing.T) {
 	}
 	f.publish(videos...)
 	for v := range uint64(viewers) {
+		var followees []uint64
 		for _, author := range rng.Perm(authors)[:1+rng.IntN(authors)] {
-			f.follow(authors+1+v, uint64(author+1))
+			followees = append(followees, uint64(author+1))
 		}
+		f.follow(authors+1+v, followees...)
 	}
 	pages := 0
 	for v := range uint64(viewers) {
@@ -204,9 +209,7 @@ func TestListFollowingReadsOnlyTheNewest(t *testing.T) {
 		videos = append(videos, fixtureVideo{uint64(i + 1), uint64(i%authors + 1), base.Add(time.Duration(i) * time.Minute)})
 	}
 	f.publish(videos...)
-	for author := range uint64(authors) {
-		f.follow(authors+1, author+1)
-	}
+	f.follow(authors+1, numbers(1, authors)...)
 	f.exec("ANALYZE TABLE videos, follows")
 	var items []FeedItem
 	read := f.test.RowsRead(t, func() { items = f.following(authors+1, nil, limit) })

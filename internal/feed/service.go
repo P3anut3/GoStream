@@ -58,6 +58,7 @@ type Service struct {
 	timeline   LatestTimeline     // nil 表示最新流直接查 MySQL
 	rebuilds   singleflight.Group // 合并同一时刻的时间线重建（只在本进程内有效）
 	metrics    TimelineMetrics    // nil 表示不记录
+	inboxes    *Inboxes           // nil 表示关注流每次都从 MySQL 取
 }
 
 func NewService(repository Repository, cursor *CursorCodec, timeline LatestTimeline, metrics TimelineMetrics) *Service {
@@ -68,6 +69,9 @@ func NewService(repository Repository, cursor *CursorCodec, timeline LatestTimel
 		metrics:    metrics,
 	}
 }
+
+// UseInboxes 让关注流先读收件箱。要在开始处理请求以前调用。
+func (s *Service) UseInboxes(inboxes *Inboxes) { s.inboxes = inboxes }
 
 func (s *Service) ListLatest(ctx context.Context, limit int, token string) (ListResponse, error) {
 	return s.ListLatestForViewer(ctx, limit, token, 0)
@@ -87,6 +91,9 @@ func (s *Service) ListLatestForViewer(ctx context.Context, limit int, token stri
 // ListFollowing 只返回 viewerID 关注的作者的作品；viewerID 必须来自已验证的 JWT。
 func (s *Service) ListFollowing(ctx context.Context, limit int, token string, viewerID uint64) (ListResponse, error) {
 	return s.list(ctx, KindFollowing, limit, token, viewerID, func(position *Position, size int) ([]FeedItem, error) {
+		if s.inboxes != nil {
+			return s.inboxes.Page(ctx, viewerID, position, size)
+		}
 		return s.repository.ListFollowing(ctx, viewerID, position, size)
 	})
 }

@@ -3,6 +3,8 @@ package outbox
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -33,9 +35,11 @@ type Relay struct {
 	PollInterval time.Duration // 发件箱空了以后，隔多久再查一次
 	MaxBackoff   time.Duration // 连续失败时，最长等多久再试
 	Retention    time.Duration // 已发送的事件保留多久
+	Heartbeat    time.Duration // 至少隔多久发一次心跳；0 表示不发
 }
 
 // NewRelay 返回默认设置的投递员：每批 500 条，每秒查一次，失败最多等 30 秒再试，已发送的事件保留 7 天。
+// 默认不发心跳，用得着的地方自己设。
 func NewRelay(db *gorm.DB, publisher Publisher) *Relay {
 	return &Relay{
 		DB:           db,
@@ -83,11 +87,38 @@ func (r *Relay) RelayOnce(ctx context.Context) (int, error) {
 	return sent, nil
 }
 
+// beat 发一次心跳：until 以前提交的事件，都已经排在这次心跳前面了。
+// until 是最早一条还没发出去的事件的时间；一条都没有，就是现在。查的时候不加锁，所以别的投递员拿着、还没发完的
+// 也看得到：不管开了几个 worker、积压了多少，都不会把进度说得比实际快。
+func (r *Relay) beat(ctx context.Context) error {
+	now := time.Now()
+	until := now
+	var oldest time.Time
+	err := r.DB.WithContext(ctx).Raw(`SELECT created_at FROM outbox_events
+		WHERE published_at IS NULL ORDER BY id LIMIT 1`).Row().Scan(&oldest)
+	switch {
+	case errors.Is(err, sql.ErrNoRows): // 都发完了
+	case err != nil:
+		return fmt.Errorf("查询最早的待发送事件失败: %w", err)
+	case oldest.Before(now):
+		until = oldest
+	}
+	payload, err := json.Marshal(Heartbeat{Until: until.UnixMilli()})
+	if err != nil {
+		return err
+	}
+	// 心跳不在发件箱里，没有事件 ID；消息的 ID 必须是数字，就用当前时间。
+	_, err = r.Publisher.Publish(ctx, []Event{{ID: uint64(now.UnixMicro()), Type: TypeHeartbeat, Payload: payload, CreatedAt: now}})
+	return err
+}
+
 // Run 一直投递，直到 ctx 被取消（收到停止信号）才返回。
 // 有失败就退避：等 1、2、4……秒再试，最长 MaxBackoff；成功一次就恢复正常节奏。每小时清理一次旧事件。
+// 设了 Heartbeat，投递正常时隔这么久发一次心跳；发不出去不影响投递，只在刚开始失败时记一条日志。
 func (r *Relay) Run(ctx context.Context) {
 	backoff := time.Second
-	var lastCleanup time.Time
+	var lastCleanup, lastBeat time.Time
+	beatFailing := false
 	for {
 		if time.Since(lastCleanup) >= time.Hour {
 			if deleted, err := r.DeletePublished(ctx); err != nil {
@@ -115,6 +146,17 @@ func (r *Relay) Run(ctx context.Context) {
 			backoff = time.Second
 		default:
 			backoff = time.Second
+		}
+		if err == nil && r.Heartbeat > 0 && time.Since(lastBeat) >= r.Heartbeat {
+			lastBeat = time.Now()
+			err := r.beat(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil && !beatFailing {
+				log.Printf("发送心跳失败，之后每 %v 再试: %v", r.Heartbeat, err)
+			}
+			beatFailing = err != nil
 		}
 		select {
 		case <-ctx.Done():

@@ -34,10 +34,11 @@ func sampleResults() []drillResult {
 
 func TestWriteReport(t *testing.T) {
 	var out bytes.Buffer
-	writeReport(&out, setupInfo{users: 6, videos: 60, skew: 3 * time.Millisecond, d: normalDurations}, sampleResults())
+	writeReport(&out, setupInfo{users: 7, videos: 60, skew: 3 * time.Millisecond, d: normalDurations}, sampleResults())
 	report := out.String()
 	for _, want := range []string{
-		"注册 6 个用户（1 个作者、5 个粉丝）",
+		"注册 7 个用户（1 个作者、5 个粉丝、1 个关注流的读者）",
+		"读者关注了作者和另外 119 个人",
 		"Docker 的时钟比本机快 3.0 ms",
 		"| 1. Redis 停止 30 秒 | 1/1 通过 | 通过 |",
 		"| 2. MySQL 的表被锁住 8 秒 | 1/2 通过 | 有检查没通过 |",

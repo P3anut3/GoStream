@@ -22,13 +22,17 @@ func TestEventPayloads(t *testing.T) {
 	}{
 		{LikeCreated{ActorID: 1, AuthorID: 2, VideoID: 3}, `{"actor_id":1,"author_id":2,"video_id":3}`},
 		{CommentCreated{ActorID: 1, AuthorID: 2, VideoID: 3, CommentID: 4}, `{"actor_id":1,"author_id":2,"video_id":3,"comment_id":4}`},
+		{VideoPublished{VideoID: 1, AuthorID: 2}, `{"video_id":1,"author_id":2}`},
+		{FollowCreated{FollowerID: 1, FolloweeID: 2}, `{"follower_id":1,"followee_id":2}`},
+		{Heartbeat{Until: 1766379600123}, `{"until":1766379600123}`},
 	} {
 		data, err := json.Marshal(tc.event)
 		if err != nil || string(data) != tc.want {
 			t.Errorf("payload %s (%v), want %s", data, err, tc.want)
 		}
 	}
-	if TypeLikeCreated != "like.created" || TypeCommentCreated != "comment.created" {
+	if TypeLikeCreated != "like.created" || TypeCommentCreated != "comment.created" || TypeVideoPublished != "video.published" ||
+		TypeFollowCreated != "follow.created" || TypeHeartbeat != "relay.heartbeat" {
 		t.Error("event types are routing keys and must not change")
 	}
 }

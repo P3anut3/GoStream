@@ -159,7 +159,7 @@ func TestHandlerRequiresIdentity(t *testing.T) {
 
 // newFollowRouter mounts the routes the way main.go does, optionally without the JWT middleware.
 func newFollowRouter(repo Repository, withJWT bool) *gin.Engine {
-	handler := NewHandler(NewService(repo))
+	handler := NewHandler(NewService(repo, nil))
 	router := gin.New()
 	chain := func(final gin.HandlerFunc) []gin.HandlerFunc {
 		if withJWT {

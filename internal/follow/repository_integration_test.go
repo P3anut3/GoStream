@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 )
 
 // GOSTREAM_TEST_MYSQL_DSN must point to a disposable MySQL server. The test
-// creates its own random database, applies the real 006 migration there and
+// creates its own random database, applies the real 006 and 007 migrations there and
 // drops the database afterwards; it never reads .env or touches gostream.
 func TestGORMRepositoryMySQLIntegration(t *testing.T) {
 	dsn := os.Getenv("GOSTREAM_TEST_MYSQL_DSN")
@@ -51,7 +52,7 @@ func TestGORMRepositoryMySQLIntegration(t *testing.T) {
 	}
 	defer pool.Close()
 
-	// users mirrors scripts/schema.sql; follows comes from the real migration file.
+	// users mirrors scripts/schema.sql; follows and outbox_events come from the real migration files.
 	if _, err := pool.ExecContext(ctx, `CREATE TABLE users (
 		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 		username VARCHAR(32) NOT NULL,
@@ -62,12 +63,14 @@ func TestGORMRepositoryMySQLIntegration(t *testing.T) {
 	)`); err != nil {
 		t.Fatal(err)
 	}
-	migration, err := os.ReadFile("../../scripts/migrations/006_follows.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.ExecContext(ctx, string(migration)); err != nil {
-		t.Fatalf("006 migration failed: %v", err)
+	for _, file := range []string{"006_follows.sql", "007_outbox_events.sql"} {
+		migration, err := os.ReadFile("../../scripts/migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.ExecContext(ctx, string(migration)); err != nil {
+			t.Fatalf("%s failed: %v", file, err)
+		}
 	}
 
 	newUser := func(username string) uint64 {
@@ -138,5 +141,24 @@ func TestGORMRepositoryMySQLIntegration(t *testing.T) {
 	}
 	if remaining != 1 {
 		t.Fatalf("expected only B->A to remain, got %d rows", remaining)
+	}
+
+	// Each relation that was stored left one event; the refused ones and the unfollows left none.
+	rows, err := pool.QueryContext(ctx, "SELECT event_type, payload->'$.follower_id', payload->'$.followee_id' FROM outbox_events ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []string
+	for rows.Next() {
+		var eventType string
+		var follower, followee uint64
+		if err := rows.Scan(&eventType, &follower, &followee); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, fmt.Sprintf("%s %d->%d", eventType, follower, followee))
+	}
+	if want := []string{fmt.Sprintf("follow.created %d->%d", a, b), fmt.Sprintf("follow.created %d->%d", b, a)}; !slices.Equal(events, want) {
+		t.Fatalf("events %q, want %q", events, want)
 	}
 }

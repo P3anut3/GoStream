@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -35,13 +36,23 @@ func (f fakeRepository) IsFollowing(ctx context.Context, followerID, followeeID 
 	return f.isFollowing(ctx, followerID, followeeID)
 }
 
+// fakeFeed records whose following feed was told about a new follow.
+type fakeFeed struct{ followed []uint64 }
+
+func (f *fakeFeed) Followed(_ context.Context, followerID uint64) {
+	f.followed = append(f.followed, followerID)
+}
+
+// TestServiceFollow: only a follow that was just stored changes what the follower's feed must show, so only
+// that one is told to the feed.
 func TestServiceFollow(t *testing.T) {
 	failure := errors.New("database unavailable")
 	for _, tc := range []struct {
 		name                       string
 		repositoryError, wantError error
+		wantTold                   []uint64
 	}{
-		{name: "first_follow"},
+		{name: "first_follow", wantTold: []uint64{12}},
 		{name: "duplicate_is_success", repositoryError: ErrAlreadyFollowing},
 		{name: "wrapped_duplicate_is_success", repositoryError: fmt.Errorf("repository: %w", ErrAlreadyFollowing)},
 		{name: "missing_target_preserved", repositoryError: ErrUserNotFound, wantError: ErrUserNotFound},
@@ -50,21 +61,35 @@ func TestServiceFollow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			calls := 0
+			calls, feed := 0, &fakeFeed{}
 			service := NewService(fakeRepository{follow: func(got context.Context, followerID, followeeID uint64) error {
 				calls++
 				if got != ctx || followerID != 12 || followeeID != 34 {
 					t.Error("context and IDs must reach the repository unchanged")
 				}
+				if len(feed.followed) != 0 {
+					t.Error("the feed must hear about the follow after it is stored, not before")
+				}
 				return tc.repositoryError
-			}})
+			}}, feed)
 			if err := service.Follow(ctx, 12, 34); !errors.Is(err, tc.wantError) {
 				t.Fatalf("expected %v, got %v", tc.wantError, err)
 			}
 			if calls != 1 {
 				t.Errorf("expected one repository call, got %d", calls)
 			}
+			if !slices.Equal(feed.followed, tc.wantTold) {
+				t.Errorf("the feed was told about %v, want %v", feed.followed, tc.wantTold)
+			}
 		})
+	}
+}
+
+// TestServiceFollowWithoutAFeed: without Redis there are no inboxes to tell.
+func TestServiceFollowWithoutAFeed(t *testing.T) {
+	service := NewService(fakeRepository{follow: func(context.Context, uint64, uint64) error { return nil }}, nil)
+	if err := service.Follow(context.Background(), 12, 34); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -72,7 +97,7 @@ func TestServiceFollowRejectsSelfWithoutDatabase(t *testing.T) {
 	service := NewService(fakeRepository{follow: func(context.Context, uint64, uint64) error {
 		t.Error("self-follow must be rejected before reaching the repository")
 		return nil
-	}})
+	}}, nil)
 	if err := service.Follow(context.Background(), 12, 12); !errors.Is(err, ErrCannotFollowSelf) {
 		t.Fatalf("expected ErrCannotFollowSelf, got %v", err)
 	}
@@ -100,7 +125,7 @@ func TestServiceUnfollow(t *testing.T) {
 					t.Error("context and IDs must reach the repository unchanged")
 				}
 				return tc.repositoryError
-			}})
+			}}, nil)
 			if err := service.Unfollow(ctx, 12, tc.followeeID); !errors.Is(err, tc.wantError) {
 				t.Fatalf("expected %v, got %v", tc.wantError, err)
 			}
@@ -133,7 +158,7 @@ func TestServiceIsFollowing(t *testing.T) {
 					t.Error("context and IDs must reach the repository unchanged")
 				}
 				return tc.following, tc.repositoryError
-			}})
+			}}, nil)
 			following, err := service.IsFollowing(ctx, 12, 34)
 			if !errors.Is(err, tc.repositoryError) || following != tc.following {
 				t.Fatalf("expected (%v, %v), got (%v, %v)", tc.following, tc.repositoryError, following, err)

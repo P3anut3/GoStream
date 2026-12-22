@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"gostream/internal/outbox"
 )
 
 // GORMRepository 只负责读写 follows 表，并把数据库错误翻译成业务错误
@@ -15,10 +16,19 @@ type GORMRepository struct {
 	DB *gorm.DB
 }
 
-// Follow 在目标用户存在时插入一条 followerID -> followeeID 的关系
+// Follow 在目标用户存在时插入一条 followerID -> followeeID 的关系，同一个事务里写一条关注的事件。
 func (r *GORMRepository) Follow(ctx context.Context, followerID, followeeID uint64) error {
+	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := insertFollow(tx, followerID, followeeID); err != nil {
+			return err
+		}
+		return outbox.Add(tx, outbox.TypeFollowCreated, outbox.FollowCreated{FollowerID: followerID, FolloweeID: followeeID})
+	})
+}
+
+func insertFollow(tx *gorm.DB, followerID, followeeID uint64) error {
 	info := gorm.WithResult()
-	result := r.DB.WithContext(ctx).Clauses(info).Exec(
+	result := tx.Clauses(info).Exec(
 		`INSERT INTO follows (follower_id, followee_id) SELECT ?, id FROM users WHERE id = ?`,
 		followerID, followeeID)
 	if result.Error != nil {

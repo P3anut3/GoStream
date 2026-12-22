@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,17 +17,21 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"gostream/internal/outbox"
 )
 
 // "feedbench following" measures the following feed for readers who follow few and many authors: how many
 // first pages per second the API answers, and how long one page takes. Every group of readers follows its
 // own number of authors, picked at random among those with videos; the readers are signed in the way the
-// login endpoint does. Afterwards the first pages of some readers are compared with MySQL, read the plain
-// way (all the videos of the followed authors, sorted): a feed that is fast but shows the wrong videos
-// would pass every other column of the report.
+// login endpoint does. Before the rounds every reader asks until the API has built the inboxes it wants to.
+// Then videos are published, and each time a follower asks until the video is there: a feed read from inboxes
+// gets it a little later than one read from MySQL. Afterwards the first pages of some readers are compared with
+// MySQL, read the plain way (all the videos of the followed authors, sorted): a feed that is fast but shows the
+// wrong videos would pass every other column of the report.
 
 type followingConfig struct {
 	meter
@@ -40,6 +45,7 @@ type followingConfig struct {
 	limit            int           // videos per page
 	duration, warmup time.Duration // of a measured loop, and of the unmeasured load before it
 	rounds           int
+	publishes        int // videos published for the readers of each group, to see when they show (0: none)
 	checkReaders     int // readers of each group whose first pages are compared with MySQL (0: none)
 	checkPages       int // and how many pages of each
 	seed             uint64
@@ -59,6 +65,7 @@ type followingResult struct {
 	summary                     summary
 	elapsed                     time.Duration
 	apiCPU, redisCPU            float64 // CPU time each used meanwhile, in milliseconds; NaN when unknown
+	fromInbox                   float64 // how many of 100 pages came from an inbox; NaN for an API without any
 }
 
 func (r followingResult) requests() float64 { return float64(r.summary.count) }
@@ -70,8 +77,11 @@ type followingRun struct {
 	settings                        mysqlSettings
 	setup                           time.Duration // adding the readers and their follows, and logging them in
 	users, authors, videos, follows int
+	inboxes                         bool          // the API reads the following feed from inboxes
+	building                        time.Duration // until no reader's page was missing its inbox any more
 	results                         []followingResult
-	checked, wrong                  int // pages compared with MySQL, and how many of them differed
+	delays                          map[int][]time.Duration // from publishing to showing, by the readers' follows
+	checked, wrong                  int                     // pages compared with MySQL, and how many of them differed
 }
 
 func runFollowing(args []string) error {
@@ -90,6 +100,7 @@ func runFollowing(args []string) error {
 	flags.DurationVar(&cfg.duration, "duration", 3*time.Second, "length of a measured loop")
 	flags.DurationVar(&cfg.warmup, "warmup", 500*time.Millisecond, "unmeasured load before every measured loop")
 	flags.IntVar(&cfg.rounds, "rounds", 3, "rounds of every loop")
+	flags.IntVar(&cfg.publishes, "publishes", 40, "videos published for the readers of each group, to measure when they show (0: none)")
 	flags.IntVar(&cfg.checkReaders, "check-readers", 20, "after the rounds, compare the first pages of this many readers of each group with MySQL (0: no check)")
 	flags.IntVar(&cfg.checkPages, "check-pages", 3, "how many pages of each of them")
 	flags.Uint64Var(&cfg.seed, "seed", 1, "random seed: the same seed gives the same follows")
@@ -136,8 +147,8 @@ func (cfg *followingConfig) check(redisAddr, groups, concurrency string) error {
 	if cfg.concurrency, err = parseSteps("-concurrency", concurrency); err != nil {
 		return err
 	}
-	if cfg.readers < 1 || cfg.limit < 1 || cfg.rounds < 1 || cfg.checkReaders < 0 || cfg.checkPages < 1 {
-		return errors.New("-readers, -limit, -rounds and -check-pages must be at least 1, -check-readers at least 0")
+	if cfg.readers < 1 || cfg.limit < 1 || cfg.rounds < 1 || cfg.checkReaders < 0 || cfg.checkPages < 1 || cfg.publishes < 0 {
+		return errors.New("-readers, -limit, -rounds and -check-pages must be at least 1, -check-readers and -publishes at least 0")
 	}
 	if cfg.duration <= 0 || cfg.warmup < 0 {
 		return errors.New("-duration must be positive, -warmup at least 0")
@@ -167,6 +178,13 @@ func (cfg *followingConfig) run(ctx context.Context, client *http.Client, progre
 		return nil, err
 	}
 	fmt.Fprintf(progress, "%d readers ready, logged in, in %s\n", cfg.readers*len(groups), run.setup.Round(time.Millisecond))
+	run.inboxes = cfg.state(ctx, client).pages != nil
+	if run.inboxes {
+		if run.building, err = cfg.buildInboxes(ctx, client, groups); err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(progress, "every inbox built in %s\n", run.building.Round(time.Millisecond))
+	}
 	for round := 1; round <= cfg.rounds; round++ {
 		for _, group := range groups {
 			// Access tokens last 15 minutes: fresh ones for every group in every round.
@@ -180,10 +198,11 @@ func (cfg *followingConfig) run(ctx context.Context, client *http.Client, progre
 				r := followingResult{follows: group.follows, concurrency: workers, round: round}
 				var samples []sample
 				o, err := observe(ctx, &cfg.meter, client, func(ctx context.Context) error {
-					apiBefore, redisBefore := cfg.cpuTimes(ctx, client)
+					before := cfg.state(ctx, client)
 					samples, r.elapsed, _ = claimLoop(ctx, send, math.MaxInt, workers, cfg.duration)
-					apiAfter, redisAfter := cfg.cpuTimes(ctx, client)
-					r.apiCPU, r.redisCPU = apiAfter-apiBefore, redisAfter-redisBefore
+					after := cfg.state(ctx, client)
+					r.apiCPU, r.redisCPU = after.apiCPU-before.apiCPU, after.redisCPU-before.redisCPU
+					r.fromInbox = inboxShare(before.pages, after.pages)
 					return nil
 				})
 				if err != nil {
@@ -195,6 +214,19 @@ func (cfg *followingConfig) run(ctx context.Context, client *http.Client, progre
 				run.results = append(run.results, r)
 			}
 		}
+	}
+	run.delays = make(map[int][]time.Duration)
+	for _, group := range groups {
+		if cfg.publishes == 0 {
+			break
+		}
+		delays, err := cfg.publishForReaders(ctx, client, group, run.inboxes)
+		if err != nil {
+			return nil, err
+		}
+		run.delays[group.follows] = delays
+		fmt.Fprintf(progress, "following %4d: %d new videos showed after %s ms (median), %s ms at most\n",
+			group.follows, len(delays), ms(percentile(delays, 0.5)), ms(percentile(delays, 1)))
 	}
 	for _, group := range groups {
 		checked, wrong, err := cfg.comparePages(ctx, client, group)
@@ -305,24 +337,156 @@ func (cfg *followingConfig) comparePages(ctx context.Context, client *http.Clien
 	return checked, wrong, nil
 }
 
-// cpuTimes reads how much CPU time the API and Redis have used since they started, in milliseconds: from
-// the API's /metrics and from Redis' INFO. The difference around a loop is exact, while docker stats has a
+// buildInboxes lets every reader ask for the first page again and again until the API finds an inbox for each
+// one that should have one, and returns how long that took.
+func (cfg *followingConfig) buildInboxes(ctx context.Context, client *http.Client, groups []readerGroup) (time.Duration, error) {
+	start := time.Now()
+	for time.Since(start) < time.Minute {
+		before := cfg.state(ctx, client).pages
+		for _, group := range groups {
+			tokens, err := signTokens(group.readers, group.sessions, cfg.secret)
+			if err != nil {
+				return 0, err
+			}
+			samples, _, _ := claimLoop(ctx, request(client, http.MethodGet, cfg.pageURL(""), tokens, http.StatusOK), len(tokens), 8, time.Minute)
+			if s := summarize(samples); s.errors > 0 {
+				return 0, fmt.Errorf("while the inboxes are built, %d of %d pages failed: %s", s.errors, s.errors+s.count, formatKinds(s.errorKinds))
+			}
+		}
+		after := cfg.state(ctx, client).pages
+		if after["missing"] == before["missing"] && after["stale"] == before["stale"] {
+			return time.Since(start), nil
+		}
+	}
+	return 0, errors.New("after a minute there are still readers without an inbox")
+}
+
+// publishForReaders publishes videos of authors whom readers of the group follow, 8 at a time, and measures how
+// long each takes to show on the reader's first page. The delays come back sorted.
+func (cfg *followingConfig) publishForReaders(ctx context.Context, client *http.Client, group readerGroup, announce bool) ([]time.Duration, error) {
+	tokens, err := signTokens(group.readers, group.sessions, cfg.secret)
+	if err != nil {
+		return nil, err
+	}
+	delays, failures := make([]time.Duration, cfg.publishes), make([]error, cfg.publishes)
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i := range cfg.publishes {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			// At any moment between two rounds of the worker, which looks for new events once a second.
+			time.Sleep(rand.N(time.Second))
+			reader := rand.IntN(len(group.readers))
+			var author uint64
+			if failures[i] = cfg.data.QueryRowContext(ctx, "SELECT followee_id FROM follows WHERE follower_id = ? LIMIT 1 OFFSET ?",
+				group.readers[reader], rand.IntN(group.follows)).Scan(&author); failures[i] == nil {
+				delays[i], failures[i] = cfg.publishAndWait(ctx, client, author, tokens[reader], announce)
+			}
+		})
+	}
+	wg.Wait()
+	slices.Sort(delays)
+	return delays, errors.Join(failures...)
+}
+
+// publishAndWait stores a video of author the way the API does, with the event for the worker if the API has one
+// (announce), and asks for the first page of the token's user until the video is there.
+func (cfg *followingConfig) publishAndWait(ctx context.Context, client *http.Client, author uint64, token string, announce bool) (time.Duration, error) {
+	tx, err := cfg.data.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "INSERT INTO videos (author_id, title, play_url, cover_url) VALUES (?, 'just published', '/media/videos/new.mp4', '/cover.svg')", author)
+	if err != nil {
+		return 0, err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if announce {
+		payload, err := json.Marshal(outbox.VideoPublished{VideoID: uint64(id), AuthorID: author})
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO outbox_events (event_type, payload) VALUES (?, ?)", outbox.TypeVideoPublished, string(payload)); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	published := time.Now()
+	for time.Since(published) < 30*time.Second {
+		page, err := readFeedPage(ctx, client, cfg.pageURL(""), token)
+		if err != nil {
+			return 0, err
+		}
+		for _, video := range page.Videos {
+			if video.ID == uint64(id) {
+				return time.Since(published), nil
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return 0, fmt.Errorf("30 seconds after it was published, video %d does not show", id)
+}
+
+// serverState is what the API and Redis have counted since they started: the CPU time each has used, in
+// milliseconds, and the pages of the following feed by where they came from (nil: the API has no inboxes).
+type serverState struct {
+	apiCPU, redisCPU float64
+	pages            map[string]float64
+}
+
+// state reads the API's /metrics and Redis' INFO. The difference around a loop is exact, while docker stats has a
 // reading only every 2 seconds. NaN stands for a number that cannot be read.
-func (cfg *followingConfig) cpuTimes(ctx context.Context, client *http.Client) (api, redisServer float64) {
-	api, redisServer = math.NaN(), math.NaN()
+func (cfg *followingConfig) state(ctx context.Context, client *http.Client) serverState {
+	state := serverState{apiCPU: math.NaN(), redisCPU: math.NaN()}
 	if cfg.metrics != "" {
 		if samples, err := scrape(ctx, client, cfg.metrics); err == nil {
 			if seconds, ok := metricSum(samples, "process_cpu_seconds_total"); ok {
-				api = seconds * 1000
+				state.apiCPU = seconds * 1000
+			}
+			for _, sample := range samples {
+				if sample.name != "gostream_feed_following_pages_total" {
+					continue
+				}
+				if state.pages == nil {
+					state.pages = make(map[string]float64)
+				}
+				state.pages[sample.labels["source"]] = sample.value
 			}
 		}
 	}
 	if info, err := cfg.redis.Info(ctx, "cpu").Result(); err == nil {
 		if seconds, ok := redisCPUTime(info); ok {
-			redisServer = seconds * 1000
+			state.redisCPU = seconds * 1000
 		}
 	}
-	return api, redisServer
+	return state
+}
+
+// inboxShare is how many of 100 pages between two readings came from an inbox; NaN when it is not known.
+func inboxShare(before, after map[string]float64) float64 {
+	pages := 0.0
+	for _, n := range subtract(after, before) {
+		pages += n
+	}
+	if before == nil || pages == 0 {
+		return math.NaN()
+	}
+	return 100 * (after["inbox"] - before["inbox"]) / pages
+}
+
+// percentOf prints a number out of 100 as a percentage; NaN is "—".
+func percentOf(v float64) string {
+	if math.IsNaN(v) {
+		return "—"
+	}
+	return formatNumber(v, 0) + "%"
 }
 
 // redisCPUTime adds up the seconds Redis itself used, in the kernel and outside it, from its INFO text.
@@ -357,12 +521,15 @@ func writeFollowingReport(w io.Writer, cfg *followingConfig, run *followingRun) 
 	p("- MySQL %s：缓冲池 %d MiB，隔离级别 %s，时区 %s；performance_schema 打开了语句的 CPU 统计", s.version, s.bufferPool>>20, s.isolation, s.timeZone)
 	p("- 压测程序：%s，看到 %d 个 CPU，和被测的服务在同一台机器上，会抢 CPU", run.goVersion, run.cpus)
 	p("- 延迟的单位都是毫秒；失败的请求只计数，不算进延迟。表里是各轮的中位数，括号里是最低和最高的一轮")
+	if run.inboxes {
+		p("- 收件箱：开始测之前，让每个读者反复打开关注流，直到该有收件箱的都有了，用了 %s", run.building.Round(time.Millisecond))
+	}
 	p("- 每页的 CPU：MySQL 是 performance_schema 记的这一轮里 API 发的语句一共用掉的 CPU，API 和 Redis 是进程自己记的累计 CPU 在这一轮前后的差，都除以请求数")
 	p("")
 	p("## 关注流的第一页")
 	p("")
-	p("| 关注的作者 | 同时的请求 | 每秒完成 | p50 | p99 | 失败 | 每页读的行和索引项 | 每页 MySQL 的 CPU | 每页 API 的 CPU | 每页 Redis 的 CPU |")
-	p("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+	p("| 关注的作者 | 同时的请求 | 每秒完成 | p50 | p99 | 失败 | 来自收件箱的 | 每页读的行和索引项 | 每页 MySQL 的 CPU | 每页 API 的 CPU | 每页 Redis 的 CPU |")
+	p("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
 	for _, follows := range cfg.groups {
 		for _, workers := range cfg.concurrency {
 			var rs []followingResult
@@ -380,6 +547,7 @@ func writeFollowingReport(w io.Writer, cfg *followingConfig, run *followingRun) 
 				show(func(r followingResult) float64 { return msOf(r.summary.p50) }, formatMS),
 				show(func(r followingResult) float64 { return msOf(r.summary.p99) }, formatMS),
 				show(func(r followingResult) float64 { return float64(r.summary.errors) }, decimals(0)),
+				show(func(r followingResult) float64 { return r.fromInbox }, percentOf),
 				show(func(r followingResult) float64 { return statusPer(r.observation, rowsRead, r.requests()) }, decimals(0)),
 				show(func(r followingResult) float64 { return per(digestSum(r.observation, digestCPU), r.requests()) }, formatMS),
 				show(func(r followingResult) float64 { return per(r.apiCPU, r.requests()) }, formatMS),
@@ -396,6 +564,20 @@ func writeFollowingReport(w io.Writer, cfg *followingConfig, run *followingRun) 
 	}
 	if len(kinds) > 0 {
 		p("失败的请求：%s", formatKinds(kinds))
+		p("")
+	}
+	if len(run.delays) > 0 {
+		p("## 新视频多久能看到")
+		p("")
+		p("每组发布 %d 个视频（和 API 一样，视频和事件在一个事务里写进 MySQL），作者都是某个读者关注的；从提交成功起，这个读者每 2 毫秒打开一次第一页，直到看见它。", cfg.publishes)
+		p("")
+		p("| 关注的作者 | 中位数 | p90 | 最慢 |")
+		p("| --- | --- | --- | --- |")
+		for _, follows := range cfg.groups {
+			if delays := run.delays[follows]; len(delays) > 0 {
+				p("| %d | %s | %s | %s |", follows, ms(percentile(delays, 0.5)), ms(percentile(delays, 0.9)), ms(percentile(delays, 1)))
+			}
+		}
 		p("")
 	}
 	p("## 内容对不对")

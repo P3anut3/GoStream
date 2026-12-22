@@ -151,7 +151,7 @@ func TestFormatPointsTakesOnePerStep(t *testing.T) {
 }
 
 func TestQueues(t *testing.T) {
-	names := []string{mq.LikesQueue, mq.NotificationsQueue, mq.LikeCountsQueue, mq.DeadLetterQueue}
+	names := []string{mq.LikesQueue, mq.NotificationsQueue, mq.LikeCountsQueue, mq.FeedInboxQueue, mq.DeadLetterQueue}
 	if !slices.Equal(workerQueues, names) {
 		t.Fatalf("the drills watch %v, the worker uses %v", workerQueues, names)
 	}
@@ -178,7 +178,7 @@ func TestQueues(t *testing.T) {
 		}
 	}
 	if got := formatQueues(map[string]queueDepth{"gostream.notifications": {ready: 2, unacked: 3}}, nil); got !=
-		"gostream.likes 不存在；gostream.notifications 待消费 2、未确认 3；gostream.like-counts 不存在；gostream.notifications.dead 不存在" {
+		"gostream.likes 不存在；gostream.notifications 待消费 2、未确认 3；gostream.like-counts 不存在；gostream.feed-inbox 不存在；gostream.notifications.dead 不存在" {
 		t.Errorf("formatQueues = %q", got)
 	}
 	if got := formatQueues(nil, errors.New("rabbitmqctl failed")); !strings.Contains(got, "rabbitmqctl failed") {

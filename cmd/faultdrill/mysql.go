@@ -12,8 +12,8 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-// store is the drills' own connection to MySQL, as root: it writes the videos, counts events and
-// notifications, locks tables and reads the process list.
+// store is the drills' own connection to MySQL, as root: it writes the videos and whom the reader follows, counts
+// events and notifications, locks tables and reads the process list.
 type store struct {
 	db *sql.DB
 }
@@ -61,7 +61,19 @@ func (s *store) seedVideos(ctx context.Context, author uint64, n int) ([]uint64,
 	if _, err := s.db.ExecContext(ctx, query.String(), args...); err != nil {
 		return nil, fmt.Errorf("write the videos: %w", err)
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id FROM videos WHERE author_id = ? ORDER BY id", author)
+	ids, err := s.ids(ctx, "SELECT id FROM videos WHERE author_id = ? ORDER BY id", author)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) != n {
+		return nil, fmt.Errorf("wrote %d videos, found %d", n, len(ids))
+	}
+	return ids, nil
+}
+
+// ids runs a query for IDs.
+func (s *store) ids(ctx context.Context, query string, args ...any) ([]uint64, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -74,13 +86,42 @@ func (s *store) seedVideos(ctx context.Context, author uint64, n int) ([]uint64,
 		}
 		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	return ids, rows.Err()
+}
+
+// seedFollowing has reader follow author and authors-1 others, each with two videos that are older than the author's.
+func (s *store) seedFollowing(ctx context.Context, reader, author uint64, authors int) error {
+	names := make([]any, authors-1)
+	for i := range names {
+		names[i] = fmt.Sprintf("drill_other%d", i+1)
 	}
-	if len(ids) != n {
-		return nil, fmt.Errorf("wrote %d videos, found %d", n, len(ids))
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO users (username, password_hash) VALUES (?, '!')"+strings.Repeat(", (?, '!')", len(names)-1), names...); err != nil {
+		return fmt.Errorf("write the other authors: %w", err)
 	}
-	return ids, nil
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO videos (author_id, title, play_url, cover_url, created_at)
+		SELECT u.id, '更早的视频', '/media/videos/older.mp4', '/cover.svg', NOW() - INTERVAL days.n DAY
+		FROM users AS u JOIN (SELECT 1 AS n UNION ALL SELECT 2) AS days WHERE u.username LIKE 'drill\_other%'`); err != nil {
+		return fmt.Errorf("write the other authors' videos: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO follows (follower_id, followee_id)
+		SELECT ?, id FROM users WHERE id = ? OR username LIKE 'drill\_other%'`, reader, author); err != nil {
+		return fmt.Errorf("write whom the reader follows: %w", err)
+	}
+	return nil
+}
+
+// newestFollowed returns the newest n videos of the authors whom reader follows, found the plain way.
+func (s *store) newestFollowed(ctx context.Context, reader uint64, n int) ([]uint64, error) {
+	return s.ids(ctx, `SELECT v.id FROM videos AS v JOIN follows AS f ON f.followee_id = v.author_id
+		WHERE f.follower_id = ? ORDER BY v.created_at DESC, v.id DESC LIMIT ?`, reader, n)
+}
+
+// addUpload notes a video file that user has uploaded, as the upload endpoint does.
+func (s *store) addUpload(ctx context.Context, user uint64, file string) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, "INSERT INTO uploads (user_id, saved_name, file_type, status) VALUES (?, ?, 'video', 'pending')", user, file)
+	return err
 }
 
 // eventCounts is how far the likes have travelled: into video_likes, and with their events from the outbox

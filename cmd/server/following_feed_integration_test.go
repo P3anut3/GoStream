@@ -57,7 +57,7 @@ func TestFollowingFeedHTTPMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	// users, videos and video_likes mirror scripts/schema.sql; follows comes from the real migration.
+	// users, videos and video_likes mirror scripts/schema.sql; the other tables come from the real migrations.
 	for _, ddl := range []string{
 		`CREATE TABLE users (
 			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -93,22 +93,18 @@ func TestFollowingFeedHTTPMySQLIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	migration, err := os.ReadFile("../../scripts/migrations/006_follows.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.ExecContext(ctx, string(migration)); err != nil {
-		t.Fatalf("006 migration failed: %v", err)
-	}
-	if migration, err = os.ReadFile("../../scripts/migrations/010_video_stats.sql"); err != nil {
-		t.Fatal(err)
-	}
-	for _, statement := range strings.Split(string(migration), ";") {
-		if strings.TrimSpace(statement) == "" {
-			continue
+	for _, file := range []string{"006_follows.sql", "007_outbox_events.sql", "010_video_stats.sql"} {
+		migration, err := os.ReadFile("../../scripts/migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := pool.ExecContext(ctx, statement); err != nil {
-			t.Fatalf("010 migration failed: %v", err)
+		for _, statement := range strings.Split(string(migration), ";") {
+			if strings.TrimSpace(statement) == "" {
+				continue
+			}
+			if _, err := pool.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("%s failed: %v", file, err)
+			}
 		}
 	}
 

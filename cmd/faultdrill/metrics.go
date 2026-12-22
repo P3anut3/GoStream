@@ -122,6 +122,7 @@ const (
 	metricBreakerTransitions = "gostream_redis_breaker_transitions_total"
 	metricLikesAccepted      = "gostream_likes_accepted_total"
 	metricLikeQueue          = "gostream_like_queue_connected"
+	metricFollowingPages     = "gostream_feed_following_pages_total"
 )
 
 // likePaths says how many likes the API accepted between two snapshots, by the way they took.

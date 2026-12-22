@@ -5,6 +5,10 @@ const (
 	TypeLikeCreated    = "like.created"
 	TypeLikeChanged    = "like.changed"
 	TypeCommentCreated = "comment.created"
+	TypeVideoPublished = "video.published"
+	TypeFollowCreated  = "follow.created"
+	// TypeHeartbeat 不是业务事件，也不进发件箱：它由投递员自己发，见 Heartbeat。
+	TypeHeartbeat = "relay.heartbeat"
 )
 
 // LikeCreated: ActorID 给 AuthorID 的视频点赞了
@@ -27,4 +31,22 @@ type CommentCreated struct {
 	AuthorID  uint64 `json:"author_id"`
 	VideoID   uint64 `json:"video_id"`
 	CommentID uint64 `json:"comment_id"`
+}
+
+// VideoPublished: AuthorID 发布了 VideoID。worker 把它推进粉丝的关注流收件箱。
+type VideoPublished struct {
+	VideoID  uint64 `json:"video_id"`
+	AuthorID uint64 `json:"author_id"`
+}
+
+// FollowCreated: FollowerID 关注了 FolloweeID。FollowerID 的收件箱里没有对方以前的视频，要删掉重建。
+type FollowCreated struct {
+	FollowerID uint64 `json:"follower_id"`
+	FolloweeID uint64 `json:"followee_id"`
+}
+
+// Heartbeat 是投递员的心跳：Until 以前提交的事件都已经发出去了，而且排在它的前面。
+// 消费者按顺序处理，处理到它的时候，就知道自己跟到了哪个时刻。
+type Heartbeat struct {
+	Until int64 `json:"until"` // 毫秒
 }

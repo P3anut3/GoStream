@@ -75,13 +75,14 @@ func (r drillResult) failed() bool {
 // drillRun is a drill in progress with background requests and, optionally, the author's notification
 // stream.
 type drillRun struct {
-	r      *drillResult
-	p      *prober
-	load   context.Context // ends with the background requests
-	stop   context.CancelFunc
-	stream *stream
-	s0     snapshot // the metrics before the background requests
-	done   bool
+	r         *drillResult
+	p         *prober
+	load      context.Context // ends with the background requests
+	stop      context.CancelFunc
+	stream    *stream
+	following *followingWatch // nil unless the drill watches the following feed
+	s0        snapshot        // the metrics before the background requests
+	done      bool
 }
 
 // begin starts the background requests of a drill and, when withStream, opens the author's
@@ -134,6 +135,9 @@ func (u *drillRun) abort(err error) drillResult {
 }
 
 func (u *drillRun) close() {
+	if u.following != nil {
+		u.following.close()
+	}
 	if u.stream != nil {
 		u.stream.close()
 	}
@@ -175,6 +179,11 @@ const (
 		"开头一段时间里每 250 毫秒发一个游客首页请求，客户端 300 毫秒就放弃（像用户等不及关掉页面）；另发一个愿意等 30 秒的请求，再看就绪检查。这一项不跑背景请求。" +
 		"预期：放弃的请求记成 499、WARN，不算服务器出错；API 的 MySQL 会话设了 lock_wait_timeout=5，每个查询最多等 5 秒就放弃（错误 1205），" +
 		"所以 MySQL 里等锁的连接封顶在 20 个左右、解锁之前就清零，愿意等的请求在约 5 秒时收到 500，不再跟着锁一起等。"
+	// What the drills on Redis, RabbitMQ and the worker add to their introduction.
+	followingIntro      = "作者同时每 2 秒发布一个视频，一个关注了 120 个作者的读者每秒打开 5 次关注流；读者的关注流平时从 Redis 里的收件箱读。"
+	followingRedisIntro = followingIntro + "预期：Redis 一出错就改查 MySQL，新视频马上能看到；Redis 回来、worker 补完推送以后，又从收件箱读，一个视频也不少。"
+	followingPushIntro  = followingIntro + "预期：视频推不进收件箱，worker 的心跳也跟着断了，收件箱最多再信 10 秒，之后改查 MySQL，所以新视频最多晚 10 秒左右出现；" +
+		"恢复以后 worker 先补完推送，读者再从收件箱读，一个视频也不少。"
 	sseIntro = "4 个用户各开 5 条推送连接（每人最多 5 条），再给作者开第 6 条，然后全部断开。" +
 		"预期：第 6 条返回 429；断开以后，“正在处理的请求数”和 goroutine 数回到打开之前，作者还能再开 5 条（hub 里的登记都删掉了）。不跑背景请求。"
 )
@@ -186,10 +195,10 @@ func (e *drillEnv) redisPause(ctx context.Context) drillResult { return e.redisD
 func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 	down := e.d.redisDown
 	inject, undo := "stop", "start"
-	r := drillResult{name: "redis-stop", title: "Redis 停止 " + formatSeconds(down), intro: redisStopIntro}
+	r := drillResult{name: "redis-stop", title: "Redis 停止 " + formatSeconds(down), intro: redisStopIntro + followingRedisIntro}
 	if pause {
 		inject, undo = "pause", "unpause"
-		r.name, r.title, r.intro = "redis-pause", "Redis 卡住 "+formatSeconds(down)+"（暂停进程）", redisPauseIntro
+		r.name, r.title, r.intro = "redis-pause", "Redis 卡住 "+formatSeconds(down)+"（暂停进程）", redisPauseIntro+followingRedisIntro
 	}
 	u, err := e.begin(ctx, &r, true)
 	if err != nil {
@@ -197,7 +206,8 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 		return r
 	}
 	defer u.close()
-	r.event(r.start, "开始背景请求，作者开着一条推送连接")
+	w := u.watchFollowing(e, publishInterval)
+	r.event(r.start, "开始背景请求，作者开着一条推送连接，每 2 秒发布一个视频")
 	if err := sleep(ctx, e.d.before); err != nil {
 		return u.abort(err)
 	}
@@ -271,6 +281,7 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 	if err := sleepUntil(ctx, back.Add(e.d.after)); err != nil {
 		return u.abort(err)
 	}
+	w.settle(ctx, e)
 	u.finish()
 	s3 := e.metrics.scrape(ctx)
 	r.event(r.end, "停止背景请求")
@@ -279,6 +290,7 @@ func (e *drillEnv) redisDrill(ctx context.Context, pause bool) drillResult {
 		r.expectAll(kind, r.origin, back, "200", kind+"在故障中和恢复中都是 200")
 	}
 	r.expectAll(kindLike, r.origin, back, "204", "点赞在故障中都成功（204）")
+	e.expectFollowing(ctx, &r, w, restart, back)
 	r.expect(loginDown == "503", "故障中登录明确返回 503（登录会话存不进 Redis）", loginDown)
 	r.expect(uploadDown == "503", "故障中开始分片上传明确返回 503（上传会话存在 Redis 里）", uploadDown)
 	r.expect(loginUp == "200", "恢复后登录成功", loginUp)
@@ -423,7 +435,7 @@ const drainTimeout = 2 * time.Minute
 // rabbitStop stops RabbitMQ while the fans keep liking.
 func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	down := e.d.rabbitDown
-	r := drillResult{name: "rabbitmq-stop", title: "RabbitMQ 停止 " + formatSeconds(down), intro: rabbitIntro}
+	r := drillResult{name: "rabbitmq-stop", title: "RabbitMQ 停止 " + formatSeconds(down), intro: rabbitIntro + followingPushIntro}
 	before, err := e.store.counts(ctx, e.author.id)
 	if err != nil {
 		r.err = err
@@ -436,7 +448,8 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	}
 	defer u.close()
 	stopLikes := u.startLikes(e, time.Second)
-	r.event(r.start, "开始背景请求，粉丝每秒点赞一次，作者开着一条推送连接")
+	w := u.watchFollowing(e, publishInterval)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞一次，作者开着一条推送连接，每 2 秒发布一个视频")
 	if err := sleep(ctx, e.d.before); err != nil {
 		return u.abort(err)
 	}
@@ -517,6 +530,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	if err := sleep(ctx, 3*time.Second); err != nil {
 		return u.abort(err)
 	}
+	w.settle(ctx, e)
 	u.finish()
 	r.event(r.end, "停止背景请求")
 	after, countErr := e.store.counts(ctx, e.author.id)
@@ -526,6 +540,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（不经过 RabbitMQ）")
 	}
 	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）")
+	e.expectFollowing(ctx, &r, w, restart, back)
 	_, direct := likePaths(s1, s2)
 	r.expect(direct > 0, "故障中点赞改为直接写 MySQL", likePathsState(s1, s2))
 	queuedAgain, _ := likePaths(s3, s4)
@@ -538,7 +553,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 	r.expect(countErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, countErr))
 	r.expect(countErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, countErr))
-	r.expect(queueErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queueErr))
+	r.expect(queueErr == nil && queuesEmpty(queues), "点赞、通知、计数、收件箱和死信队列都是空的", formatQueues(queues, queueErr))
 	first := u.stream.firstEventAfter(restart)
 	r.expect(!first.IsZero(), "恢复以后作者的推送连接收到提示", eventDelay(first, restart)+"（从开始启动算）")
 
@@ -561,7 +576,7 @@ func (e *drillEnv) rabbitStop(ctx context.Context) drillResult {
 // API cannot know whether RabbitMQ has them.
 func (e *drillEnv) rabbitPause(ctx context.Context) drillResult {
 	down := e.d.rabbitHang
-	r := drillResult{name: "rabbitmq-pause", title: "RabbitMQ 卡住 " + formatSeconds(down) + "（暂停进程）", intro: rabbitPauseIntro}
+	r := drillResult{name: "rabbitmq-pause", title: "RabbitMQ 卡住 " + formatSeconds(down) + "（暂停进程）", intro: rabbitPauseIntro + followingPushIntro}
 	u, err := e.begin(ctx, &r, false)
 	if err != nil {
 		r.err = err
@@ -570,7 +585,8 @@ func (e *drillEnv) rabbitPause(ctx context.Context) drillResult {
 	defer u.close()
 	const perSecond = 3
 	stopLikes := u.startLikes(e, time.Second/perSecond)
-	r.event(r.start, "开始背景请求，粉丝每秒点赞 %d 次", perSecond)
+	w := u.watchFollowing(e, publishInterval)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞 %d 次，作者每 2 秒发布一个视频", perSecond)
 	if err := sleep(ctx, e.d.before); err != nil {
 		return u.abort(err)
 	}
@@ -621,6 +637,7 @@ func (e *drillEnv) rabbitPause(ctx context.Context) drillResult {
 	if err := sleep(ctx, 3*time.Second); err != nil {
 		return u.abort(err)
 	}
+	w.settle(ctx, e)
 	u.finish()
 	r.event(r.end, "停止背景请求")
 	queues, queueErr := e.settledQueues(ctx) // first the queues: a second copy of a like may still be in one
@@ -630,6 +647,7 @@ func (e *drillEnv) rabbitPause(ctx context.Context) drillResult {
 		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200（不经过 RabbitMQ）")
 	}
 	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）")
+	e.expectFollowing(ctx, &r, w, thaw, thaw)
 	likes := between(r.samples, kindLike, r.origin, thaw)
 	slow := 0
 	for _, s := range likes {
@@ -652,7 +670,7 @@ func (e *drillEnv) rabbitPause(ctx context.Context) drillResult {
 	r.expect(countErr == nil && after.missing == 0 && after.notifications == after.likes && int64(after.likes) == e.liked.Load(),
 		"每个收下的赞正好一个事件、一条通知（写了两遍的也不多）", countsState(after, countErr))
 	r.expect(countErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, countErr))
-	r.expect(queueErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queueErr))
+	r.expect(queueErr == nil && queuesEmpty(queues), "点赞、通知、计数、收件箱和死信队列都是空的", formatQueues(queues, queueErr))
 	e.addLogs(ctx, &r, true)
 	return r
 }
@@ -730,8 +748,8 @@ func miscountedState(c eventCounts, err error) string {
 	return fmt.Sprintf("对不上的视频 %d 个", c.miscounted)
 }
 
-// workerQueues are the queues of the worker's three consumers and their dead letter queue (internal/mq/topology.go).
-var workerQueues = []string{"gostream.likes", "gostream.notifications", "gostream.like-counts", "gostream.notifications.dead"}
+// workerQueues are the queues of the worker's four consumers and their dead letter queue (internal/mq/topology.go).
+var workerQueues = []string{"gostream.likes", "gostream.notifications", "gostream.like-counts", "gostream.feed-inbox", "gostream.notifications.dead"}
 
 // queueRefresh is a little longer than RabbitMQ takes to refresh what rabbitmqctl says about a quorum queue
 // (5 seconds): until then it can still show messages that have long been acknowledged, or not yet show new ones.
@@ -798,7 +816,7 @@ func formatPoints(points []point, origin time.Time, step time.Duration) string {
 // workerKill kills the worker while the fans keep liking, and starts it again.
 func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	down := e.d.workerDown
-	r := drillResult{name: "worker-kill", title: "worker 被 SIGKILL 杀掉，" + formatSeconds(down) + "后启动", intro: workerIntro}
+	r := drillResult{name: "worker-kill", title: "worker 被 SIGKILL 杀掉，" + formatSeconds(down) + "后启动", intro: workerIntro + followingPushIntro}
 	u, err := e.begin(ctx, &r, false)
 	if err != nil {
 		r.err = err
@@ -806,7 +824,8 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	}
 	defer u.close()
 	stopLikes := u.startLikes(e, time.Second/3)
-	r.event(r.start, "开始背景请求，粉丝每秒点赞 3 次")
+	w := u.watchFollowing(e, publishInterval)
+	r.event(r.start, "开始背景请求，粉丝每秒点赞 3 次，作者每 2 秒发布一个视频")
 	if err := sleep(ctx, e.d.before); err != nil {
 		return u.abort(err)
 	}
@@ -869,6 +888,7 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	if err := sleep(ctx, 2*time.Second); err != nil {
 		return u.abort(err)
 	}
+	w.settle(ctx, e)
 	u.finish()
 	r.event(r.end, "停止背景请求")
 	after, afterErr := e.store.counts(ctx, e.author.id)
@@ -878,6 +898,7 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 		r.expectAll(kind, r.start, r.end, "200", kind+"一直是 200")
 	}
 	r.expectAll(kindLike, r.start, r.end, "204", "点赞一直成功（204）：存进 RabbitMQ 就行，不用等 worker")
+	e.expectFollowing(ctx, &r, w, started, started)
 	r.expect(stateErr == nil && state.State == "exited", "SIGKILL 以后 worker 容器停了（说明故障确实生效）", workerState(state, stateErr))
 	r.expect(killedErr == nil && waitingErr == nil && killed.stored == waiting.stored && accepted > int64(waiting.stored),
 		"worker 停着的时候，收下的赞在 RabbitMQ 里等着，没有写进 MySQL",
@@ -887,7 +908,7 @@ func (e *drillEnv) workerKill(ctx context.Context) drillResult {
 	r.expect(afterErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, afterErr))
 	r.expect(afterErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, afterErr))
-	r.expect(queuesErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queuesErr))
+	r.expect(queuesErr == nil && queuesEmpty(queues), "点赞、通知、计数、收件箱和死信队列都是空的", formatQueues(queues, queuesErr))
 
 	if storedErr == nil {
 		r.note("从开始启动算，%s后收下的赞全部写进 MySQL（包括容器启动、连上 MySQL 和 RabbitMQ 的时间）。", formatSeconds(storedAt.Sub(started)))
@@ -982,7 +1003,7 @@ func (e *drillEnv) mysqlPause(ctx context.Context) drillResult {
 	r.expect(afterErr == nil && after.missing == 0 && after.notifications == after.likes,
 		"作者的每个点赞事件正好一条通知（不丢、不重）", countsState(after, afterErr))
 	r.expect(afterErr == nil && after.miscounted == 0, "每个视频的点赞数都和点赞记录一致", miscountedState(after, afterErr))
-	r.expect(queuesErr == nil && queuesEmpty(queues), "点赞、通知、计数和死信队列都是空的", formatQueues(queues, queuesErr))
+	r.expect(queuesErr == nil && queuesEmpty(queues), "点赞、通知、计数、收件箱和死信队列都是空的", formatQueues(queues, queuesErr))
 	const settle = 5 * time.Second
 	for _, kind := range background {
 		r.expectAll(kind, thaw.Add(settle), r.end, "200", kind+"在解冻 "+formatSeconds(settle)+"以后都是 200")

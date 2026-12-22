@@ -23,15 +23,18 @@ const (
 	claimSQL   = "SELECT id, event_type, payload, created_at FROM outbox_events WHERE published_at IS NULL ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED"
 	markPrefix = "UPDATE outbox_events SET published_at = NOW() WHERE id IN ("
 	cleanupSQL = "DELETE FROM outbox_events WHERE published_at < NOW() - INTERVAL ? SECOND LIMIT 1000"
+	oldestSQL  = "SELECT created_at FROM outbox_events WHERE published_at IS NULL ORDER BY id LIMIT 1"
 )
 
 // relayTestDB stands in for the outbox table behind database/sql: SELECT returns pending events
 // up to its LIMIT, UPDATE marks the listed IDs as published, DELETE reports the next value of
 // deleted. It records every statement, whether it ran inside a transaction, the isolation level
-// of each transaction and how each one ended.
+// of each transaction and how each one ended. held, when set, answers for an older event that another relay
+// holds: a claim skips it, the query for the oldest unsent event finds it (a zero time: it is gone).
 type relayTestDB struct {
 	mu                           sync.Mutex
 	pending                      []Event
+	held                         func() (time.Time, error)
 	claimErr, markErr, deleteErr error
 	deleted                      []int64
 
@@ -109,6 +112,23 @@ func (c *relayTestConn) QueryContext(_ context.Context, query string, args []dri
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.record(query, c.inTx)
+	if d.statements[len(d.statements)-1].sql == oldestSQL {
+		rows := &relayTestRows{columns: []string{"created_at"}}
+		if d.held != nil {
+			written, err := d.held()
+			if err != nil {
+				return nil, err
+			}
+			if !written.IsZero() {
+				rows.values = [][]driver.Value{{written}}
+				return rows, nil
+			}
+		}
+		if len(d.pending) > 0 {
+			rows.values = [][]driver.Value{{d.pending[0].CreatedAt}}
+		}
+		return rows, nil
+	}
 	if d.claimErr != nil {
 		return nil, d.claimErr
 	}
@@ -173,9 +193,15 @@ func (tx relayTestTx) Rollback() error {
 	return nil
 }
 
-type relayTestRows struct{ values [][]driver.Value }
+type relayTestRows struct {
+	columns []string // nil means the columns of a claim
+	values  [][]driver.Value
+}
 
-func (*relayTestRows) Columns() []string {
+func (r *relayTestRows) Columns() []string {
+	if r.columns != nil {
+		return r.columns
+	}
 	return []string{"id", "event_type", "payload", "created_at"}
 }
 func (*relayTestRows) Close() error { return nil }
@@ -225,7 +251,7 @@ func newTestRelay(db *relayTestDB, publisher Publisher) (*Relay, *sql.DB) {
 
 func TestNewRelayDefaults(t *testing.T) {
 	r := NewRelay(nil, nil)
-	if r.BatchSize != 500 || r.PollInterval != time.Second || r.MaxBackoff != 30*time.Second || r.Retention != 7*24*time.Hour {
+	if r.BatchSize != 500 || r.PollInterval != time.Second || r.MaxBackoff != 30*time.Second || r.Retention != 7*24*time.Hour || r.Heartbeat != 0 {
 		t.Fatalf("unexpected defaults %+v", r)
 	}
 }

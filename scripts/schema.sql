@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS follows ( -- 关注表
     CONSTRAINT chk_follows_not_self CHECK (follower_id <> followee_id)
 );
 
+CREATE TABLE IF NOT EXISTS big_authors ( -- 粉丝太多的作者：发布时不推，粉丝读关注流的时候自己来取；由 worker 写入，只加不删
+    author_id BIGINT UNSIGNED NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (author_id),
+    CONSTRAINT fk_big_authors_author FOREIGN KEY (author_id) REFERENCES users(id)
+);
+
 CREATE TABLE IF NOT EXISTS outbox_events ( -- 发件箱：事件和业务数据同一个事务写入，published_at 为 NULL 表示待发送
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     event_type VARCHAR(64) NOT NULL,

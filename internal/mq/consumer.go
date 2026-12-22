@@ -88,6 +88,11 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 		return false, fmt.Errorf("订阅队列 %s 失败: %w", c.queue(), err)
 	}
 	for {
+		// 停止信号来的时候，手里那条可能没处理完，不能接着处理后面的，否则顺序就乱了。只靠下面的 select 不够：
+		// 停止信号和下一条消息都到了的话，它是随便挑一个的。
+		if ctx.Err() != nil {
+			return true, nil
+		}
 		select {
 		case <-ctx.Done():
 			return true, nil

@@ -47,7 +47,8 @@ flowchart LR
 | 页面 | frontend/src、frontend/tests、web/dist 构建产物 | Vue/TS/Pinia/Router/Vite 迁移完成，Chromium 夹具与真实双账号测试通过 | 未做全面浏览器兼容性验收 |
 | 关注关系 | internal/follow、scripts/migrations/006_follows.sql | 关注/取消/状态 API 已完成，含单元、HTTP、真实 MySQL 集成与端到端测试；详情页关注按钮与关注流（GET /feed/following、关注标签页）已通过夹具与真实浏览器验收 | 粉丝列表/计数可后续扩展 |
 | 视频详情缓存 | internal/video/video_{repository,cache,local_cache,service}.go、cmd/server/main.go | Redis Cache-Aside、删除后失效（2026-12-19 起删除时写“不存在”标记当墓碑、回写用 SET NX；原来直接删缓存）、Redis 故障降级；go-cache 5 秒本地缓存、singleflight 合并回源、30 秒“不存在”标记、发布后清标记均已完成，miniredis、MySQL 端到端与真实 Redis 验证通过 | — |
-| 最新流时间线 | internal/feed/timeline.go、service.go、internal/video/handler.go、cmd/server/main.go | Redis 时间线缓存最新 500 条（ZSET 存补零 ID 与毫秒发布时间、HASH 存公开字段、底部哨兵 end/more），发布/删除时用 Lua 脚本增量更新（2026-12-16 起；原来整条失效），1 分钟过期后读时 singleflight 重建，重建期间的发布和删除写回时合并，超出窗口或故障回源 MySQL；miniredis、与无缓存路径逐页对比的 MySQL 端到端、真实 Redis 与隔离 Compose 浏览器验收通过 | 关注流 |
+| 最新流时间线 | internal/feed/timeline.go、service.go、internal/video/handler.go、cmd/server/main.go | Redis 时间线缓存最新 500 条（ZSET 存补零 ID 与毫秒发布时间、HASH 存公开字段、底部哨兵 end/more），发布/删除时用 Lua 脚本增量更新（2026-12-16 起；原来整条失效），1 分钟过期后读时 singleflight 重建，重建期间的发布和删除写回时合并，超出窗口或故障回源 MySQL；miniredis、与无缓存路径逐页对比的 MySQL 端到端、真实 Redis 与隔离 Compose 浏览器验收通过 | — |
+| 关注流收件箱 | internal/feed 的 inbox.go、inboxes.go、fanout.go、inbox_repository.go，cmd/worker/feed_inbox.go，迁移 012、013 | 每个关注的作者只取最新几个的查询；关注超过 100 人的读者在 Redis 里有收件箱，worker 推送；粉丝超过 1 万的作者读的时候取；心跳判断推送有没有落后（M7 第四步） | — |
 | 限流 | internal/ratelimit/limiter.go、middleware.go、cmd/server/main.go | 固定窗口计数（MULTI 里 INCR + EXPIRE NX + PTTL）；登录、注册按 IP，写操作按用户共用额度；超限 429 + Retry-After；Redis 故障降级为单机计数；miniredis、单机并发计数、路由限额与 Redis 停机测试、真实 Redis 与隔离 Compose 浏览器验收通过 | 滑动窗口或令牌桶、按账号限流、熔断 |
 | 事件发件箱与投递员 | internal/outbox、internal/mq、cmd/worker、scripts/migrations/007_outbox_events.sql | 点赞、评论事件与业务数据同一事务写入 outbox_events，只存 ID；独立 worker 用 FOR UPDATE SKIP LOCKED 领取，RabbitMQ 确认后才标记，失败退避重试，已发送 7 天后分批删除；真实 MySQL、RabbitMQ 集成与隔离 Compose 验收通过 | — |
 | 通知消费者 | internal/notification、internal/mq/consumer.go、cmd/worker、scripts/migrations/008_notifications.sql | worker 的第二个任务把通知队列里的事件写成 notifications，2026-12-22 起攒批写（一批最多 200 条，一次提交、一次确认；失败时退回一条一条）（唯一键按接收者和事件 ID 去重，视频删除时级联删除），数据库提交后 ACK；无效事件拒绝进死信，数据库错误原地退避重试、不退回队列；单元、真实 MySQL 与 RabbitMQ 集成、端到端和变异测试通过 | — |
@@ -217,12 +218,13 @@ Redis/MQ 在 Compose 中能启动，只算环境就绪，不算业务接入完�
   1. 通知批量写（已完成）：消费者攒批，一次提交、一次确认。
   2. 点赞数改成计数表（已完成）：点赞、取消点赞都发事件，后台把有变化的视频重新数一遍、写进计数表；首页和详情不再每次 `COUNT(*)`。不能在点赞的事务里直接给计数加 1：原型里同一个视频从每秒 2214 个赞掉到 106 个，都在等同一行的锁。
   3. 点赞先进队列、后台批量写库（已完成）：存进 RabbitMQ 就回复，MySQL 出问题时点赞不受影响。这改变了 HANDOFF 第 12 节“点赞、评论保留同步 MySQL 成功语义”的约定（评论没有改），用户看过方案和代价以后同意。
-  4. 关注流推拉结合：先加 `(author_id, created_at)` 索引，再做收件箱。
+  4. 关注流推拉结合（已完成）：先加 `(author_id, created_at)` 索引、改查询，再给关注多的读者做收件箱。
   5. 多个 API 实例加网关，滚动发布；前提是上传的文件不再放在某一台的磁盘上。
 - 不做：分库分表、微服务拆分、K8s。现在的瓶颈不在这些地方，做了也量不出好处。
 - 进度（2026-12-22）：第一步通知批量写完成，用户说“你直接改”，业务代码也由 AI 助手写入。internal/mq/consumer.go 新增 BatchHandler、BatchSize（200）、BatchWait（20 毫秒），攒批后一次处理、一次 Ack(multiple)，失败时退回原来的一条一条；internal/notification 新增 HandleEvents 和 CreateBatch（一条 INSERT，撞上唯一键的跳过）；一批里每个接收者只提示一次；投递员每批从 100 条加到 500 条。同样 10 万条通知从约 20 分钟到 17.1 秒，混合负载每秒 12000 个请求时的通知积压从 71631 条到 276 条。详见 24 号文档。
 - 进度（2026-12-22）：第二步点赞计数表完成，用户说“全部你直接改，等全部做完之后我们再开始详细讲解实现”，业务代码也由 AI 助手写入。新表 video_stats（010 迁移，顺便把已有的赞数一遍）；取消点赞、给自己点赞写新事件 like.changed；新队列 gostream.like-counts 的消费者攒 1 秒、最多 2000 条，每个视频重新数一遍（internal/video/like_counts.go 的 Recount：先锁计数表的行，再数，再写回，读已提交），worker 启动时和每小时对账；首页、关注流、详情页读这张表；页面点赞后自己加减 1。消费者一批失败时从退回一条一条改成对半拆开再试。热门视频 10 万个赞时，32 个并发刷首页每秒成功从 621 到 11553；一分钟 10 万个赞、worker 同时在跑时，首页 p50 从约 300 毫秒到 8～19 毫秒，失败从二十多个到 0，点赞数最多落后 1.4 秒。gostream-dev 还没有执行 010 迁移，也没有换镜像。详见 25 号文档。
 - 进度（2026-12-22）：第三步点赞先进队列完成，用户看过方案、实测数字和代价以后说“按方案做”，业务代码由 AI 助手写入。API 把点赞、取消点赞和操作时间发进仲裁队列 gostream.likes，RabbitMQ 确认就回复 204；连不上、1 秒内没确认，就自己直接写 MySQL。worker 攒一批（最多 500、等 5 毫秒），一个事务写 video_likes 和发件箱事件（internal/video/like_repository.go 的 SaveLikes，API 直接写时也用它）。011 迁移给 video_likes 加 liked、version：每行记最后一次操作的时间，更旧的和重复的跳过，取消点赞不删行，所以乱序、重复、写了两遍都不会错。同一个视频每秒收下的赞从约 1900 个到约 14500 个；一分钟 10 万个赞时首页 p99 从 214～814 毫秒到 3 毫秒；每秒 1667 个赞时 MySQL 卡住 5 秒，点赞从失败 22 个、恢复后十几秒还要等三四秒，变成一个不受影响。故障演练新增 RabbitMQ 卡住和 MySQL 卡住。gostream-dev 还没有执行 010、011 迁移，也没有换镜像。详见 26 号文档。
+- 进度（2026-12-22）：第四步关注流完成，用户看过方案、原型的数字和代价以后选了“两部分都做”，业务代码由 AI 助手写入。第一部分只改查询：索引换成 (author_id, created_at)（012 迁移），LATERAL 让每个作者只取最新的几个。第二部分推拉结合：发布和关注写新事件 video.published、follow.created，worker 的第四个消费者把视频推进关注超过 100 人的读者在 Redis 里的收件箱；粉丝超过 1 万的作者记进 big_authors（013 迁移），读的时候取；投递员的心跳和视频排在同一个队列里，10 秒没处理到就改查 MySQL。100 万个视频、64 个人同时刷，关注 200 人的读者每秒 150 → 4270 → 9691 页，关注 1000 人的 29 → 1156 → 9626 页；代价是关注多的读者看到新视频一般晚半秒左右。故障演练加了关注流的检查，8 个演练 125 项全部通过。gostream-dev 还没有执行 010～013 迁移，也没有换镜像。详见 27 号文档。
 
 ## 7. 技术栈对齐清单
 

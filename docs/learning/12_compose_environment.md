@@ -22,6 +22,8 @@
 
 更新（2026-12-22，M7 第三步）：api 多了环境变量 `GOSTREAM_AMQP_URL`（和 worker 的一样），点赞先存进新队列 `gostream.likes` 就回复；worker 多了一个消费者，攒一批写进 MySQL。api 的 `depends_on` 里没有加 rabbitmq：连上之前、RabbitMQ 停了的时候，点赞由 api 直接写 MySQL。服务数不变。已有的数据卷按这个顺序升级：先执行 `scripts/migrations/010_video_stats.sql`（第二步的，还没执行过的话）和 `scripts/migrations/011_like_versions.sql`，再换 worker，最后换 api。先换 api 的话，新代码查不到新列，首页会返回 500。gostream-dev 还没有升级。
 
+更新（2026-12-22，M7 第四步）：worker 又多了一个消费者，从新队列 `gostream.feed-inbox` 取事件，把新发布的视频推进粉丝在 Redis 里的收件箱；投递员隔 2 秒往这个队列发一条心跳。服务数不变，compose.yaml 没有改。已有的数据卷按这个顺序升级：先执行 `scripts/migrations/012_videos_author_created_index.sql` 和 `013_big_authors.sql`，再换 worker，最后换 api（[关注流](27_following_feed.md)第 11 节）。gostream-dev 还没有升级。
+
 更新（2026-12-06，M6 第三步）：api 多了一个调试端口：环境变量 `GOSTREAM_DEBUG_ADDR: 0.0.0.0:6060`，端口映射 `127.0.0.1:${COMPOSE_API_DEBUG_PORT:-16060}:6060`。宿主机上 `http://127.0.0.1:16060/metrics` 是 Prometheus 格式的指标，`/debug/pprof/` 是 pprof（`go tool pprof` 可以直接读这个地址）。它只映射到 127.0.0.1，局域网里的其他机器访问不到；同一个 Compose 网络里的容器可以访问 `api:6060`，以后加 Prometheus 时靠这一点拉取。19080 上 `/metrics` 和 `/debug/pprof` 是 404。已有的 `.env.compose` 不用改，没写 `COMPOSE_API_DEBUG_PORT` 就用 16060；`init-compose-env.ps1` 新生成的文件会写上这一行。worker 没有调试端口。`TestComposeEnvironmentIntegration` 多了一项检查：用 `docker compose port api 6060` 找到随机端口（必须在 127.0.0.1 上），`/metrics` 里有前面那个 `/videos` 请求的计数、Go 运行时和进程指标，能取到 heap profile，公开端口上这两个路径是 404。
 
 更新（2026-12-05，M6 第二步）：api 和 worker 的日志改成一行一条的 JSON（`log/slog`），还是写到标准输出，用 `docker compose --env-file .env.compose logs --no-log-prefix api` 查看；`--no-log-prefix` 去掉每行前面的容器名，剩下的每一行都能直接当 JSON 解析。每个响应都带 `X-Request-ID`，api 的日志里这个请求的访问日志和错误日志带同一个 `request_id`，用 `Select-String` 按 ID 过滤就能找到它们。健康检查每隔几秒请求一次 `/readyz`，成功的探测不记，日志不会被它刷屏。级别默认 info，compose.yaml 没有改，也没有传 `GOSTREAM_LOG_LEVEL`。`TestComposeEnvironmentIntegration` 多了一项检查：带着已知的 `X-Request-ID` 请求 `/videos`，响应头原样返回，`docker compose logs --no-log-prefix api` 里有这个请求的一行 JSON 访问日志，并且没有 `/readyz` 的记录。
@@ -106,7 +108,7 @@ API 容器里的 `127.0.0.1` 是 API 容器自己，并不是 Windows，也不�
 
 ## 4. 初始化与健康检查
 
-新建 MySQL 数据卷第一次启动时，官方镜像执行只读挂载的 `scripts/schema.sql`，创建全部业务表（当前九张，含 006 的 follows、007 的 outbox_events、008 的 notifications 和 010 的 video_stats）。复用已有数据库卷时不会重新执行初始化脚本；以后表结构改变仍需要显式执行迁移，不能只改 schema 后重启。
+新建 MySQL 数据卷第一次启动时，官方镜像执行只读挂载的 `scripts/schema.sql`，创建全部业务表（当前十张，含 006 的 follows、007 的 outbox_events、008 的 notifications、010 的 video_stats 和 013 的 big_authors）。复用已有数据库卷时不会重新执行初始化脚本；以后表结构改变仍需要显式执行迁移，不能只改 schema 后重启。
 
 MySQL 健康检查使用应用账号连接数据库，并确认 users 表可查询。API 的 `depends_on: mysql: condition: service_healthy` 等待这个条件满足后启动；API 自身使用 `/readyz` 做健康检查。Redis 通过带密码的 PING 检查，RabbitMQ 检查节点运行状态。
 
