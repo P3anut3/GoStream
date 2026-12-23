@@ -12,7 +12,8 @@ import (
 
 // RedisChunkStore 把分片上传的会话存在 Redis 里：所有 API 实例共用，到期自动删除。每个会话用到三个键：
 //   - 会话哈希 session:{id}：用户、文件名、大小、分片规则、MD5、过期时间和状态；合并时还有令牌和锁的过期时间；
-//   - 分片位图 session:{id}:chunks：第 i 位是 1 表示第 i 片已经收到（第二步开始写）；
+//     分片直接传给对象存储时，还有存储给的上传编号；
+//   - 分片位图 session:{id}:chunks：第 i 位是 1 表示第 i 片已经收到（第二步开始写）；直接传给对象存储时没有它，收到哪些片问存储；
 //   - 用户的有序集合 user:{uid}:sessions：成员是没传完的会话 ID，分数是过期时间，用来数每人有几个。
 type RedisChunkStore struct {
 	Client *redis.Client
@@ -50,7 +51,7 @@ return 1
 func (s *RedisChunkStore) Create(ctx context.Context, session ChunkSession, now time.Time) error {
 	expires := session.ExpiresAt.Unix()
 	keys := []string{userChunkSessionsKey(session.UserID), chunkSessionKey(session.ID)}
-	created, err := createChunkSessionScript.Run(ctx, s.Client, keys,
+	args := []any{
 		now.Unix(), expires, MaxChunkSessionsPerUser, session.ID,
 		"user", session.UserID,
 		"name", session.Filename,
@@ -60,7 +61,11 @@ func (s *RedisChunkStore) Create(ctx context.Context, session ChunkSession, now 
 		"md5", session.MD5,
 		"expires", expires,
 		"state", session.State,
-	).Int()
+	}
+	if session.ObjectUpload != "" {
+		args = append(args, "object_upload", session.ObjectUpload)
+	}
+	created, err := createChunkSessionScript.Run(ctx, s.Client, keys, args...).Int()
 	if err != nil {
 		return fmt.Errorf("创建上传会话失败: %w", err)
 	}
@@ -103,6 +108,8 @@ func (s *RedisChunkStore) Get(ctx context.Context, id string) (ChunkSession, err
 		ExpiresAt: time.Unix(expires, 0),
 		State:     values["state"],
 		Received:  receivedChunks(bitmap, chunks),
+
+		ObjectUpload: values["object_upload"],
 	}, nil
 }
 

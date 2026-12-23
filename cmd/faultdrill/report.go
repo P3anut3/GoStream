@@ -18,10 +18,12 @@ func writeReport(w io.Writer, info setupInfo, results []drillResult) {
 		followedAuthors-1)
 	fmt.Fprintf(w, "- 停止、卡住和杀掉服务的演练都有背景请求：游客首页每秒 10 个，登录用户首页每秒 2 个，视频详情每秒 5 个（轮流读这 %d 个视频），/me 每秒 1 个。每个请求单独发出、单独计时，前一个慢不会推迟后一个；客户端等 5 秒。\n",
 		info.videos)
-	fmt.Fprintf(w, "- 时长：故障前 %s，Redis 停止或卡住 %s，恢复后再看 %s；RabbitMQ 停止 %s、卡住 %s；worker 停 %s；MySQL 卡住 %s；锁表 %s。\n",
+	fmt.Fprintf(w, "- API 实例的演练（被杀、卡住、发布）放在最后，这时网关后面有两个实例。背景请求再加上每秒 40 个游客首页、40 个视频详情，粉丝每秒点赞 2 次、每秒发表 2 条评论，%d 个用户各开着 %d 条推送连接，断了就像页面那样重连。每个请求用一条新连接：Go 的客户端在旧连接断掉时会自己重发 GET，那样就看不出网关漏掉的请求；客户端等 %s。\n",
+		info.users, streamsPerAccount, formatSeconds(instanceTimeout))
+	fmt.Fprintf(w, "- 时长：故障前 %s，Redis 停止或卡住 %s，恢复后再看 %s；RabbitMQ 停止 %s、卡住 %s；worker 停 %s；MySQL 卡住 %s；锁表 %s；对象存储停止 %s；API 实例停止或卡住 %s，发布时每个新实例看 %s。\n",
 		formatSeconds(info.d.before), formatSeconds(info.d.redisDown), formatSeconds(info.d.after),
 		formatSeconds(info.d.rabbitDown), formatSeconds(info.d.rabbitHang), formatSeconds(info.d.workerDown),
-		formatSeconds(info.d.mysqlDown), formatSeconds(info.d.lockHold))
+		formatSeconds(info.d.mysqlDown), formatSeconds(info.d.lockHold), formatSeconds(info.d.storageDown), formatSeconds(info.d.instanceDown), formatSeconds(info.d.observe))
 	if info.skewErr != nil {
 		fmt.Fprintf(w, "- 没估出 Docker 和本机的时钟差（%v），日志的时间按 Docker 的时钟算。\n", info.skewErr)
 	} else {

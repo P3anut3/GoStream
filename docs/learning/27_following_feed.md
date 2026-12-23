@@ -289,10 +289,7 @@ worker 一停，新视频就推不进来了。收件箱看起来好好的，其�
 
 要退回旧版本：先换回旧 API，等发件箱清空，再换回旧 worker。
 
-**旧 API 发布视频时不写事件，收件箱里就会少这些视频。** 现在只有一个 API，换的时候新旧不会同时在跑，所以没事。下面两种情况，做完以后要把收件箱全部删掉一次，读者下次打开关注流时会重建：
-
-- 退回旧版本以后，又升上来；
-- 以后有了多个 API，一个一个地换。
+**旧 API（没有第四步的版本）发布视频时不写事件，收件箱里就会少这些视频。** 第一次升级时只有一个 API，新旧不会同时在跑，所以没事。第五步以后 API 有两个、[一个一个地换](28_multiple_instances.md)，两边都是写事件的版本，也没事。只有退回到第四步以前的版本、以后又升上来的时候，做完以后要把收件箱全部删掉一次，读者下次打开关注流时会重建：
 
 ```powershell
 docker compose --env-file .env.compose exec redis sh -c 'export REDISCLI_AUTH=$REDIS_PASSWORD; redis-cli --scan --pattern "gostream:feed:inbox:v1:*" | xargs -r redis-cli unlink'

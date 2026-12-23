@@ -74,12 +74,23 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	hub := newHub(ctx, redisClient)
+	// 听通知要听到最后：收到停止信号以后还要处理一会儿请求，推送连接也还开着。
+	listening, stopListening := context.WithCancel(context.Background())
+	defer stopListening()
+	self := newInstance(listening, redisClient)
+	if self.objects, err = openObjects(listening, cfg.Storage.Objects); err != nil {
+		log.Fatal(err)
+	}
 	// 点赞队列到最后才关：收到停止信号以后，还在处理的点赞请求要用它。
 	likes, closeLikes := newLikeQueue(cfg.AMQP, registry)
 	defer closeLikes()
-	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", hub, likes, newAppMetrics(registry, sqlDB))
-	server := newServer(cfg.HTTP.Addr, router, hub)
+	router := newRouter(db, secret, feedCursor, cfg.Storage, redisClient, cfg.Auth.SecureCookie == "true", self, likes, newAppMetrics(registry, sqlDB))
+	// 只有从网关来的请求，才相信它说的客户端 IP。限流和访问日志都要用。
+	if err := router.SetTrustedProxies(cfg.HTTP.TrustedProxies); err != nil {
+		log.Fatal("网关地址（GOSTREAM_TRUSTED_PROXIES）不正确")
+	}
+	keepAssets(listening, redisClient, webRoot)
+	server := newServer(cfg.HTTP.Addr, router, self.hub)
 	debugServer, err := startDebugServer(cfg.Debug.Addr, observe.NewDebugHandler(registry))
 	if err != nil {
 		log.Fatal(err)
@@ -93,17 +104,11 @@ func main() {
 			log.Printf("HTTP 服务停止: %v", err)
 		}
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			log.Printf("关闭 HTTP 服务失败: %v", err)
-			server.Close()
-		}
-		// 调试端口最后关：关业务端口的这几秒里，还能用它看进程在做什么。
+		stop() // 等不及的话，再按一次 Ctrl+C 就直接退出
+		drain(server, &self.gate, cfg.HTTP)
+		// 调试端口最后关：停机的这段时间里，还能用它看进程在做什么。
 		if debugServer != nil {
-			if err := debugServer.Shutdown(shutdown); err != nil {
-				debugServer.Close()
-			}
+			debugServer.Close()
 		}
 	}
 }
@@ -172,27 +177,6 @@ func startDebugServer(addr string, handler http.Handler) (*http.Server, error) {
 	return server, nil
 }
 
-// newHub 创建实时提醒的 hub，并开始从 Redis 接收 worker 发来的"有新通知"提示，直到 ctx 结束。
-// 没有 Redis 就收不到 worker 的提示，返回 nil：不开推送，页面继续每 60 秒查一次未读数。
-func newHub(ctx context.Context, redisClient *redis.Client) *notification.Hub {
-	if redisClient == nil {
-		return nil
-	}
-	hub := notification.NewHub()
-	go (&notification.RedisSignals{Client: redisClient}).Listen(ctx, hub)
-	return hub
-}
-
-// newServer 创建 HTTP 服务。Shutdown 只等连接空闲，而推送连接永远不会空闲，
-// 所以关闭时先关掉 hub：每条推送连接看到槽被关闭就结束，Shutdown 才能很快完成。
-func newServer(addr string, handler http.Handler, hub *notification.Hub) *http.Server {
-	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
-	if hub != nil {
-		server.RegisterOnShutdown(hub.Close)
-	}
-	return server
-}
-
 // openRedis 创建可选的 Redis 客户端（缓存、限流计数、登录会话、新通知提示和分片上传会话）：未配置时返回 nil，限流和会话改存本进程内存；
 // 连不上只记录日志，之后各功能分别降级：缓存直接读 MySQL，限流单机计数，登录、刷新、退出和分片上传返回 503，新通知等 Redis 恢复后补发提示。
 // 客户端装了熔断器（指标注册在 reg 上）：Redis 连续出错以后，一段时间内不再访问它，请求不用每次都等满超时。
@@ -248,11 +232,18 @@ func longRequest(c *gin.Context) bool {
 	return longRequests[route] || strings.HasPrefix(route, "/media/")
 }
 
-// newRouter 注册所有路由。没有 Redis 时不注册分片上传；hub 为 nil（没有 Redis）时不注册推送连接，前端得到 404 后只轮询；
+// webRoot 是编译好的页面。
+const webRoot = "web/dist"
+
+// newRouter 注册所有路由。没有 Redis 时不注册分片上传；self 里没有 hub（没有 Redis）时不注册推送连接，前端得到 404 后只轮询；
+// self 里有对象存储时上传的文件都放进去，没有时放在 storage 的目录里；
 // likes 为 nil（没有配置 RabbitMQ）时点赞直接写 MySQL；metrics 为 nil（多数测试）时不记指标。
 // /metrics 和 /debug/pprof 不在这里：它们只在调试端口上。
-func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, hub *notification.Hub, likes video.LikeQueue, metrics *appMetrics) *gin.Engine {
+func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage config.StorageConfig, redisClient *redis.Client, secureCookie bool, self *instance, likes video.LikeQueue, metrics *appMetrics) *gin.Engine {
 	router := gin.New()
+	if self == nil {
+		self = &instance{}
+	}
 	// 顺序要紧：请求 ID 最先，后面每一层（包括日志）才拿得到；访问日志和指标在 panic 恢复外面，
 	// panic 变成的 500 也会被记下来、被计数。日志用 slog 的默认 logger，main 里已经设成 JSON。
 	logger := slog.Default()
@@ -292,9 +283,10 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	var videoCache video.VideoCache
 	var latestTimeline feed.LatestTimeline
 	if redisClient != nil {
-		// 两层缓存：进程内 5 秒挡住热点，Redis 10 分钟；"不存在"标记只保留 30 秒。
-		redisCache := &video.RedisVideoCache{Client: redisClient, TTL: 10 * time.Minute, Jitter: time.Minute, MissingTTL: 30 * time.Second}
-		videoCache = video.NewLocalVideoCache(redisCache, 5*time.Second)
+		if self.videos == nil {
+			self.videos = newVideoCache(redisClient) // 测试里没有经过 newInstance，听不到别的实例的通知
+		}
+		videoCache = self.videos
 		// 首页时间线：缓存最新 500 条。作品发布时加进去、删除时删掉；1 分钟过期后整条重建，纠正偏差。
 		latestTimeline = &feed.RedisTimeline{Client: redisClient, Size: 500, TTL: time.Minute}
 	}
@@ -309,12 +301,20 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	}
 	feedHandler := feed.NewHandler(feedService)
 	videoService := video.NewVideoService(&video.GORMVideoRepository{DB: db}, videoCache)
+	var assets *httpx.AssetArchive
+	if redisClient != nil {
+		videoService.UseNotices(&video.RedisNotices{Client: redisClient})
+		assets = newAssetArchive(redisClient)
+	}
 	videos := &video.Handler{DB: db, UploadDir: storage.VideoDir, CoverDir: storage.CoverDir,
 		CommentService: video.NewCommentService(&video.SQLCommentRepository{DB: db}),
 		// 点赞前先查视频在不在，用的是和详情页一样的缓存
 		LikeService:  video.NewLikeService(&video.SQLLikeRepository{DB: db}, videoService, likes, likeMetrics),
 		VideoService: videoService,
 		LatestFeed:   latestFeed{service: feedService}, // 发布、删除作品后增量更新首页时间线
+	}
+	if self.objects != nil {
+		videos.Files = video.ObjectFiles{Objects: self.objects}
 	}
 	followRepository := &follow.GORMRepository{DB: db}
 	followService := follow.NewService(followRepository, followingFeed)
@@ -335,7 +335,8 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	// 正常每个标签页约 15 分钟刷新一次；这个上限只挡住拿 refresh token 来回猜的请求。
 	refreshLimit := ratelimit.Middleware(limiter, ratelimit.Rule{Name: "refresh", Limit: 30, Window: time.Minute}, ratelimit.ByIP)
 	router.GET("/healthz", health.Live)
-	router.GET("/readyz", health.Ready(db))
+	router.GET("/healthz/mysql", health.MySQL(db))
+	router.GET("/readyz", self.gate.Ready)
 	router.GET("/feed", auth.OptionalJWTAuth(secret, sessions), feedHandler.ListLatest)
 	router.GET("/feed/following", jwt, feedHandler.ListFollowing)
 	router.POST("/users", registerLimit, users.CreateUser)
@@ -351,13 +352,20 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	router.POST("/uploads/videos", jwt, writeLimit, videos.Upload)
 	router.POST("/uploads/covers", jwt, writeLimit, videos.UploadCover)
 	if redisClient != nil {
-		// 分片上传的会话存在 Redis 里（所有实例共用，到期自动删除），分片存在 storage.ChunkDir；
-		// 合并好的视频放进 storage.VideoDir，并在 uploads 表里记一条 pending 记录，之后和普通上传一样发布。
-		// 没有 Redis 就不提供分片上传，页面只用上面的普通上传。
-		chunkService := video.NewChunkService(&video.RedisChunkStore{Client: redisClient}, &video.SQLUploadRepository{DB: db}, storage.ChunkDir, storage.VideoDir)
-		chunkUploads := video.NewChunkHandler(chunkService)
+		// 分片上传的会话存在 Redis 里（所有实例共用，到期自动删除）。合并好的视频在 uploads 表里记一条 pending 记录，
+		// 之后和普通上传一样发布。没有 Redis 就不提供分片上传，页面只用上面的普通上传。
+		sessions, uploads := &video.RedisChunkStore{Client: redisClient}, &video.SQLUploadRepository{DB: db}
 		// 分片单独一个额度：和写操作共用每分钟 60 次的话，传一个 1 GiB 的文件（205 片）至少要 3 分半钟，期间也点不了赞。
 		chunkLimit := ratelimit.Middleware(limiter, ratelimit.Rule{Name: "chunk", Limit: 300, Window: time.Minute}, ratelimit.ByUser)
+		var chunkUploads *video.ChunkHandler
+		if self.objects != nil {
+			// 页面要到每一片的上传地址，直接传给对象存储，视频的内容不经过 API。
+			chunkUploads = video.NewDirectUploadHandler(video.NewDirectUploadService(sessions, uploads, self.objects))
+			router.POST("/uploads/sessions/:id/parts/:index", jwt, chunkLimit, chunkUploads.SignChunk)
+		} else {
+			// 分片传给 API，存在 storage.ChunkDir，合并好的视频放进 storage.VideoDir。
+			chunkUploads = video.NewChunkHandler(video.NewChunkService(sessions, uploads, storage.ChunkDir, storage.VideoDir))
+		}
 		router.POST("/uploads/sessions", jwt, writeLimit, chunkUploads.Start)
 		router.GET("/uploads/sessions/:id", jwt, chunkUploads.Status)
 		router.PUT("/uploads/sessions/:id/chunks/:index", jwt, chunkLimit, chunkUploads.UploadChunk)
@@ -376,14 +384,16 @@ func newRouter(db *gorm.DB, secret []byte, feedCursor *feed.CursorCodec, storage
 	router.DELETE("/users/:id/follow", jwt, writeLimit, followHandler.Unfollow)
 	router.GET("/notifications", jwt, notifications.List)
 	router.GET("/notifications/unread-count", jwt, notifications.UnreadCount)
-	if hub != nil {
+	if self.hub != nil {
 		// 推送连接一直不结束：有新通知时写一行提示，页面再来查未读数；心跳时复查会话。
-		router.GET("/notifications/stream", jwt, notification.NewStreamHandler(hub, sessions).Stream)
+		router.GET("/notifications/stream", jwt, notification.NewStreamHandler(self.hub, sessions).Stream)
 	}
 	router.PUT("/notifications/read", jwt, writeLimit, notifications.MarkAllRead)
 	router.PUT("/notifications/:id/read", jwt, writeLimit, notifications.MarkRead)
-	httpx.RegisterWeb(router, "web/dist")
-	httpx.RegisterMedia(router, "/media/videos", videos.UploadDir)
-	httpx.RegisterMedia(router, "/media/covers", videos.CoverDir)
+	httpx.RegisterWeb(router, webRoot, assets)
+	if self.objects == nil { // 有对象存储时，网关把 /media/ 直接转给它
+		httpx.RegisterMedia(router, "/media/videos", videos.UploadDir)
+		httpx.RegisterMedia(router, "/media/covers", videos.CoverDir)
+	}
 	return router
 }

@@ -243,6 +243,9 @@ func runCleanupConfigScenario(t *testing.T, ctx context.Context, binary string, 
 		cmd.Dir = root
 		for _, entry := range os.Environ() {
 			key, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(strings.ToUpper(key), "GOSTREAM_S3_") {
+				continue
+			}
 			switch strings.ToUpper(key) {
 			case "GOSTREAM_DSN", "JWT_SECRET", "GOSTREAM_FEED_CURSOR_SECRET", "GOSTREAM_HTTP_ADDR", "GOSTREAM_VIDEO_DIR", "GOSTREAM_COVER_DIR", "GOSTREAM_CHUNK_DIR", "GOSTREAM_REDIS_ADDR", "GOSTREAM_REDIS_PASSWORD":
 				continue

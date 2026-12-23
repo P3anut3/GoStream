@@ -1,8 +1,12 @@
 package video
 
 import (
+	"context"
 	"errors"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 分片上传的规则都由服务端决定，客户端只能照着用。
@@ -34,6 +38,8 @@ var (
 	ErrInvalidChunkIndex        = errors.New("分片序号必须是这个上传范围内的整数")
 	ErrInvalidChunkSize         = errors.New("分片大小不对")
 	ErrChunkMD5Mismatch         = errors.New("分片内容和 X-Chunk-MD5 对不上，请重传这一片")
+	// ErrOldUploadPage：分片现在由页面直接传给对象存储，还往 API 传的是没有刷新过的旧页面，返回 400。
+	ErrOldUploadPage = errors.New("上传方式已经更新，请刷新页面后再上传")
 	// 下面四个是合并时的错误：前两个返回 409，第三个返回 400，第四个返回 415。
 	ErrChunksMissing       = errors.New("还有分片没传完，传完再合并")
 	ErrChunkSessionMerging = errors.New("正在合并，请稍后再试")
@@ -55,6 +61,51 @@ type ChunkSession struct {
 	ExpiresAt time.Time // 过期时间，不会延长
 	State     string    // 会话状态：uploading、merging 或 completed
 	Received  []int     // 已经收到的分片序号，从小到大
+	// ObjectUpload 是对象存储给这次分片上传的编号；空的表示分片传给 API、放在它的磁盘上。
+	ObjectUpload string
+}
+
+// newChunkSession 检查要上传的文件，准备好它的会话。分片大小、片数和过期时间都由服务端决定。
+func newChunkSession(userID uint64, filename string, size int64, digest string, now time.Time) (ChunkSession, error) {
+	filename = strings.TrimSpace(filename)
+	if !strings.EqualFold(filepath.Ext(filename), ".mp4") || utf8.RuneCountInString(filename) > maxChunkFilenameLength {
+		return ChunkSession{}, ErrInvalidFilename
+	}
+	if size < 1 || size > MaxChunkedUploadSize {
+		return ChunkSession{}, ErrInvalidFileSize
+	}
+	// spark-md5 算出来的是小写；统一成小写，合并后比较时就不用再管大小写。
+	digest = strings.ToLower(digest)
+	if !isLowerHex32(digest) {
+		return ChunkSession{}, ErrInvalidMD5
+	}
+	return ChunkSession{
+		ID:        newChunkSessionID(),
+		UserID:    userID,
+		Filename:  filename,
+		Size:      size,
+		ChunkSize: ChunkSize,
+		Chunks:    chunkCount(size),
+		MD5:       digest,
+		ExpiresAt: now.Add(ChunkSessionTTL),
+		State:     ChunkStateUploading,
+	}, nil
+}
+
+// ownChunkSession 读出 userID 自己的会话。别人的会话和不存在的会话一样返回 ErrChunkSessionNotFound，不让人试探哪些 ID 存在。
+func ownChunkSession(ctx context.Context, sessions ChunkSessionReader, userID uint64, id string) (ChunkSession, error) {
+	// 先检查格式：格式不对就不用查 Redis，也拼不出别的键（比如在 ID 后面加 ":chunks"）。
+	if !isLowerHex32(id) {
+		return ChunkSession{}, ErrChunkSessionNotFound
+	}
+	session, err := sessions.Get(ctx, id)
+	if err != nil {
+		return ChunkSession{}, err
+	}
+	if session.UserID != userID {
+		return ChunkSession{}, ErrChunkSessionNotFound
+	}
+	return session, nil
 }
 
 // MergedVideo 是合并好的视频，字段和普通上传返回的一样

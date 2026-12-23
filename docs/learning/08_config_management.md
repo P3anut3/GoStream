@@ -41,6 +41,8 @@ YAML 文件中的非敏感默认配置 → 环境变量覆盖 → 校验 → Con
 | Feed 游标密钥 | GOSTREAM_FEED_CURSOR_SECRET，允许来自本地 .env | 用于游标签名，与 JWT 密钥独立配置 |
 | 调试端口（M6 第三步） | YAML `debug.addr` 默认为空（关闭），GOSTREAM_DEBUG_ADDR 覆盖 | /metrics 和 pprof 只能开在本机或受信任的网络；写错格式、端口和 HTTP 相同都会启动失败 |
 | RabbitMQ 地址（M7 第三步） | 只来自环境变量 GOSTREAM_AMQP_URL（API 和 worker 用同一个），里面有密码，写进 YAML 会被当成未知字段拒绝；API 可以不配，这时点赞直接写 MySQL | 配了就必须是 amqp://用户名:密码@主机:端口/，写错启动失败，错误里只说变量名；配了就要同时运行 worker，不然点赞一直留在队列里 |
+| 对象存储（M7 第五步） | YAML `storage.objects` 的 endpoint（默认为空：文件放在本机目录里）、region、bucket，GOSTREAM_S3_ENDPOINT、GOSTREAM_S3_REGION、GOSTREAM_S3_BUCKET 覆盖；密钥只走 GOSTREAM_S3_ACCESS_KEY、GOSTREAM_S3_SECRET_KEY | 配了地址就必须配齐桶和密钥，地址里不能有路径、账号；写错启动失败，不等到第一个人上传才发现 |
+| 网关后面的 API（M7 第五步） | YAML `http` 一节：trusted_proxies（默认空）、drain_delay 0s、shutdown_timeout 5s；GOSTREAM_TRUSTED_PROXIES、GOSTREAM_DRAIN_DELAY、GOSTREAM_SHUTDOWN_TIMEOUT 覆盖 | 只有从 trusted_proxies 来的请求才相信 X-Forwarded-For，不能写成所有地址，否则谁都能编一个 IP 躲开限流；停机先等 drain_delay 让网关发现，再最多等 shutdown_timeout 让请求做完 |
 | 数据库连接池（M6 第四步的后续） | YAML `database` 一节：max_open_conns 50、max_idle_conns 50、conn_max_lifetime 3m、conn_max_idle_time 1m（没写的项用代码里相同的默认值）；GOSTREAM_DB_MAX_OPEN_CONNS、GOSTREAM_DB_MAX_IDLE_CONNS、GOSTREAM_DB_CONN_MAX_LIFETIME、GOSTREAM_DB_CONN_MAX_IDLE_TIME 覆盖 | 不是整数或时长、负数、空闲连接为 0 或比上限多都会启动失败；DSN 有密码，仍只走 GOSTREAM_DSN，写进 YAML 会被当成未知字段拒绝；worker 用固定的 10 个连接 |
 
 本轮先管理已有依赖；Redis/MQ 配置等到实际接入时再加。（M3，2026-11-04：已加入可选的 Redis 配置。YAML `redis.addr` 默认为空，表示不启用缓存；环境变量 `GOSTREAM_REDIS_ADDR` 覆盖地址，密码只来自 `GOSTREAM_REDIS_PASSWORD`，写进 YAML 会因未知字段被拒绝；填写地址时必须为 host:port。）配置文件缺失、地址为空、必要密钥不足 32 字节应明确返回错误；错误及日志不打印配置全集、DSN 或密钥。不要自动生成临时密钥，否则重启后已有凭证会失效。

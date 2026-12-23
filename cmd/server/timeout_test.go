@@ -27,7 +27,7 @@ func TestLongRequestsAreRealRoutes(t *testing.T) {
 	redisServer := miniredis.RunT(t)
 	redisClient := newRedisClient(redisServer.Addr(), "")
 	t.Cleanup(func() { redisClient.Close() })
-	router := newRouter(nil, []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), redisClient, false, notification.NewHub(), nil, nil)
+	router := newRouter(nil, []byte("timeout-test-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), redisClient, false, &instance{hub: notification.NewHub()}, nil, nil)
 	routes := map[string]bool{}
 	media := 0
 	for _, route := range router.Routes() {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { ApiError, type RequestOptions } from '../../src/api/client'
 import { cancelChunkedUpload, fileKey, hashFile, sleep, uploadInChunks, type ChunkSession, type UploadProgress } from '../../src/lib/chunked-upload'
@@ -28,6 +28,9 @@ function fakeServer(chunkSize = 4) {
   const failures: { match: string; errors: ApiError[] }[] = []
   const server = {
     calls: [] as string[], sessions, inFlight: 0, maxInFlight: 0, block: false,
+    // direct sends the chunks to a storage: the API only hands out addresses, and storageAnswers holds the
+    // answers of the storage that are not 200 (0 for a connection that breaks).
+    direct: false, addresses: 0, puts: [] as { url: string; headers: Headers; credentials?: string }[], storageAnswers: [] as number[],
     chunkSignals: [] as AbortSignal[],
     onPut: undefined as ((stored: { info: ChunkSession; chunks: Map<number, Uint8Array> }) => void) | undefined,
     fail(match: string, ...errors: ApiError[]) { failures.push({ match, errors }) },
@@ -35,9 +38,24 @@ function fakeServer(chunkSize = 4) {
     add(data: Uint8Array, received: number[], n = 100): ChunkSession {
       const info: ChunkSession = { session_id: idOf(n), filename: 'demo.mp4', size: data.length, chunk_size: chunkSize,
         chunks: Math.ceil(data.length / chunkSize), md5: md5(data), received: [...received], state: 'uploading',
-        expires_at: new Date(Date.now() + 86_400_000).toISOString() }
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(), ...(server.direct ? { direct: true } : {}) }
       sessions.set(info.session_id, { info, chunks: new Map(received.map(i => [i, data.slice(i * chunkSize, (i + 1) * chunkSize)])) })
       return info
+    },
+    // store is what fetch does in direct mode: the storage checks the address and the MD5 of the chunk.
+    async store(url: string, init: RequestInit): Promise<Response> {
+      server.puts.push({ url, headers: new Headers(init.headers), credentials: init.credentials })
+      init.signal?.throwIfAborted()
+      const [, id, index] = url.match(/^\/bucket\/([0-9a-f]{32})\/(\d+)\?signature=\d+$/)!
+      if (server.block) await new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)))
+      const answer = server.storageAnswers.shift()
+      if (answer === 0) throw new TypeError('Failed to fetch')
+      if (answer) return new Response('<Error/>', { status: answer })
+      const stored = sessions.get(id)!, data = new Uint8Array(init.body as ArrayBuffer)
+      if (Buffer.from(md5(data), 'hex').toString('base64') !== new Headers(init.headers).get('Content-MD5')) return new Response('<Error/>', { status: 400 })
+      stored.chunks.set(Number(index), data)
+      if (!stored.info.received.includes(Number(index))) stored.info.received = [...stored.info.received, Number(index)].sort((a, b) => a - b)
+      return new Response(null, { status: 200 })
     },
     joined(id: string) {
       const stored = sessions.get(id)!
@@ -55,10 +73,14 @@ function fakeServer(chunkSize = 4) {
         Object.assign(info, { filename: body.filename, size: body.size, md5: body.md5, chunks: Math.ceil(body.size / chunkSize) })
         return structuredClone(info) as T
       }
-      const match = path.match(/^\/uploads\/sessions\/([0-9a-f]{32})(?:\/chunks\/(\d+)|\/(complete))?$/)
+      const match = path.match(/^\/uploads\/sessions\/([0-9a-f]{32})(?:\/chunks\/(\d+)|\/(complete)|\/parts\/(\d+))?$/)
       const stored = match ? sessions.get(match[1]) : undefined
       if (!match || !stored) throw new ApiError('上传会话不存在或已过期', 404)
       const { info } = stored
+      if (match[4] !== undefined) {
+        if (info.state !== 'uploading') throw new ApiError('这个上传已经开始合并或已经完成，不能再改动', 409)
+        return { url: `/bucket/${info.session_id}/${match[4]}?signature=${++server.addresses}`, content_md5: Buffer.from((options.body as { md5: string }).md5, 'hex').toString('base64') } as T
+      }
       if (match[2] !== undefined) {
         const index = Number(match[2])
         server.chunkSignals.push(options.signal!)
@@ -311,6 +333,86 @@ describe('chunked upload', () => {
     const { options } = setup(server)
     expect(await uploadInChunks(demo(bytes(10)), { ...options, storage: broken })).toMatchObject({ saved_name: `${idOf(1)}.mp4` })
     expect(await uploadInChunks(demo(bytes(10)), { ...options, storage: null })).toMatchObject({ saved_name: `${idOf(2)}.mp4` })
+  })
+})
+
+describe('chunked upload straight to the storage', () => {
+  afterEach(() => vi.unstubAllGlobals())
+  function directServer() {
+    const server = fakeServer()
+    server.direct = true
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => server.store(url, init))
+    return server
+  }
+  const sent = (server: ReturnType<typeof fakeServer>) => server.puts.map(put => Number(put.url.match(/\/(\d+)\?/)![1])).sort((a, b) => a - b)
+
+  it('asks for the address of every chunk and sends the chunk there, without the login', async () => {
+    const server = directServer(), data = bytes(38)
+    const merged = await uploadInChunks(demo(data), setup(server).options)
+    expect(merged?.saved_name).toBe(`${idOf(1)}.mp4`)
+    expect(server.joined(idOf(1))).toEqual(data)
+    expect(sent(server)).toEqual([...Array(10).keys()])
+    expect(server.calls.filter(call => call.includes('/parts/'))).toHaveLength(10)
+    expect(server.calls.some(call => call.includes('/chunks/'))).toBe(false)
+    expect(server.puts.every(put => !put.headers.has('Authorization') && put.credentials === 'omit')).toBe(true)
+  })
+
+  it('takes a new address for every retry, whatever the storage had against the last one', async () => {
+    const server = directServer(), data = bytes(4)
+    server.storageAnswers = [0, 403, 503]
+    const { options, waits } = setup(server)
+    await uploadInChunks(demo(data), options)
+    expect(waits).toEqual([1000, 2000, 4000])
+    expect(server.puts.map(put => put.url.split('=')[1])).toEqual(['1', '2', '3', '4'])
+    expect(server.joined(idOf(1))).toEqual(data)
+  })
+
+  it('stops after three retries and keeps the upload for later', async () => {
+    const server = directServer(), file = demo(bytes(4))
+    server.storageAnswers = [503, 503, 503, 500]
+    const { options, storage } = setup(server)
+    await expect(uploadInChunks(file, options)).rejects.toMatchObject({ status: 503, message: '保存视频的服务没有收下这一片（500），请稍后再试' })
+    expect(storage!.saved()[fileKey(file)]).toMatchObject({ id: idOf(1) })
+    // The same without any answer.
+    server.storageAnswers = [0, 0, 0, 0]
+    await expect(uploadInChunks(demo(bytes(3)), setup(server).options)).rejects.toMatchObject({ status: 0, message: expect.stringContaining('无法连接服务') })
+  })
+
+  it('resumes with the missing chunks after it has checked that this is the same file', async () => {
+    const data = bytes(38), file = demo(data), changed = bytes(38).map(value => value ^ 1)
+    for (const { name, onServer, resumed } of [{ name: 'the same file', onServer: data, resumed: true }, { name: 'another file', onServer: changed, resumed: false }]) {
+      const server = directServer()
+      const session = server.add(onServer, [0, 1, 2, 5])
+      const { options, storage, progress } = setup(server)
+      storage!.setItem(storageKey, JSON.stringify({ [fileKey(file)]: { id: session.session_id, md5: md5(onServer), expires: Date.now() + 60_000 } }))
+      await uploadInChunks(file, options)
+      expect(progress[0].phase, name).toBe('hashing')
+      expect(server.calls.includes('POST /uploads/sessions'), name).toBe(!resumed)
+      expect(sent(server), name).toEqual(resumed ? [3, 4, 6, 7, 8, 9] : [...Array(10).keys()])
+      expect(server.joined(resumed ? session.session_id : idOf(2)), name).toEqual(data)
+    }
+  })
+
+  it('goes to the merge when it has begun, and stops at once when it is cancelled', async () => {
+    let server = directServer()
+    const session = server.add(bytes(10), [0, 1, 2])
+    server.sessions.get(session.session_id)!.info.received = [0]
+    server.fail(`POST /uploads/sessions/${session.session_id}/parts/`, new ApiError('已经开始合并', 409), new ApiError('已经开始合并', 409))
+    const first = setup(server), file = demo(bytes(10))
+    first.storage!.setItem(storageKey, JSON.stringify({ [fileKey(file)]: { id: session.session_id, md5: session.md5, expires: Date.now() + 60_000 } }))
+    first.setAfterWait(() => { server.sessions.get(session.session_id)!.info.received = [0, 1, 2] })
+    expect(await uploadInChunks(file, first.options)).toMatchObject({ saved_name: `${session.session_id}.mp4` })
+    expect(server.puts).toHaveLength(0)
+
+    server = directServer()
+    server.block = true
+    const { options, controller, waits } = setup(server)
+    const upload = uploadInChunks(demo(bytes(38)), options)
+    await expect.poll(() => server.puts.length).toBe(3)
+    controller.abort()
+    await expect(upload).rejects.toMatchObject({ name: 'AbortError' })
+    expect(waits).toEqual([])
+    expect(server.puts).toHaveLength(3)
   })
 })
 

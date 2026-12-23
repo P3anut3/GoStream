@@ -24,12 +24,10 @@ func saveMedia(src io.Reader, dir, extension string) (string, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
-	// 生成随机文件名
-	randomBytes := make([]byte, 16)
-	if _, err := rand.Read(randomBytes); err != nil {
+	filename, err := newMediaName(extension)
+	if err != nil {
 		return "", err
 	}
-	filename := hex.EncodeToString(randomBytes) + extension
 	path := filepath.Join(dir, filename)
 	//创建目标文件(文件必须不存在，避免覆盖已有内容)
 	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -54,24 +52,25 @@ func saveMedia(src io.Reader, dir, extension string) (string, error) {
 	return filename, nil
 }
 
-// 删除磁盘文件
-func removeUploadedFile(upload Upload, video_Dir, coverDir string) error {
+// newMediaName 生成随机的文件名：32 个十六进制字符加扩展名，别人猜不到。
+func newMediaName(extension string) (string, error) {
+	randomBytes := make([]byte, 16)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(randomBytes) + extension, nil
+}
+
+// checkDeletable 检查一条上传记录的文件能不能删：已经取得清理权，类型认识，文件名是系统自己起的那种。
+// 文件名来自数据库，但是要拿它拼路径，所以还是要检查。
+func checkDeletable(upload Upload) error {
 	// 1、检查状态，只能处理已经取得清理权的记录
 	if upload.Status != "deleting" {
-		return fmt.Errorf("上传记录未出于 deleting 状态")
+		return fmt.Errorf("上传记录未处于 deleting 状态")
 	}
-	// 2、根据要删除的类型选择 服务端记录的文件类型目录
-	var dir string
-	switch upload.FileType {
-	case "video":
-		dir = video_Dir
-	case "cover":
-		dir = coverDir
-	default:
+	// 2、检查类型
+	if upload.FileType != "video" && upload.FileType != "cover" {
 		return fmt.Errorf("不支持的上传文件类型")
-	}
-	if strings.TrimSpace(dir) == "" {
-		return fmt.Errorf("上传目录不能为空")
 	}
 	// 3、检查文件名
 	name := upload.SavedName
@@ -89,8 +88,24 @@ func removeUploadedFile(upload Upload, video_Dir, coverDir string) error {
 	if _, err := hex.DecodeString(stem); err != nil {
 		return fmt.Errorf("上传文件名不是有效的十六进制字符串")
 	}
-	path := filepath.Join(dir, name)
-	// 4、删除文件，只处理普通文件, 拒绝目录和符号链接
+	return nil
+}
+
+// 删除磁盘文件
+func removeUploadedFile(upload Upload, video_Dir, coverDir string) error {
+	if err := checkDeletable(upload); err != nil {
+		return err
+	}
+	// 根据要删除的类型选择 服务端记录的文件类型目录
+	dir := video_Dir
+	if upload.FileType == "cover" {
+		dir = coverDir
+	}
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("上传目录不能为空")
+	}
+	path := filepath.Join(dir, upload.SavedName)
+	// 删除文件，只处理普通文件, 拒绝目录和符号链接
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

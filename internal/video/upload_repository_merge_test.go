@@ -133,6 +133,23 @@ func TestAddMergedVideoMySQLIntegration(t *testing.T) {
 	if count != 1 || owner != uint64(userID) || fileType != "video" || status != "pending" {
 		t.Fatalf("got %d records of user %d, type %q, status %q; want one pending video of user %d", count, owner, fileType, status, userID)
 	}
+	// Taking it back works for its owner and only until it is published.
+	stays := func(what string, user int64, status string, want bool) {
+		t.Helper()
+		if _, err := pool.ExecContext(ctx, "UPDATE uploads SET status = ? WHERE saved_name = ?", status, saved); err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.RemoveMergedVideo(ctx, uint64(user), saved); err != nil {
+			t.Fatal(err)
+		}
+		var left bool
+		if err := pool.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM uploads WHERE saved_name = ?)", saved).Scan(&left); err != nil || left != want {
+			t.Fatalf("%s: still there %v, want %v, %v", what, left, want, err)
+		}
+	}
+	stays("someone else's", userID+1, "pending", true)
+	stays("a published one", userID, "published", true)
+	stays("one that nobody has published", userID, "pending", false)
 	// A user that does not exist is an error, not a record that is already there.
 	if err := repository.AddMergedVideo(ctx, uint64(userID)+100, testChunkID(2)+".mp4"); err == nil {
 		t.Fatal("a record for a missing user must fail")

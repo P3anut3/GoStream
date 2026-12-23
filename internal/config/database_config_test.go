@@ -74,7 +74,7 @@ func TestLoadRejectsAPoolVariableWithoutNamingItsValue(t *testing.T) {
 	for _, key := range poolEnvironment {
 		t.Run(key, func(t *testing.T) {
 			cfg, err := loadWithPool(t, "", map[string]string{key: "private-marker"})
-			if err == nil || cfg != (Config{}) {
+			if err == nil || !isEmpty(cfg) {
 				t.Fatalf("a value that is not a number or a duration stops the start: %v", err)
 			}
 			if !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "private-marker") {
@@ -86,7 +86,7 @@ func TestLoadRejectsAPoolVariableWithoutNamingItsValue(t *testing.T) {
 
 func TestLoadKeepsTheDSNOutOfYAML(t *testing.T) {
 	cfg, err := loadWithPool(t, "database:\n  dsn: \"user:private-marker@tcp(db:3306)/x\"\n", nil)
-	if err == nil || cfg != (Config{}) {
+	if err == nil || !isEmpty(cfg) {
 		t.Fatal("the DSN holds the password and is read from GOSTREAM_DSN only")
 	}
 	if strings.Contains(err.Error(), "private-marker") {

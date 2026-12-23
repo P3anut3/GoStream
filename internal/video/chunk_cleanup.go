@@ -29,11 +29,13 @@ type ChunkSessionReader interface {
 // 编译期检查：RedisChunkStore 的 Get 和接口对不上时，这里直接编译失败。
 var _ ChunkSessionReader = (*RedisChunkStore)(nil)
 
-// ChunkLeftover 是一个可以删掉的分片目录：它的会话已经结束，API 不会再读里面的分片。
+// ChunkLeftover 是一个可以删掉的分片目录（或者对象存储里的一次分片上传）：它的会话已经结束，API 不会再读里面的分片。
 type ChunkLeftover struct {
 	ID      string    // 会话 ID，也是目录名
 	Reason  string    // ChunkLeftoverGone 或 ChunkLeftoverCompleted
-	ModTime time.Time // 目录最后一次改动的时间。
+	ModTime time.Time // 目录最后一次改动的时间；在对象存储里时是开始上传的时间
+	// ObjectUpload 是对象存储给这次分片上传的编号；分片在磁盘上时是空的。
+	ObjectUpload string
 }
 
 // ChunkCleanupService 删除会话已经结束、却还留在磁盘上的分片目录 (取消、过期或合并后还没删掉的目录)

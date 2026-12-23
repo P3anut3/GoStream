@@ -24,14 +24,16 @@ func TestHealthRoutesMySQLIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal("health HTTP request failed")
 		}
-		assertProbeResponse(t, response, wantCode, status, path == "/readyz")
+		assertProbeResponse(t, response, wantCode, status, path != "/healthz")
 	}
 	probe("/healthz", 200, "ok")
 	probe("/readyz", 200, "ok")
-	// Close only this test's pool: readiness must follow the database, liveness must not.
+	probe("/healthz/mysql", 200, "ok")
+	// Close only this test's pool: the MySQL probe must follow the database, the other two must not.
 	if err := pool.Close(); err != nil {
 		t.Fatal(err)
 	}
-	probe("/readyz", 503, "not_ready")
+	probe("/healthz/mysql", 503, "not_ready")
+	probe("/readyz", 200, "ok")
 	probe("/healthz", 200, "ok")
 }

@@ -335,7 +335,7 @@ func TestRunMixLadderStopsOnOneSlowKind(t *testing.T) {
 	data := ladderData()
 	cfg := ladderConfig(t, database, server, secret)
 	cfg.step, cfg.stopP99, cfg.mixSteps = time.Second, 100*time.Millisecond, []int{200, 1000, 4000}
-	results, err := runMixLadder(ctx, cfg, server.Client(), data, io.Discard)
+	results, err := runMixLadder(ctx, cfg, server.Client(), data, len(data.visitors)*len(data.videos)/2, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,7 +76,8 @@ func runMix(args []string) error {
 	if err != nil {
 		return err
 	}
-	results, err := runMixLadder(ctx, cfg, client, data, os.Stderr)
+	// The mix's likes start halfway through the pairs, far from those a ramp in the same database used.
+	results, err := runMixLadder(ctx, cfg, client, data, len(data.visitors)*len(data.videos)/2, os.Stderr)
 	if err != nil {
 		return err
 	}
@@ -171,11 +172,10 @@ func mixSend(client *http.Client, calls []mixCall) indexedSend {
 }
 
 // runMixLadder raises the mixed workload step by step until a step is more than the API can take: the
-// whole step by the usual rules, or any one kind with a p99 over stopP99. The mix's likes start halfway
-// through the pairs, far from those a ramp in the same database used.
-func runMixLadder(ctx context.Context, cfg *capacityConfig, client *http.Client, data capacityData, progress io.Writer) ([]mixStep, error) {
+// whole step by the usual rules, or any one kind with a p99 over stopP99. likes is the number of the first
+// like it sends (see likePair).
+func runMixLadder(ctx context.Context, cfg *capacityConfig, client *http.Client, data capacityData, likes int, progress io.Writer) ([]mixStep, error) {
 	pop := newPopularity(data.videos, cfg.zipfS, cfg.seed)
-	likes := len(data.visitors) * len(data.videos) / 2
 	var results []mixStep
 	for n, target := range cfg.mixSteps {
 		tokens, err := signTokens(data.visitors, data.sessions, cfg.secret)

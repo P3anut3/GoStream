@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // ChunkStore 保存分片上传的会话；RedisChunkStore 是它的实现，测试里可以换成假的。
@@ -62,29 +61,10 @@ func NewChunkService(store ChunkStore, uploads UploadRecorder, dir, videoDir str
 
 // Start 检查要上传的文件，为 userID 创建上传会话。分片大小、片数和过期时间都由服务端决定。
 func (s *ChunkService) Start(ctx context.Context, userID uint64, filename string, size int64, digest string) (ChunkSession, error) {
-	filename = strings.TrimSpace(filename)
-	if !strings.EqualFold(filepath.Ext(filename), ".mp4") || utf8.RuneCountInString(filename) > maxChunkFilenameLength {
-		return ChunkSession{}, ErrInvalidFilename
-	}
-	if size < 1 || size > MaxChunkedUploadSize {
-		return ChunkSession{}, ErrInvalidFileSize
-	}
-	// spark-md5 算出来的是小写；统一成小写，合并后比较时就不用再管大小写。
-	digest = strings.ToLower(digest)
-	if !isLowerHex32(digest) {
-		return ChunkSession{}, ErrInvalidMD5
-	}
 	now := s.now()
-	session := ChunkSession{
-		ID:        newChunkSessionID(),
-		UserID:    userID,
-		Filename:  filename,
-		Size:      size,
-		ChunkSize: ChunkSize,
-		Chunks:    chunkCount(size),
-		MD5:       digest,
-		ExpiresAt: now.Add(ChunkSessionTTL),
-		State:     ChunkStateUploading,
+	session, err := newChunkSession(userID, filename, size, digest, now)
+	if err != nil {
+		return ChunkSession{}, err
 	}
 	if err := s.store.Create(ctx, session, now); err != nil {
 		return ChunkSession{}, err
@@ -95,18 +75,7 @@ func (s *ChunkService) Start(ctx context.Context, userID uint64, filename string
 // Status 返回 userID 自己的会话和已经收到的分片，页面刷新后靠它续传。
 // 别人的会话和不存在的会话一样返回 ErrChunkSessionNotFound，不让人试探哪些 ID 存在。
 func (s *ChunkService) Status(ctx context.Context, userID uint64, id string) (ChunkSession, error) {
-	// 先检查格式：格式不对就不用查 Redis，也拼不出别的键（比如在 ID 后面加 ":chunks"）。
-	if !isLowerHex32(id) {
-		return ChunkSession{}, ErrChunkSessionNotFound
-	}
-	session, err := s.store.Get(ctx, id)
-	if err != nil {
-		return ChunkSession{}, err
-	}
-	if session.UserID != userID {
-		return ChunkSession{}, ErrChunkSessionNotFound
-	}
-	return session, nil
+	return ownChunkSession(ctx, s.store, userID, id)
 }
 
 // UploadChunk 保存 userID 上传的第 index 片：先写文件，写好了再在位图里记下。

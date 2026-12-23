@@ -29,10 +29,11 @@ jobs:
           if [ -n "$files" ]; then printf '%s\n' "$files"; exit 1; fi
       - run: go vet ./...
       - run: go test -race ./...
-      - run: go build ./cmd/server ./cmd/cleanup-uploads ./cmd/worker
+      - run: go build ./cmd/server ./cmd/cleanup-uploads ./cmd/copy-media ./cmd/worker ./cmd/rollout
 
-  # The same tests with a disposable MySQL and RabbitMQ, so the integration tests run too (each
-  # MySQL test makes a database of its own). scripts/integration-test.sh does this locally.
+  # The same tests with a disposable MySQL, RabbitMQ and object storage, so the integration tests run too
+  # (each MySQL test makes a database of its own, each storage test a bucket). scripts/integration-test.sh
+  # does this locally.
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -65,8 +66,13 @@ jobs:
       # interpolateParams as in compose.yaml: the tests send queries the way the API does.
       GOSTREAM_TEST_MYSQL_DSN: "root@tcp(127.0.0.1:3306)/?parseTime=true&interpolateParams=true"
       GOSTREAM_TEST_AMQP_URL: "amqp://test:test@127.0.0.1:5672/"
+      GOSTREAM_TEST_S3_ENDPOINT: "http://127.0.0.1:8333"
+      GOSTREAM_TEST_S3_ACCESS_KEY: test
+      GOSTREAM_TEST_S3_SECRET_KEY: test-secret-of-ci
     steps:
       - uses: actions/checkout@v7
+      # Not among the services above: those cannot be given the server's options.
+      - run: bash scripts/start-test-storage.sh storage 8333
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -99,7 +105,7 @@ jobs:
       - name: Build the API image
         run: docker build -t gostream-api:dev .
       - name: Pull the service images
-        run: for image in mysql:8.4.9 redis:8-alpine rabbitmq:4.2-management; do docker pull "$image"; done
+        run: for image in mysql:8.4.9 redis:8-alpine rabbitmq:4.2-management haproxy:3.2-alpine chrislusf/seaweedfs:4.59; do docker pull "$image"; done
       - name: Container and Compose acceptance
         env:
           GOSTREAM_DOCKER_TEST: "1"

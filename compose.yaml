@@ -64,13 +64,87 @@ services:
       retries: 18
       start_period: 20s
 
+  # The uploaded videos and covers, behind the S3 protocol (SeaweedFS). Every API instance sees the same
+  # files, and their bytes do not pass through the API: pages send the chunks here and players read from
+  # here, both through the gateway, which lets nothing else through. Nothing is published on the host.
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    restart: unless-stopped
+    # One process with all its parts in it. The parts have no passwords, so they listen on 127.0.0.1 only;
+    # other containers reach nothing but the S3 port, 8333. Telemetry is on by default and would report to
+    # the project's server. preStopSeconds: there is no other storage server that would have to notice.
+    # electionTimeout: after a restart it waits this long for other masters, of which there are none (default
+    # 10 s). Files can be read 2 seconds after a restart; writing waits 15 seconds more, for all the volumes
+    # to report, and the uploads of that time wait with it.
+    command:
+      - server
+      - -dir=/data
+      - -ip=127.0.0.1
+      - -s3
+      - -s3.ip.bind=0.0.0.0
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -s3.iam=false
+      - -s3.port.iceberg=0
+      - -s3.port.lance=0
+      - -filer.disableHttp
+      - -master.telemetry=false
+      - -master.electionTimeout=1s
+      - -master.volumeSizeLimitMB=1024
+      - -volume.max=0
+      - -volume.preStopSeconds=0
+    configs:
+      - source: storage_identities
+        target: /etc/seaweedfs/s3.json
+    volumes:
+      - storage_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+      start_interval: 1s
+
+  # The only way in for browsers. It shares the requests out among the API instances, asks each one every
+  # second whether it takes new requests, and stops sending them to one that is stopping, frozen or dead.
+  # Videos, covers and signed chunk uploads go straight to the storage.
+  # The settings are explained in gateway/haproxy.cfg and docs/learning/28_multiple_instances.md.
+  gateway:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    # Longer than hard-stop-after in haproxy.cfg.
+    stop_grace_period: 35s
+    ports:
+      - "127.0.0.1:${COMPOSE_API_PORT:-19080}:8080"
+      # The status page, /metrics and /healthz: for this machine only.
+      - "127.0.0.1:${COMPOSE_GATEWAY_ADMIN_PORT:-18404}:8404"
+    volumes:
+      - ./gateway/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    # Healthy means that at least one API instance takes requests.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+      start_interval: 1s
+
+  # Two identical instances behind the gateway. Nothing is kept in only one of them (cmd/server/instance.go),
+  # so any of them can be stopped or replaced at any time. "docker compose up" replaces all of them at once;
+  # to release a new version without an interruption use "go run ./cmd/rollout".
   api:
-    image: gostream-api:dev
+    image: ${COMPOSE_API_IMAGE:-gostream-api:dev}
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    stop_grace_period: 10s
+    deploy:
+      replicas: ${COMPOSE_API_REPLICAS:-2}
+    # Longer than GOSTREAM_DRAIN_DELAY + GOSTREAM_SHUTDOWN_TIMEOUT.
+    stop_grace_period: 70s
     environment:
       # interpolateParams: the driver escapes a query's arguments into the SQL and sends one statement,
       # instead of preparing, executing and closing it on the server. utf8mb4 is a charset for which
@@ -87,16 +161,34 @@ services:
       # RabbitMQ to start: until it is connected, and whenever RabbitMQ is away, it writes likes itself.
       GOSTREAM_AMQP_URL: "amqp://${COMPOSE_RABBITMQ_USER:-gostream}:${COMPOSE_RABBITMQ_PASSWORD:?Run scripts/init-compose-env.ps1 first}@rabbitmq:5672/"
       GOSTREAM_HTTP_ADDR: 0.0.0.0:8080
+      # Every request comes from the gateway, which has a private address of this network and writes the
+      # client's real address into X-Forwarded-For. No other way leads to port 8080: it is not published.
+      GOSTREAM_TRUSTED_PROXIES: 172.16.0.0/12,192.168.0.0/16
+      # On SIGTERM /readyz says 503; the gateway, which asks every second, has noticed long before the port
+      # closes 3 seconds later. Then the requests in progress (an upload, say) get up to a minute.
+      GOSTREAM_DRAIN_DELAY: 3s
+      GOSTREAM_SHUTDOWN_TIMEOUT: 60s
+      # MySQL takes 151 connections (its default). During a release there is one instance more, so
+      # (2 + 1) x 40 + 10 for the worker = 130 fits; config.yaml's 50 for each would be 160.
+      GOSTREAM_DB_MAX_OPEN_CONNS: ${COMPOSE_API_DB_CONNS:-40}
+      GOSTREAM_DB_MAX_IDLE_CONNS: ${COMPOSE_API_DB_CONNS:-40}
+      # Uploaded files go into the storage. The signatures in the chunk addresses are made for the host
+      # storage:8333, which the gateway puts back; the page sees only a path.
+      GOSTREAM_S3_ENDPOINT: http://storage:8333
+      GOSTREAM_S3_BUCKET: gostream-media
+      GOSTREAM_S3_ACCESS_KEY: gostream-api
+      GOSTREAM_S3_SECRET_KEY: ${COMPOSE_STORAGE_SECRET_KEY:?Run scripts/init-compose-env.ps1 once more, it adds this setting}
+      # Files from before the storage; only gostream-copy-media reads them.
       GOSTREAM_VIDEO_DIR: /app/uploads/videos
       GOSTREAM_COVER_DIR: /app/uploads/covers
       GOSTREAM_CHUNK_DIR: /app/uploads/chunks
       # Debug port: /metrics and /debug/pprof. Inside the container it listens on every interface so
       # that other services on this network (Prometheus, later) can reach api:6060; on the host it is
-      # published on 127.0.0.1 only, never on the LAN.
+      # published on 127.0.0.1 only, never on the LAN. Every instance gets a port of its own from the
+      # range; "docker compose port --index 2 api 6060" tells which.
       GOSTREAM_DEBUG_ADDR: 0.0.0.0:6060
     ports:
-      - "127.0.0.1:${COMPOSE_API_PORT:-19080}:8080"
-      - "127.0.0.1:${COMPOSE_API_DEBUG_PORT:-16060}:6060"
+      - "127.0.0.1:${COMPOSE_API_DEBUG_PORTS:-16060-16069}:6060"
     volumes:
       - uploads_data:/app/uploads
     depends_on:
@@ -107,12 +199,16 @@ services:
       # but login and token refresh answer 503 until it is back.
       redis:
         condition: service_healthy
+      # Also only the order: without the storage uploads answer 503 and videos do not play, the rest works.
+      storage:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:8080/readyz"]
       interval: 5s
       timeout: 3s
       retries: 12
-      start_period: 10s
+      start_period: 15s
+      start_interval: 1s
 
   # Worker: writes the likes that the API put into RabbitMQ to MySQL, sends the like and comment events
   # in outbox_events to RabbitMQ, turns them into the authors' notifications and the videos' like counts,
@@ -121,7 +217,7 @@ services:
   # with backoff while MySQL or RabbitMQ is unavailable and stops cleanly on SIGTERM. It needs no
   # ports and none of the API's signing secrets.
   worker:
-    image: gostream-api:dev
+    image: ${COMPOSE_API_IMAGE:-gostream-api:dev}
     entrypoint: ["/app/gostream-worker"]
     restart: unless-stopped
     stop_grace_period: 10s
@@ -140,8 +236,21 @@ services:
       redis:
         condition: service_healthy
 
+# Who may do what in the storage. The API may do everything in its one bucket and nothing elsewhere. Reading a
+# file needs no key, because the pages are public; the gateway passes on only plain reads of single files.
+configs:
+  storage_identities:
+    content: |
+      {"identities": [
+        {"name": "api",
+         "credentials": [{"accessKey": "gostream-api", "secretKey": "${COMPOSE_STORAGE_SECRET_KEY:?Run scripts/init-compose-env.ps1 once more, it adds this setting}"}],
+         "actions": ["Read:gostream-media", "Write:gostream-media", "List:gostream-media", "Admin:gostream-media"]},
+        {"name": "anonymous", "actions": ["Read:gostream-media"]}
+      ]}
+
 volumes:
   mysql_data:
   redis_data:
   rabbitmq_data:
+  storage_data:
   uploads_data:

@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -71,7 +70,7 @@ func (h *Handler) UploadCover(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "读取封面失败"})
 		return
 	}
-	savedName, err := saveMedia(src, h.CoverDir, extension)
+	savedName, err := h.files().Save(ctx, "cover", extension, src)
 	if err != nil {
 		slog.ErrorContext(c.Request.Context(), "保存封面失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存封面失败"})
@@ -81,9 +80,7 @@ func (h *Handler) UploadCover(c *gin.Context) {
 	err = h.DB.WithContext(ctx).Select("UserID", "SavedName", "FileType").Create(&record).Error
 	if err != nil {
 		slog.ErrorContext(c.Request.Context(), "保存封面上传记录失败", "error", err)
-		if removeErr := os.Remove(filepath.Join(h.CoverDir, savedName)); removeErr != nil {
-			slog.ErrorContext(c.Request.Context(), "清理封面失败", "error", removeErr)
-		}
+		h.discardFile(ctx, "cover", savedName)
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存封面上传记录失败"})
 		return
 	}

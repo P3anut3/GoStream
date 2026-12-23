@@ -16,7 +16,7 @@ func TestParseOptions(t *testing.T) {
 	if len(o.drills) != len(drills) || o.d != normalDurations || !reflect.DeepEqual(o.compose.files, []string{"compose.yaml"}) {
 		t.Errorf("defaults: %d drills, %+v, files %q", len(o.drills), o.d, o.compose.files)
 	}
-	o, err = parseOptions(append(base, "-quick", "-drills", "mysql-lock, redis-stop", "-compose-files", "compose.yaml,compose.extra.yaml"), io.Discard)
+	o, err = parseOptions(append(base, "-quick", "-drills", "mysql-lock, redis-stop", "-compose-files", "compose.yaml,compose.extra.yaml", "-rollout", "bin/rollout"), io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,8 +24,14 @@ func TestParseOptions(t *testing.T) {
 	for _, d := range o.drills {
 		names = append(names, d.name)
 	}
-	if o.d != quickDurations || !reflect.DeepEqual(names, []string{"redis-stop", "mysql-lock"}) || len(o.compose.files) != 2 {
-		t.Errorf("quick, two drills in the program's order, two files: %+v %q %q", o.d, names, o.compose.files)
+	if o.d != quickDurations || !reflect.DeepEqual(names, []string{"redis-stop", "mysql-lock"}) || len(o.compose.files) != 2 || o.rollout != "bin/rollout" {
+		t.Errorf("quick, two drills in the program's order, two files, the release tool: %+v %q %q %q", o.d, names, o.compose.files, o.rollout)
+	}
+	// The drills that read the metrics of a single instance come before those that start a second one.
+	for i, d := range drills {
+		if want := i >= len(drills)-4; strings.HasPrefix(d.name, "api-") != want {
+			t.Errorf("drill %d is %s: the drills on instances must be the last four", i+1, d.name)
+		}
 	}
 
 	refused := map[string][]string{

@@ -4,9 +4,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+// isEmpty tells whether a failed load gave back nothing at all.
+func isEmpty(cfg Config) bool { return reflect.DeepEqual(cfg, Config{}) }
 
 func writeConfigFixture(t *testing.T, content string) string {
 	t.Helper()
@@ -57,7 +61,7 @@ func TestLoadRejectsInvalidYAML(t *testing.T) {
 			if err == nil {
 				t.Fatal("无效 YAML 应被拒绝")
 			}
-			if cfg != (Config{}) {
+			if !isEmpty(cfg) {
 				t.Fatal("加载失败不应返回部分配置")
 			}
 			if strings.Contains(err.Error(), "config-test-private-marker") {
@@ -72,7 +76,7 @@ func TestLoadMissingFile(t *testing.T) {
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("应保留文件不存在的错误原因，实际: %v", err)
 	}
-	if cfg != (Config{}) {
+	if !isEmpty(cfg) {
 		t.Fatal("文件读取失败不应返回可用配置")
 	}
 }
@@ -134,7 +138,7 @@ func TestLoadRedisIsOptionalAndPasswordComesFromEnvironment(t *testing.T) {
 	}
 	// A password written into YAML is rejected instead of silently used.
 	cfg, err = Load(writeConfigFixture(t, base+"redis:\n  addr: \"redis:6379\"\n  password: config-test-private-marker\n"))
-	if err == nil || cfg != (Config{}) || strings.Contains(err.Error(), "config-test-private-marker") {
+	if err == nil || !isEmpty(cfg) || strings.Contains(err.Error(), "config-test-private-marker") {
 		t.Fatalf("a YAML Redis password must be rejected without echoing it: %v", err)
 	}
 }

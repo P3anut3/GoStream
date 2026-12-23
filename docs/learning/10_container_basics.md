@@ -41,12 +41,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /out/gostream ./gostream
-COPY --from=frontend /web/dist/ ./web/dist/
-COPY internal/config/config.yaml ./internal/config/config.yaml
+COPY --chown=10001:10001 --from=builder /out/gostream ./gostream
+COPY --chown=10001:10001 --from=frontend /web/dist/ ./web/dist/
+COPY --chown=10001:10001 internal/config/config.yaml ./internal/config/config.yaml
 
 RUN mkdir -p uploads/videos uploads/covers \
-    && chown -R 10001:10001 /app
+    && chown 10001:10001 . \
+    && chown -R 10001:10001 uploads
 
 ENV GIN_MODE=release \
     TZ=Asia/Shanghai \
@@ -66,6 +67,7 @@ ENTRYPOINT ["/app/gostream"]
 - 第二个 FROM 开始运行阶段，仅复制编译结果、web、YAML；最终镜像不保留 builder 中的 Go 工具链和整份源码。
 - ca-certificates 用于 TLS 根证书；tzdata 配合 TZ 让 Local 时区与当前学习环境一致；curl 为后续容器探测准备。
 - WORKDIR /app 与 main 当前相对路径一致：可找到 /app/internal/config/config.yaml 和 /app/web。
+- 归属在复制的时候就写好（`COPY --chown`），不要复制完再 `chown -R`。镜像是一层一层存的，每条指令一层，前面的层不能改；复制完再改归属，新的一层里就要把这些文件整个再存一遍。原来就是这样写的，2026-12-23 才发现：四个程序一共 174 MB，存了两遍。改掉以后镜像从 650 MB 变成 392 MB，里面的文件、归属、权限一样都没变。看每一层多大用 `docker history <镜像>`。
 - USER 10001:10001 以普通 UID/GID 运行；提前创建并授予上传目录写权限。后续挂载的卷仍需按实际权限验证。
 - 监听 0.0.0.0:8080 让容器网络能访问 API；容器内的 127.0.0.1 只指向容器自身。
 - EXPOSE 是端口说明，不会自动把端口发布到 Windows 主机；后续运行参数/Compose 才设置主机映射。
@@ -83,7 +85,7 @@ cmd/server/container_integration_test.go 的 TestContainerAPIIntegration 已显�
 - 项目 schema 以只读文件挂载到测试 MySQL 的初始化目录，仅创建测试容器中的业务表。保留本机 MySQL 和原有 redis 停止容器。
 - 实际 UID 为 10001，工作目录 /app；二进制、web、YAML、证书及时区存在，时区为 +0800；运行镜像没有 /app/.env、用户 Service 源码和 Go 编译器。
 - 注册、登录、视频/PNG 封面上传至 /app/test-media 自定义目录、发布和详情通过；文件字节与上传内容一致，Range 返回 206。MP4 是类型识别测试字节，不用于证明浏览器解码播放。
-- 停止测试 MySQL 后，API 保持存活，/readyz 为 503、/healthz 为 200；重启 MySQL 并等待就绪后，/readyz 恢复 200，原作品仍可读取。
+- 停止测试 MySQL 后，API 保持存活，/readyz 为 503、/healthz 为 200；重启 MySQL 并等待就绪后，/readyz 恢复 200，原作品仍可读取。（2026-12-23 起 /readyz 不再查 MySQL，这项检查改成看 /healthz/mysql，原因见[多个 API 实例](28_multiple_instances.md)第 4 节。）
 - 首轮使用显式 SIGINT；补入 SIGTERM 并重建后，测试改为默认 docker stop，退出码为 0（约 25 秒完成整组测试）。尚未覆盖耗时请求排空。
 - 使用测试清理函数移除本轮容器、私有网络和 MySQL 匿名卷，退出后再次确认没有带 gostream.smoke 标签的测试网络或容器。镜像和构建缓存保留，原 redis 容器仍为原来的停止状态。
 

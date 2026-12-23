@@ -183,6 +183,7 @@ type uploadTestStore struct {
 	userID         int64
 	calls          int
 	fail           bool
+	exists         func(name string) bool // where the files are, when they are not in dir
 }
 
 func (s *uploadTestStore) Connect(context.Context) (driver.Conn, error) {
@@ -226,7 +227,11 @@ func (c *uploadTestConn) ExecContext(_ context.Context, query string, args []dri
 	if !ok || filepath.Base(name) != name {
 		return nil, errors.New("invalid stored filename")
 	}
-	if _, err := os.Stat(filepath.Join(s.dir, name)); err != nil {
+	if s.exists != nil {
+		if !s.exists(name) {
+			return nil, errors.New("the record comes before its file")
+		}
+	} else if _, err := os.Stat(filepath.Join(s.dir, name)); err != nil {
 		return nil, err
 	}
 	if s.fail {

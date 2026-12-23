@@ -142,6 +142,22 @@ func TestDoSendsJSONAndDecodes(t *testing.T) {
 	}
 }
 
+func TestDoSendsAndReadsRawBytes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != "" {
+			http.Error(w, "a type nobody gave", http.StatusBadRequest)
+			return
+		}
+		io.Copy(w, r.Body)
+	}))
+	t.Cleanup(server.Close)
+	var out []byte
+	status, err := newAPIClient(server.URL).do(context.Background(), call{method: http.MethodPut, path: "/", body: []byte("\x00 not \"JSON\""), out: &out})
+	if err != nil || status != http.StatusOK || string(out) != "\x00 not \"JSON\"" {
+		t.Errorf("do = %d, %v, %q", status, err, out)
+	}
+}
+
 func TestDoReportsTimeoutsAndRefusals(t *testing.T) {
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {

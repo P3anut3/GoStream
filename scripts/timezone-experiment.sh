@@ -28,12 +28,15 @@ root_password=$(hex 16)
 redis_password=$(hex 16)
 jwt_secret=$(hex 32)
 {
-  for port in API API_DEBUG MYSQL REDIS AMQP RABBITMQ_UI; do echo "COMPOSE_${port}_PORT=0"; done
+  echo "COMPOSE_API_REPLICAS=1"
+  echo "COMPOSE_API_DEBUG_PORTS=0"
+  for port in API GATEWAY_ADMIN MYSQL REDIS AMQP RABBITMQ_UI; do echo "COMPOSE_${port}_PORT=0"; done
   echo "COMPOSE_RABBITMQ_USER=gostream"
   echo "COMPOSE_MYSQL_ROOT_PASSWORD=$root_password"
   echo "COMPOSE_MYSQL_PASSWORD=$(hex 16)"
   echo "COMPOSE_REDIS_PASSWORD=$redis_password"
   echo "COMPOSE_RABBITMQ_PASSWORD=$(hex 16)"
+  echo "COMPOSE_STORAGE_SECRET_KEY=$(hex 16)"
   echo "JWT_SECRET=$jwt_secret"
   echo "GOSTREAM_FEED_CURSOR_SECRET=$(hex 32)"
 } > "$work/compose.env"
@@ -56,7 +59,7 @@ esac
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/feedbench" ./cmd/feedbench
 
 compose config --quiet
-echo "starting $project: mysql, redis, api" >&2
+echo "starting $project: mysql, redis, storage, api" >&2
 compose up --detach --wait --wait-timeout 180 --no-build --pull never api > /dev/null 2>&1
 
 host_path() { if command -v cygpath > /dev/null; then cygpath -w "$1"; else echo "$1"; fi; }

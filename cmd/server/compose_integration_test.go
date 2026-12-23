@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -47,10 +48,12 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	project := "gostream-compose-test-" + randomHex()[:12]
 	mqPassword := randomHex()
 	envPath := filepath.Join(t.TempDir(), "compose.env")
-	content := "COMPOSE_API_PORT=0\nCOMPOSE_API_DEBUG_PORT=0\nCOMPOSE_MYSQL_PORT=0\nCOMPOSE_REDIS_PORT=0\nCOMPOSE_AMQP_PORT=0\nCOMPOSE_RABBITMQ_UI_PORT=0\nCOMPOSE_RABBITMQ_USER=gostream\n"
+	// GOSTREAM_DOCKER_IMAGE tests another image and leaves the development tag alone.
+	apiImage := cmp.Or(os.Getenv("GOSTREAM_DOCKER_IMAGE"), "gostream-api:dev")
+	content := "COMPOSE_API_IMAGE=" + apiImage + "\nCOMPOSE_API_PORT=0\nCOMPOSE_API_DEBUG_PORTS=0\nCOMPOSE_GATEWAY_ADMIN_PORT=0\nCOMPOSE_MYSQL_PORT=0\nCOMPOSE_REDIS_PORT=0\nCOMPOSE_AMQP_PORT=0\nCOMPOSE_RABBITMQ_UI_PORT=0\nCOMPOSE_RABBITMQ_USER=gostream\n"
 	for key, value := range map[string]string{
 		"COMPOSE_MYSQL_ROOT_PASSWORD": randomHex(), "COMPOSE_MYSQL_PASSWORD": randomHex(), "COMPOSE_REDIS_PASSWORD": randomHex(),
-		"COMPOSE_RABBITMQ_PASSWORD": mqPassword, "JWT_SECRET": randomHex(), "GOSTREAM_FEED_CURSOR_SECRET": randomHex(),
+		"COMPOSE_STORAGE_SECRET_KEY": randomHex(), "COMPOSE_RABBITMQ_PASSWORD": mqPassword, "JWT_SECRET": randomHex(), "GOSTREAM_FEED_CURSOR_SECRET": randomHex(),
 	} {
 		content += key + "=" + value + "\n"
 	}
@@ -80,7 +83,7 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	for _, image := range []string{"gostream-api:dev", "mysql:8.4.9", "redis:8-alpine", "rabbitmq:4.2-management"} {
+	for _, image := range []string{apiImage, "mysql:8.4.9", "redis:8-alpine", "rabbitmq:4.2-management", "haproxy:3.2-alpine", "chrislusf/seaweedfs:4.59"} {
 		run(false, "image", "inspect", "--format", "{{.Id}}", image)
 	}
 	selector := "label=com.docker.compose.project=" + project
@@ -102,24 +105,39 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Helper()
 		run(true, "up", "--detach", "--wait", "--wait-timeout", "180", "--no-build", "--pull", "never")
 	}
-	endpoint := func(service, port string) string {
+	endpoint := func(service, port string, options ...string) string {
 		t.Helper()
-		address := run(true, "port", service, port)
+		address := run(true, append(append([]string{"port"}, options...), service, port)...)
 		if !strings.HasPrefix(address, "127.0.0.1:") || strings.Contains(address, "\n") {
 			t.Fatal("test port must use loopback only")
 		}
 		return "http://" + address
 	}
-	t.Log("starting isolated Compose project and waiting for four healthy services")
+	t.Log("starting isolated Compose project and waiting for six healthy services")
 	up()
-	for _, service := range []string{"api", "mysql", "redis", "rabbitmq"} {
-		id := run(true, "ps", "-q", service)
-		if run(false, "inspect", "--format", "{{.State.Health.Status}}", id) != "healthy" {
-			t.Fatalf("%s is not healthy", service)
+	for service, instances := range map[string]int{"gateway": 1, "api": 2, "storage": 1, "mysql": 1, "redis": 1, "rabbitmq": 1} {
+		ids := strings.Fields(run(true, "ps", "-q", service))
+		if len(ids) != instances {
+			t.Fatalf("%s must run %d times, got %d", service, instances, len(ids))
+		}
+		for _, id := range ids {
+			if run(false, "inspect", "--format", "{{.State.Health.Status}}", id) != "healthy" {
+				t.Fatalf("%s is not healthy", service)
+			}
 		}
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	apiBase, mqBase := endpoint("api", "8080"), endpoint("rabbitmq", "15672")
+	// Everything a browser asks for goes to the gateway, which picks one of the two API instances.
+	apiBase, mqBase := endpoint("gateway", "8080"), endpoint("rabbitmq", "15672")
+	for _, id := range strings.Fields(run(true, "ps", "-q", "api", "storage")) {
+		// Only the gateway leads in: the API trusts the client address that the gateway writes, and the storage
+		// must not be asked for anything but single files.
+		for _, port := range []string{"8080", "8333"} {
+			if published := run(false, "inspect", "--format", `{{range index .NetworkSettings.Ports "`+port+`/tcp"}}{{.HostPort}}{{end}}`, id); published != "" {
+				t.Fatalf("port %s must not be published, got %q", port, published)
+			}
+		}
+	}
 	if os.Getenv("GOSTREAM_COMPOSE_BROWSER_TEST") == "1" {
 		// Browser tests target only this disposable project, never the dev stack.
 		cmd := exec.CommandContext(ctx, "node", "node_modules/@playwright/test/cli.js", "test")
@@ -170,6 +188,8 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	request(apiBase, "GET", "/healthz", "", nil, "", 200, false)
 	request(apiBase, "GET", "/readyz", "", nil, "", 200, false)
+	request(apiBase, "GET", "/healthz/mysql", "", nil, "", 200, false)
+	request(endpoint("gateway", "8404"), "GET", "/healthz", "", nil, "", 200, false)
 	if !strings.Contains(string(request(apiBase, "GET", "/", "", nil, "", 200, false)), "GoStream") {
 		t.Fatal("frontend asset missing")
 	}
@@ -230,7 +250,7 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if err := json.Unmarshal(jsonRequest(mqBase, "POST", "/api/exchanges/%2F/compose-fixture/publish", "", map[string]any{"properties": map[string]any{"delivery_mode": 2}, "routing_key": "fixture", "payload": "persistent-message", "payload_encoding": "string"}, 200, true), &routed); err != nil || !routed.Routed {
 		t.Fatal("RabbitMQ test message was not routed")
 	}
-	t.Log("four services healthy; non-root upload, publish, Redis auth/write and durable RabbitMQ message verified")
+	t.Log("all services healthy; upload, publish, Redis auth/write and durable RabbitMQ message verified")
 
 	// The worker turns outbox events into notifications: another account likes the video, and
 	// the author gets a like notification while the notifications queue drains.
@@ -256,23 +276,37 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	// The API does not wait for RabbitMQ to start, so its connection may come a few seconds later. From then
 	// on a like goes into RabbitMQ, and the worker writes it to MySQL.
-	likesAccepted := func(path string) int {
+	// Every instance counts for itself, on a debug port of its own.
+	debugBases := []string{endpoint("api", "6060", "--index", "1"), endpoint("api", "6060", "--index", "2")}
+	metricsOf := func(base string) string {
 		t.Helper()
-		metrics := string(request(endpoint("api", "6060"), "GET", "/metrics", "", nil, "", 200, false))
-		if !strings.Contains(metrics, "\ngostream_like_queue_connected 1\n") {
-			return -1
-		}
-		_, value, _ := strings.Cut(metrics, "\ngostream_likes_accepted_total{path=\""+path+"\"} ")
+		return string(request(base, "GET", "/metrics", "", nil, "", 200, false))
+	}
+	metricValue := func(metrics, name string) (int, bool) {
+		_, value, found := strings.Cut(metrics, "\n"+name+" ")
 		value, _, _ = strings.Cut(value, "\n")
 		n, err := strconv.Atoi(value)
-		if err != nil {
-			t.Fatalf("the debug port's /metrics must count the likes accepted by %s: %v", path, err)
+		return n, found && err == nil
+	}
+	likesAccepted := func(path string) int {
+		t.Helper()
+		sum := 0
+		for _, base := range debugBases {
+			metrics := metricsOf(base)
+			if !strings.Contains(metrics, "\ngostream_like_queue_connected 1\n") {
+				return -1
+			}
+			n, ok := metricValue(metrics, "gostream_likes_accepted_total{path=\""+path+"\"}")
+			if !ok {
+				t.Fatalf("the debug port's /metrics must count the likes accepted by %s", path)
+			}
+			sum += n
 		}
-		return n
+		return sum
 	}
 	for deadline := time.Now().Add(30 * time.Second); likesAccepted("queue") < 0; time.Sleep(250 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the API did not connect to RabbitMQ")
+			t.Fatal("both API instances must connect to RabbitMQ")
 		}
 	}
 	queuedBefore, directBefore := likesAccepted("queue"), likesAccepted("direct")
@@ -290,6 +324,21 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatalf("the fan's like must go through RabbitMQ: %d queued, %d written directly", queued, direct)
 	}
 	t.Log("the API put the fan's like into RabbitMQ and the worker wrote it to MySQL")
+	// Someone who reloads the page closes one stream and opens the next. The gateway passes the end on, so an
+	// instance drops the old stream at once and not at its next heartbeat; a user may hold five per instance. It
+	// also passes on every piece as it comes: by default small ones wait 200 ms for more.
+	fastest := time.Minute
+	for n := range 12 {
+		status, took := reopenStream(ctx, t, apiBase, fanLogin.Token)
+		if status != http.StatusOK {
+			t.Fatalf("notification stream %d, each opened after the one before was closed: status %d", n+1, status)
+		}
+		fastest = min(fastest, took)
+	}
+	if fastest > 150*time.Millisecond {
+		t.Fatalf("the first line of a notification stream took at least %v through the gateway", fastest)
+	}
+	t.Logf("12 notification streams opened and closed in a row; the first line came after %v at best", fastest.Round(100*time.Microsecond))
 	// A stream is authenticated only when it opens, so each heartbeat checks its session again: once
 	// the session is deleted (a logout elsewhere, a stolen refresh token), the stream ends within 25 s.
 	var fanAgain struct {
@@ -362,6 +411,8 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	idRequest.Header.Set("X-Request-ID", requestID)
+	const pretended = "203.0.113.9"
+	idRequest.Header.Set("X-Forwarded-For", pretended) // anybody can write this
 	idResponse, err := client.Do(idRequest)
 	if err != nil {
 		t.Fatal(err)
@@ -388,12 +439,25 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if strings.Contains(run(true, "logs", "--no-log-prefix", "api"), `"path":"/readyz"`) {
 		t.Fatal("healthy probes must not be logged")
 	}
-	t.Log("the request's ID came back in X-Request-ID and its access line is JSON in the API's log; healthy probes are not logged")
+	// The API sees who asked the gateway, not the gateway itself, and not what the client says about itself: rate
+	// limits and logs are about clients.
+	gatewayAddress := run(false, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", run(true, "ps", "-q", "gateway"))
+	if ip, _ := access["client_ip"].(string); ip == "" || ip == gatewayAddress || ip == pretended {
+		t.Fatalf("the access line must have the client's real address, got %q (the gateway is %s, the client pretended to be %s)", access["client_ip"], gatewayAddress, pretended)
+	}
+	t.Log("the request's ID came back in X-Request-ID and its access line is JSON in the API's log, with the client's address; healthy probes are not logged")
 	// The debug port serves /metrics and pprof and is published on the host's loopback only (endpoint
 	// checks that); the public port serves neither. The request above is counted under its route
 	// template, and the Go runtime's and the process's metrics are there too.
-	debugBase := endpoint("api", "6060")
-	metricsText := string(request(debugBase, "GET", "/metrics", "", nil, "", 200, false))
+	// The gateway shares the requests out: both instances get some of twenty.
+	for range 20 {
+		request(apiBase, "GET", "/videos?page=1", "", nil, "", 200, false)
+	}
+	debugBase := debugBases[0]
+	if other := metricsOf(debugBases[1]); !strings.Contains(other, "\n"+`gostream_http_requests_total{method="GET",route="/videos",status="200"} `) {
+		t.Fatal("the second instance must get requests too")
+	}
+	metricsText := metricsOf(debugBase)
 	for _, line := range []string{
 		`gostream_http_requests_total{method="GET",route="/videos",status="200"} `,
 		`gostream_http_request_duration_seconds_bucket{method="GET",route="/videos",le="0.0005"} `,
@@ -403,10 +467,11 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 			t.Fatalf("the debug port's /metrics must show %q", line)
 		}
 	}
-	// The API opened its pool with config.yaml's limit of 50 connections and exports its statistics.
-	if !strings.Contains(metricsText, "\ngo_sql_max_open_connections{db_name=\"gostream\"} 50\n") ||
+	// The API opened its pool with compose.yaml's limit of 40 connections, so that three instances (two and one
+	// more during a release) and the worker fit into MySQL's 151, and exports its statistics.
+	if !strings.Contains(metricsText, "\ngo_sql_max_open_connections{db_name=\"gostream\"} 40\n") ||
 		!strings.Contains(metricsText, "\ngo_sql_max_idle_closed_total{db_name=\"gostream\"} ") {
-		t.Fatal("the debug port's /metrics must show the API's connection pool, limited to 50 by config.yaml")
+		t.Fatal("the debug port's /metrics must show the API's connection pool, limited to 40 by compose.yaml")
 	}
 	// The API's Redis client has the breaker, and with Redis up it is closed and has rejected nothing.
 	if !strings.Contains(metricsText, "\ngostream_redis_breaker_state{state=\"closed\"} 1\n") ||
@@ -485,11 +550,14 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	mysqlValue("INSERT INTO users (username, password_hash) WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 101) SELECT CONCAT('compose_other', i), '!' FROM n")
 	mysqlValue(fmt.Sprintf("INSERT INTO follows (follower_id, followee_id) SELECT %d, id FROM users WHERE username LIKE 'compose_other%%'", fan.ID))
 	request(apiBase, "PUT", fmt.Sprintf("/users/%d/follow", author.ID), fanLogin.Token, nil, "", 204, false)
-	pagesFromInbox := func() string {
+	pagesFromInbox := func() int {
 		t.Helper()
-		_, value, _ := strings.Cut(string(request(debugBase, "GET", "/metrics", "", nil, "", 200, false)), "\ngostream_feed_following_pages_total{source=\"inbox\"} ")
-		value, _, _ = strings.Cut(value, "\n")
-		return value
+		sum := 0
+		for _, base := range debugBases {
+			n, _ := metricValue(metricsOf(base), `gostream_feed_following_pages_total{source="inbox"}`)
+			sum += n
+		}
+		return sum
 	}
 	// followingFromInbox waits until the fan's following feed is exactly the given videos and comes from the inbox.
 	followingFromInbox := func(what string, want ...uint64) {
@@ -508,7 +576,7 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 			for _, v := range page.Videos {
 				got = append(got, v.ID)
 			}
-			return before != "" && pagesFromInbox() != before && slices.Equal(got, want)
+			return pagesFromInbox() > before && slices.Equal(got, want)
 		})
 	}
 	followingFromInbox("the fan's following feed comes from an inbox", published.ID)
@@ -519,7 +587,30 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatal("Compose second publish failed")
 	}
 	followingFromInbox("the worker has pushed the new video into the fan's inbox", pushed.ID, published.ID)
+	// Both instances keep the video in their memory for a few seconds. When one of them deletes it, the other
+	// one hears of it through Redis and does not go on showing it.
+	seen := func(want int) (all bool) {
+		t.Helper()
+		all = true
+		for range 10 {
+			response, err := client.Get(fmt.Sprintf("%s/videos/%d", apiBase, pushed.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			all = all && response.StatusCode == want
+		}
+		return all
+	}
+	if !seen(200) {
+		t.Fatal("the new video must be readable on both instances")
+	}
 	request(apiBase, "DELETE", fmt.Sprintf("/videos/%d", pushed.ID), login.Token, nil, "", 204, false)
+	time.Sleep(200 * time.Millisecond) // far less than the 5 seconds for which an instance keeps a video
+	if !seen(404) {
+		t.Fatal("a video that one instance deleted must be gone from the other one's memory too")
+	}
+	t.Log("a video deleted on one instance was gone from both within 200 ms")
 	followingFromInbox("the deleted video is gone from the fan's following feed", published.ID)
 	t.Log("the fan's following feed comes from an inbox in Redis, into which the worker pushed a new video")
 
@@ -531,31 +622,33 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		Chunks    int    `json:"chunks"`
 		Received  []int  `json:"received"`
 		State     string `json:"state"`
+		Direct    bool   `json:"direct"`
 	}
-	startChunkUpload := func(name string, want int) []byte {
+	startUpload := func(name string, size int, want int) chunkSession {
 		t.Helper()
-		return jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": name, "size": 12 << 20, "md5": strings.Repeat("0123456789abcdef", 2)}, want, false)
+		var session chunkSession
+		data := jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": name, "size": size, "md5": strings.Repeat("0123456789abcdef", 2)}, want, false)
+		if err := json.Unmarshal(data, &session); want == 201 && (err != nil || len(session.SessionID) != 32 || !session.Direct) {
+			t.Fatalf("starting the upload %s failed: %s", name, data)
+		}
+		return session
 	}
-	var chunked chunkSession
-	if err := json.Unmarshal(startChunkUpload("compose-1.mp4", 201), &chunked); err != nil || len(chunked.SessionID) != 32 || chunked.Chunks != 3 {
-		t.Fatal("Compose chunked upload session failed")
+	progress := func(id string) chunkSession {
+		t.Helper()
+		var session chunkSession
+		if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+id, login.Token, nil, "", 200, false), &session); err != nil || session.SessionID != id || session.Received == nil {
+			t.Fatal("Compose chunked upload progress failed")
+		}
+		return session
 	}
-	var second chunkSession
-	if err := json.Unmarshal(startChunkUpload("compose-2.mp4", 201), &second); err != nil || len(second.SessionID) != 32 {
-		t.Fatal("Compose second chunked upload session failed")
+	unfinished := startUpload("compose-1.mp4", 12<<20, 201)
+	second, third := startUpload("compose-2.mp4", 12<<20, 201), startUpload("compose-3.mp4", 12<<20, 201)
+	startUpload("compose-4.mp4", 12<<20, 429)
+	if session := progress(unfinished.SessionID); session.Chunks != 3 || len(session.Received) != 0 || session.State != "uploading" {
+		t.Fatalf("a new upload has received nothing: %+v", session)
 	}
-	var third chunkSession
-	if err := json.Unmarshal(startChunkUpload("compose-3.mp4", 201), &third); err != nil || len(third.SessionID) != 32 {
-		t.Fatal("Compose third chunked upload session failed")
-	}
-	startChunkUpload("compose-4.mp4", 429)
-	var progress chunkSession
-	if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false), &progress); err != nil ||
-		progress.SessionID != chunked.SessionID || progress.Received == nil || len(progress.Received) != 0 || progress.State != "uploading" {
-		t.Fatal("Compose chunked upload progress failed")
-	}
-	request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, fanLogin.Token, nil, "", 404, false)
-	if ttl, err := strconv.Atoi(redis("TTL gostream:upload:v1:session:" + chunked.SessionID)); err != nil || ttl < 86000 || ttl > 86400 {
+	request(apiBase, "GET", "/uploads/sessions/"+unfinished.SessionID, fanLogin.Token, nil, "", 404, false)
+	if ttl, err := strconv.Atoi(redis("TTL gostream:upload:v1:session:" + unfinished.SessionID)); err != nil || ttl < 86000 || ttl > 86400 {
 		t.Fatalf("the chunked upload session must expire in Redis within 24 hours, TTL %d (%v)", ttl, err)
 	}
 	if redis(fmt.Sprintf("ZCARD gostream:upload:v1:user:%d:sessions", author.ID)) != "3" {
@@ -563,51 +656,132 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	t.Log("three chunked upload sessions created in Redis, the fourth refused; another user cannot see them")
 
-	// The chunks go into the uploads volume, written by the API's non-root user: the last chunk of the
-	// 12 MiB upload (2 MiB) is stored and marked, one that does not match its digest is refused, and
-	// cancelling the second upload frees its slot and removes its chunks.
-	putChunk := func(id string, index int, body []byte, digest string, want int) {
+	// The page asks the API for the address of a chunk and sends the chunk there: through the gateway into the
+	// storage, past the API. The storage takes exactly the bytes that the address was signed for.
+	sum := func(data []byte) string {
+		digest := md5.Sum(data)
+		return hex.EncodeToString(digest[:])
+	}
+	chunkAddress := func(id string, index int, digest string) (string, string) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/uploads/sessions/%s/chunks/%d", apiBase, id, index), bytes.NewReader(body))
+		var address struct {
+			URL string `json:"url"`
+			MD5 string `json:"content_md5"`
+		}
+		data := jsonRequest(apiBase, "POST", fmt.Sprintf("/uploads/sessions/%s/parts/%d", id, index), login.Token, map[string]string{"md5": digest}, 200, false)
+		if err := json.Unmarshal(data, &address); err != nil || !strings.HasPrefix(address.URL, "/gostream-media/videos/"+id+".mp4?") || address.MD5 == "" {
+			t.Fatalf("the address of chunk %d: %s", index, data)
+		}
+		return address.URL, address.MD5
+	}
+	// send is a request with headers of its own. It carries a login and a cookie, which the storage must not
+	// get to see: it would take the login for a signature and refuse the request.
+	patient := &http.Client{Timeout: time.Minute} // the first chunk after a restart of the storage waits for it
+	send := func(method, path string, header map[string]string, body []byte) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, apiBase+path, bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("Authorization", "Bearer "+login.Token)
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("X-Chunk-MD5", digest)
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("test HTTP request PUT chunk %d failed", index)
+		req.Header.Set("Cookie", "gostream_refresh=not-for-the-storage")
+		for key, value := range header {
+			req.Header.Set(key, value)
 		}
-		resp.Body.Close()
-		if resp.StatusCode != want {
-			t.Fatalf("PUT chunk %d expected %d, got %d", index, want, resp.StatusCode)
+		resp, err := patient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, strings.SplitN(path, "?", 2)[0], err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, data
+	}
+	putChunk := func(id string, index int, data []byte) {
+		t.Helper()
+		address, digest := chunkAddress(id, index, sum(data))
+		if resp, body := send("PUT", address, map[string]string{"Content-MD5": digest}, data); resp.StatusCode != 200 {
+			t.Fatalf("chunk %d: the storage answered %d %s", index, resp.StatusCode, body)
 		}
 	}
 	lastChunk := bytes.Repeat([]byte("c"), 2<<20)
-	lastSum := md5.Sum(lastChunk)
-	putChunk(chunked.SessionID, 2, lastChunk, hex.EncodeToString(lastSum[:]), 204)
-	putChunk(chunked.SessionID, 2, lastChunk, strings.Repeat("0", 32), 400)
-	putChunk(second.SessionID, 0, lastChunk, hex.EncodeToString(lastSum[:]), 400)
-	receivedChunks := func() []int {
-		t.Helper()
-		var progress chunkSession
-		if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 200, false), &progress); err != nil {
-			t.Fatal("Compose chunked upload progress failed")
+	putChunk(unfinished.SessionID, 2, lastChunk)
+	putChunk(unfinished.SessionID, 2, lastChunk) // sending it again changes nothing
+	address, digest := chunkAddress(unfinished.SessionID, 1, sum(bytes.Repeat([]byte("b"), 5<<20)))
+	damaged := bytes.Repeat([]byte("b"), 5<<20)
+	damaged[100] = 'x'
+	object, signature, _ := strings.Cut(address, "?")
+	otherObject := "/gostream-media/videos/" + second.SessionID + ".mp4"
+	for _, refused := range []struct {
+		what, method, path string
+		header             map[string]string
+		body               []byte
+		want               int
+	}{
+		{"a byte changed on the way", "PUT", address, map[string]string{"Content-MD5": digest}, damaged, 400},
+		{"a chunk of another length", "PUT", address, map[string]string{"Content-MD5": digest}, damaged[1:], 403},
+		{"without the MD5 that was signed", "PUT", address, nil, damaged, 403},
+		{"the address with another object's name", "PUT", otherObject + "?" + signature, map[string]string{"Content-MD5": digest}, damaged, 403},
+		{"another part", "PUT", strings.Replace(address, "partNumber=2", "partNumber=3", 1), map[string]string{"Content-MD5": digest}, damaged, 403},
+		// None of these reaches the storage: the gateway hands them to the API, which knows no such page.
+		{"writing without a signature", "PUT", object, nil, damaged[:10], 404},
+		{"deleting, with a signature", "DELETE", address, nil, nil, 404},
+		{"posting, with a signature", "POST", address, nil, nil, 404},
+		{"reading the bucket's own address", "GET", object, nil, nil, 404},
+		{"listing the bucket", "GET", "/gostream-media/", nil, nil, 404},
+		{"listing the uploads under way", "GET", "/gostream-media/?uploads=", nil, nil, 404},
+		{"listing a directory", "GET", "/media/videos/", nil, nil, 404},
+		{"leaving the directory", "GET", "/media/videos/..%2f..%2fgostream-media%2f", nil, nil, 404},
+		{"a name that is not ours", "GET", "/media/videos/notes.txt", nil, nil, 404},
+		{"overwriting a video", "PUT", upload.PlayURL, nil, damaged[:10], 404},
+		{"deleting a video", "DELETE", upload.PlayURL, nil, nil, 404},
+	} {
+		if resp, body := send(refused.method, refused.path, refused.header, refused.body); resp.StatusCode != refused.want {
+			t.Errorf("%s: %s answered %d, want %d: %.200s", refused.what, refused.method, resp.StatusCode, refused.want, body)
 		}
-		return progress.Received
 	}
-	if received := receivedChunks(); len(received) != 1 || received[0] != 2 {
-		t.Fatalf("the stored chunk must be marked, received %v", received)
+	if t.Failed() {
+		t.FailNow()
 	}
-	if run(true, "exec", "-T", "api", "ls", "/app/uploads/chunks/"+chunked.SessionID) != "2.part" {
-		t.Fatal("the chunk must be in the uploads volume, without a temporary file")
+	// Watching: whole, in ranges, only the headers, and not again when the browser has it. What stands behind
+	// the question mark means nothing here, although the storage would answer it.
+	for _, read := range []struct {
+		method, query string
+		header        map[string]string
+		want          int
+		body          []byte
+	}{
+		{"GET", "", nil, 200, mp4},
+		{"GET", "?acl", nil, 200, mp4},
+		{"GET", "?uploads", nil, 200, mp4},
+		{"GET", "", map[string]string{"Range": "bytes=4-7"}, 206, mp4[4:8]},
+		{"HEAD", "", nil, 200, nil},
+	} {
+		resp, body := send(read.method, upload.PlayURL+read.query, read.header, nil)
+		if resp.StatusCode != read.want || !bytes.Equal(body, read.body) || resp.Header.Get("Content-Type") != "video/mp4" ||
+			resp.Header.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(resp.Header.Get("Cache-Control"), "immutable") {
+			t.Fatalf("%s %s %v: %d, %d bytes, %v", read.method, read.query, read.header, resp.StatusCode, len(body), resp.Header)
+		}
+		if again, _ := send("GET", upload.PlayURL, map[string]string{"If-None-Match": resp.Header.Get("ETag")}, nil); read.want == 200 && again.StatusCode != 304 {
+			t.Fatalf("a video that has not changed: %d, want 304", again.StatusCode)
+		}
+	}
+	if session := progress(unfinished.SessionID); !slices.Equal(session.Received, []int{2}) {
+		t.Fatalf("only the good chunk counts, received %v", session.Received)
+	}
+	// Nothing of all this is on an instance's disk, so an instance can be replaced at any time.
+	for _, instance := range []string{"1", "2"} {
+		if files := run(true, "exec", "-T", "--index", instance, "api", "find", "/app/uploads", "-type", "f"); files != "" {
+			t.Fatalf("instance %s wrote files: %s", instance, files)
+		}
 	}
 	request(apiBase, "DELETE", "/uploads/sessions/"+second.SessionID, fanLogin.Token, nil, "", 404, false)
 	request(apiBase, "DELETE", "/uploads/sessions/"+second.SessionID, login.Token, nil, "", 204, false)
 	request(apiBase, "GET", "/uploads/sessions/"+second.SessionID, login.Token, nil, "", 404, false)
-	startChunkUpload("compose-4.mp4", 201)
-	t.Log("a chunk stored in the uploads volume and marked in Redis, a wrong one refused; cancelling freed a slot")
+	startUpload("compose-4.mp4", 12<<20, 201)
+	t.Log("chunks went through the gateway into the storage; damaged, foreign and unsigned ones were refused; cancelling freed a slot")
 
 	// While the worker is stopped, a new comment waits in the outbox.
 	run(true, "stop", "--timeout", "8", "worker")
@@ -619,14 +793,19 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatal("while the worker is stopped the comment event must wait in the outbox")
 	}
 
-	apiID := run(true, "ps", "-q", "api")
-	run(true, "stop", "--timeout", "8", "api")
-	if run(false, "inspect", "--format", "{{.State.ExitCode}}", apiID) != "0" {
-		t.Fatal("Compose default SIGTERM shutdown failed")
+	apiIDs := strings.Fields(run(true, "ps", "-q", "api"))
+	stopping := time.Now()
+	run(true, "stop", "--timeout", "15", "api")
+	if exits := run(false, append([]string{"inspect", "--format", "{{.State.ExitCode}}"}, apiIDs...)...); exits != "0\n0" {
+		t.Fatalf("both API instances must exit cleanly on SIGTERM, got %q", exits)
+	}
+	// Before they close their port they wait 3 seconds, for the gateway to notice that they are stopping.
+	if took := time.Since(stopping); took < 3*time.Second {
+		t.Fatalf("the API stopped after %v, before the gateway could notice", took)
 	}
 	volumesBefore := strings.Fields(run(false, "volume", "ls", "--filter", selector, "--format", "{{.Name}}"))
-	if len(volumesBefore) != 4 {
-		t.Fatal("expected four project-owned named volumes")
+	if len(volumesBefore) != 5 {
+		t.Fatalf("expected five project-owned named volumes, got %v", volumesBefore)
 	}
 	sort.Strings(volumesBefore)
 	run(true, "down", "--timeout", "10")
@@ -637,40 +816,37 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	}
 	t.Log("containers removed without -v; recreating against retained named volumes")
 	up()
-	apiBase, mqBase = endpoint("api", "8080"), endpoint("rabbitmq", "15672")
-	if run(true, "ps", "-q", "api") == apiID {
-		t.Fatal("persistence test must recreate the API container")
+	apiBase, mqBase = endpoint("gateway", "8080"), endpoint("rabbitmq", "15672")
+	for _, id := range strings.Fields(run(true, "ps", "-q", "api")) {
+		if slices.Contains(apiIDs, id) {
+			t.Fatal("persistence test must recreate the API containers")
+		}
 	}
 	request(apiBase, "GET", "/me", login.Token, nil, "", 200, false)
 	request(apiBase, "GET", fmt.Sprintf("/videos/%d", published.ID), "", nil, "", 200, false)
-	// An unfinished chunked upload outlives the API container: its session is in Redis and its chunks
-	// in the uploads volume, so it can go on where it stopped. Cancelling it then removes its chunks.
-	if received := receivedChunks(); len(received) != 1 || received[0] != 2 {
-		t.Fatalf("after recreation the stored chunk must still be marked, received %v", received)
+	// An unfinished chunked upload outlives the containers: its session is in Redis and its chunks in the
+	// storage, so it can go on where it stopped.
+	if session := progress(unfinished.SessionID); !slices.Equal(session.Received, []int{2}) {
+		t.Fatalf("after recreation the stored chunk must still count, received %v", session.Received)
 	}
-	if run(true, "exec", "-T", "api", "ls", "/app/uploads/chunks/"+chunked.SessionID) != "2.part" {
-		t.Fatal("the chunk must still be in the uploads volume")
+	waited := time.Now()
+	putChunk(unfinished.SessionID, 0, bytes.Repeat([]byte("a"), 5<<20))
+	t.Logf("the first chunk after the restart took %v", time.Since(waited).Round(100*time.Millisecond))
+	if session := progress(unfinished.SessionID); !slices.Equal(session.Received, []int{0, 2}) {
+		t.Fatalf("the upload must go on after recreation, received %v", session.Received)
 	}
-	request(apiBase, "DELETE", "/uploads/sessions/"+chunked.SessionID, login.Token, nil, "", 204, false)
-	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e /app/uploads/chunks/"+chunked.SessionID)
-	// A whole chunked upload merged on the real volume: the video lands in the video directory next to
-	// the plain uploads (the chunks are renamed across directories of one volume), is served and
-	// published like them, its chunks are removed and its slot in Redis is free. A file whose MD5 does
-	// not match is refused, and its upload deleted.
+	request(apiBase, "DELETE", "/uploads/sessions/"+unfinished.SessionID, login.Token, nil, "", 204, false)
+	// A whole chunked upload: the storage puts the chunks together, the video is served and published like a
+	// plain upload, and its slot in Redis is free. Something that is no video is refused and leaves nothing.
 	whole := make([]byte, 5<<20+1000)
 	for i := range whole {
 		whole[i] = byte(i % 251)
 	}
 	copy(whole, mp4)
-	wholeSum := md5.Sum(whole)
-	var merging chunkSession
-	if err := json.Unmarshal(jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": "compose-merge.mp4", "size": len(whole), "md5": hex.EncodeToString(wholeSum[:])}, 201, false), &merging); err != nil || merging.Chunks != 2 {
-		t.Fatal("Compose chunked upload session for merging failed")
-	}
-	for index, chunk := range [][]byte{whole[:5<<20], whole[5<<20:]} {
-		sum := md5.Sum(chunk)
-		putChunk(merging.SessionID, index, chunk, hex.EncodeToString(sum[:]), 204)
-	}
+	merging := startUpload("compose-merge.mp4", len(whole), 201)
+	putChunk(merging.SessionID, 0, whole[:5<<20])
+	request(apiBase, "POST", "/uploads/sessions/"+merging.SessionID+"/complete", login.Token, nil, "", 409, false)
+	putChunk(merging.SessionID, 1, whole[5<<20:])
 	var merged struct {
 		SavedName string `json:"saved_name"`
 		PlayURL   string `json:"play_url"`
@@ -678,7 +854,6 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 	if err := json.Unmarshal(request(apiBase, "POST", "/uploads/sessions/"+merging.SessionID+"/complete", login.Token, nil, "", 200, false), &merged); err != nil || merged.SavedName != merging.SessionID+".mp4" {
 		t.Fatal("Compose merging a chunked upload failed")
 	}
-	run(true, "exec", "-T", "api", "sh", "-c", "test -f /app/uploads/videos/"+merged.SavedName+" && test ! -e /app/uploads/chunks/"+merging.SessionID)
 	if !bytes.Equal(request(apiBase, "GET", merged.PlayURL, "", nil, "", 200, false), whole) {
 		t.Fatal("the merged video must be served as it was uploaded")
 	}
@@ -686,59 +861,55 @@ func TestComposeEnvironmentIntegration(t *testing.T) {
 		t.Fatal("the merged upload must be completed in Redis and give up its slot")
 	}
 	jsonRequest(apiBase, "POST", "/videos", login.Token, map[string]string{"title": "Compose chunked upload", "play_url": merged.PlayURL, "cover_url": "/cover.svg"}, 201, false)
-	var wrong chunkSession
-	if err := json.Unmarshal(jsonRequest(apiBase, "POST", "/uploads/sessions", login.Token, map[string]any{"filename": "compose-wrong.mp4", "size": 1000, "md5": strings.Repeat("0", 32)}, 201, false), &wrong); err != nil || len(wrong.SessionID) != 32 {
-		t.Fatal("Compose chunked upload session with a wrong MD5 failed")
+	text := startUpload("compose-text.mp4", 1000, 201)
+	putChunk(text.SessionID, 0, bytes.Repeat([]byte("just text "), 100))
+	request(apiBase, "POST", "/uploads/sessions/"+text.SessionID+"/complete", login.Token, nil, "", 415, false)
+	request(apiBase, "GET", "/uploads/sessions/"+text.SessionID, login.Token, nil, "", 404, false)
+	request(apiBase, "GET", "/media/videos/"+text.SessionID+".mp4", "", nil, "", 404, false)
+	if mysqlValue("SELECT COUNT(*) FROM uploads WHERE saved_name = '"+text.SessionID+".mp4'") != "0" {
+		t.Fatal("a file that is no video must not be recorded")
 	}
-	headSum := md5.Sum(whole[:1000])
-	putChunk(wrong.SessionID, 0, whole[:1000], hex.EncodeToString(headSum[:]), 204)
-	request(apiBase, "POST", "/uploads/sessions/"+wrong.SessionID+"/complete", login.Token, nil, "", 400, false)
-	request(apiBase, "GET", "/uploads/sessions/"+wrong.SessionID, login.Token, nil, "", 404, false)
-	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e /app/uploads/chunks/"+wrong.SessionID+" && test ! -e /app/uploads/videos/"+wrong.SessionID+".mp4")
-	t.Log("a chunked upload merged on the uploads volume, served and published; a wrong MD5 refused and its upload deleted")
-	// Leftover chunk directories are removed by the cleanup command, run in the API container with
-	// the API's configuration and volume. Older than the grace period: a live upload's directory
-	// (the third upload gets a chunk), a merged upload's whose removal failed (made again here) and
-	// an expired upload's (its keys deleted, as Redis does when they expire). Not counted: a
-	// directory without a session that changed just now, and one that is not a session's.
-	putChunk(third.SessionID, 2, lastChunk, hex.EncodeToString(lastSum[:]), 204)
-	var expired chunkSession
-	if err := json.Unmarshal(startChunkUpload("compose-expired.mp4", 201), &expired); err != nil || len(expired.SessionID) != 32 {
-		t.Fatal("Compose chunked upload session to expire failed")
-	}
-	putChunk(expired.SessionID, 2, lastChunk, hex.EncodeToString(lastSum[:]), 204)
-	if redis("DEL gostream:upload:v1:session:"+expired.SessionID+" gostream:upload:v1:session:"+expired.SessionID+":chunks") != "2" {
-		t.Fatal("the upload to expire must have a session and a bitmap in Redis")
-	}
-	chunkRoot, fresh := "/app/uploads/chunks/", randomHex()[:32]
-	run(true, "exec", "-T", "api", "sh", "-c", "mkdir "+chunkRoot+merging.SessionID+" "+chunkRoot+fresh+" "+chunkRoot+"notes"+
-		" && touch "+chunkRoot+merging.SessionID+"/0.part "+chunkRoot+fresh+"/0.part "+chunkRoot+"notes/0.part"+
-		" && touch -d '1 hour ago' "+chunkRoot+third.SessionID+" "+chunkRoot+merging.SessionID+" "+chunkRoot+expired.SessionID+" "+chunkRoot+"notes")
-	cleanupCommand := func(args ...string) string {
+	t.Log("a chunked upload put together by the storage, served and published; a text file refused and gone")
+	// The cleanup command runs in an API container with the API's configuration. A video that was uploaded and
+	// never published goes, from MySQL and from the storage; uploads that are under way stay.
+	forgotten := startUpload("compose-forgotten.mp4", len(whole), 201)
+	putChunk(forgotten.SessionID, 0, whole[:5<<20])
+	putChunk(forgotten.SessionID, 1, whole[5<<20:])
+	request(apiBase, "POST", "/uploads/sessions/"+forgotten.SessionID+"/complete", login.Token, nil, "", 200, false)
+	putChunk(third.SessionID, 2, lastChunk)
+	mysqlValue("UPDATE uploads SET created_at = NOW() - INTERVAL 2 DAY WHERE saved_name = '" + forgotten.SessionID + ".mp4'")
+	inAPI := func(command string, args ...string) string {
 		t.Helper()
-		return run(true, append([]string{"exec", "-T", "api", "/app/gostream-cleanup-uploads"}, args...)...)
+		return run(true, append([]string{"exec", "-T", "--index", "1", "api", command}, args...)...)
 	}
-	preview := cleanupCommand()
-	for _, want := range []string{"预览模式", "残留分片目录（10 分钟内有改动的不算）：2 个", "会话=" + merging.SessionID + " 原因=已经合并好", "会话=" + expired.SessionID + " 原因=过期或已取消"} {
-		if !strings.Contains(preview, want) {
-			t.Fatalf("the cleanup preview must show %q:\n%s", want, preview)
+	if preview := inAPI("/app/gostream-cleanup-uploads"); !strings.Contains(preview, "预览模式") || !strings.Contains(preview, "过期上传候选：1 条") || !strings.Contains(preview, "残留分片上传（对象存储）（10 分钟内有改动的不算）：0 个") {
+		t.Fatalf("the cleanup preview:\n%s", preview)
+	}
+	request(apiBase, "GET", "/media/videos/"+forgotten.SessionID+".mp4", "", nil, "", 200, false)
+	if executed := inAPI("/app/gostream-cleanup-uploads", "--execute"); !strings.Contains(executed, "成功=1 跳过=0 失败=0") {
+		t.Fatalf("the cleanup must remove the video that nobody published:\n%s", executed)
+	}
+	request(apiBase, "GET", "/media/videos/"+forgotten.SessionID+".mp4", "", nil, "", 404, false)
+	if session := progress(third.SessionID); !slices.Equal(session.Received, []int{2}) {
+		t.Fatalf("the live upload must go on where it stopped after the cleanup, received %v", session.Received)
+	}
+	t.Log("the cleanup command removed a video that was never published from the storage and kept an upload under way")
+	// Files from before the storage are in the uploads volume. gostream-copy-media copies them, once.
+	old := randomHex()[:32] + ".mp4"
+	inAPI("sh", "-c", "mkdir -p /app/uploads/videos && printf 'an old video' > /app/uploads/videos/"+old)
+	request(apiBase, "GET", "/media/videos/"+old, "", nil, "", 404, false)
+	for _, step := range []struct {
+		args []string
+		want string
+	}{{nil, "视频：要复制 1 个"}, {[]string{"--execute"}, "视频：复制了 1 个"}, {[]string{"--execute"}, "视频：复制了 0 个，已经有 1 个"}} {
+		if output := inAPI("/app/gostream-copy-media", step.args...); !strings.Contains(output, step.want) {
+			t.Fatalf("gostream-copy-media %v must say %q:\n%s", step.args, step.want, output)
 		}
 	}
-	if strings.Contains(preview, third.SessionID) || strings.Contains(preview, fresh) {
-		t.Fatalf("a live upload and a directory changed just now are not leftovers:\n%s", preview)
+	if string(request(apiBase, "GET", "/media/videos/"+old, "", nil, "", 200, false)) != "an old video" {
+		t.Fatal("the old video must be readable from the storage")
 	}
-	run(true, "exec", "-T", "api", "sh", "-c", "test -d "+chunkRoot+merging.SessionID+" && test -d "+chunkRoot+expired.SessionID)
-	if executed := cleanupCommand("--execute"); !strings.Contains(executed, "分片目录：删除=2 失败=0") {
-		t.Fatalf("the cleanup must remove the two leftovers:\n%s", executed)
-	}
-	run(true, "exec", "-T", "api", "sh", "-c", "test ! -e "+chunkRoot+merging.SessionID+" && test ! -e "+chunkRoot+expired.SessionID+
-		" && test -f "+chunkRoot+third.SessionID+"/2.part && test -f "+chunkRoot+fresh+"/0.part && test -f "+chunkRoot+"notes/0.part")
-	var thirdProgress chunkSession
-	if err := json.Unmarshal(request(apiBase, "GET", "/uploads/sessions/"+third.SessionID, login.Token, nil, "", 200, false), &thirdProgress); err != nil ||
-		len(thirdProgress.Received) != 1 || thirdProgress.Received[0] != 2 {
-		t.Fatal("the live upload must go on where it stopped after the cleanup")
-	}
-	t.Log("the cleanup command in the API container removed a merged and an expired upload's chunks, and kept a live upload's, a fresh directory and a foreign one")
+	t.Log("gostream-copy-media copied a file from the uploads volume into the storage")
 	if !bytes.Equal(request(apiBase, "GET", upload.PlayURL, "", nil, "", 200, false), mp4) {
 		t.Fatal("media missing after container recreation")
 	}
@@ -795,6 +966,35 @@ func notificationHints(ctx context.Context, t *testing.T, base, token string) (<
 		}
 	}()
 	return hints, ended
+}
+
+// reopenStream opens a notification stream, waits for its first line and closes it again.
+func reopenStream(ctx context.Context, t *testing.T, base, token string) (status int, firstLine time.Duration) {
+	t.Helper()
+	ctx, leave := context.WithCancel(ctx)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/notifications/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	began := time.Now()
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	if err != nil {
+		leave()
+		t.Fatalf("open a notification stream: %v", err)
+	}
+	defer func() {
+		// In this order the connection closes at once, as a browser's does. Closing the body first makes Go's client
+		// read on for 50 ms, in the hope that the response ends and the connection can be used again.
+		leave()
+		response.Body.Close()
+	}()
+	if response.StatusCode == http.StatusOK {
+		if line, err := bufio.NewReader(response.Body).ReadString('\n'); err != nil || line != ": connected\n" {
+			t.Fatalf("a notification stream begins with %q, %v", line, err)
+		}
+	}
+	return response.StatusCode, time.Since(began)
 }
 
 // tokenSession reads the session ID from an access token, without checking the signature.

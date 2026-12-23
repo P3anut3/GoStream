@@ -1138,7 +1138,7 @@ func (e *drillEnv) mysqlLock(ctx context.Context) drillResult {
 	r.expect(clearErr == nil, "解锁后 10 秒内，MySQL 里不再有等锁的连接", clearState(cleared, unlocked, clearErr))
 
 	if ready == "200" {
-		r.note("就绪检查 /readyz 在锁住期间返回 200：它只 ping MySQL，不读表，表被锁住时照样通过，负载均衡不会因此摘掉这个实例。")
+		r.note("就绪检查 /readyz 在锁住期间返回 200：它只回答这个实例还接不接新请求，不看 MySQL，网关不会因为 MySQL 出问题就把实例全摘掉。")
 	} else {
 		r.note("就绪检查 /readyz 在锁住期间返回 %s。", ready)
 	}

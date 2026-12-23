@@ -17,12 +17,15 @@ project="gostream-demo-$(hex 6)"
 work="drill-results/.work-$project"
 mkdir -p "$work"
 {
-  for port in API API_DEBUG MYSQL REDIS AMQP RABBITMQ_UI; do echo "COMPOSE_${port}_PORT=0"; done
+  echo "COMPOSE_API_REPLICAS=1"
+  echo "COMPOSE_API_DEBUG_PORTS=0"
+  for port in API GATEWAY_ADMIN MYSQL REDIS AMQP RABBITMQ_UI; do echo "COMPOSE_${port}_PORT=0"; done
   echo "COMPOSE_RABBITMQ_USER=gostream"
   echo "COMPOSE_MYSQL_ROOT_PASSWORD=$(hex 16)"
   echo "COMPOSE_MYSQL_PASSWORD=$(hex 16)"
   echo "COMPOSE_REDIS_PASSWORD=$(hex 16)"
   echo "COMPOSE_RABBITMQ_PASSWORD=$(hex 16)"
+  echo "COMPOSE_STORAGE_SECRET_KEY=$(hex 16)"
   echo "JWT_SECRET=$(hex 32)"
   echo "GOSTREAM_FEED_CURSOR_SECRET=$(hex 32)"
 } > "$work/compose.env"
@@ -44,10 +47,10 @@ if [ ! -d frontend/node_modules/@playwright/test ]; then
 fi
 
 compose config --quiet
-echo "starting $project: mysql, redis, rabbitmq, api, worker" >&2
+echo "starting $project: mysql, redis, rabbitmq, storage, api, gateway, worker" >&2
 compose up --detach --wait --wait-timeout 240 --no-build --pull never
 port() { compose port "$1" "$2" | tail -n 1 | sed 's/.*://'; }
-api="http://127.0.0.1:$(port api 8080)"
+api="http://127.0.0.1:$(port gateway 8080)"
 metrics="http://127.0.0.1:$(port api 6060)/metrics"
 
 node frontend/scripts/demo-screenshots.mjs "$api" docs/learning/images

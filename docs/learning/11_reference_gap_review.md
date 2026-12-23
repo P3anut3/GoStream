@@ -9,14 +9,14 @@
 | 模块 | 已实现并有验证的能力 | 现有源码 | 当前边界 |
 | --- | --- | --- | --- |
 | 用户与认证 | 注册、登录、当前用户、bcrypt、JWT 签名/校验、写接口身份来源、refresh token 轮换与重复使用检测、服务端退出与撤销 | internal/user、internal/auth | 没有资料编辑和多设备会话管理 |
-| 上传与媒体 | MP4、JPEG/PNG 上传，大小和类型检查、随机名、本地保存、公开媒体与 Range | internal/video/handler.go、cover.go、storage.go；internal/httpx | 普通上传；分片上传四步都已完成（上传会话、上传分片与取消、合并与页面上的续传、遗留分片清理，internal/video/chunk*.go、frontend/src/lib/chunked-upload.ts）；不是对象存储 |
+| 上传与媒体 | MP4、JPEG/PNG 上传，大小和类型检查、随机名、本地保存、公开媒体与 Range | internal/video/handler.go、cover.go、storage.go；internal/httpx | 普通上传；分片上传四步都已完成（上传会话、上传分片与取消、合并与页面上的续传、遗留分片清理，internal/video/chunk*.go、frontend/src/lib/chunked-upload.ts）；2026-12-23 起 Compose 里放在对象存储，页面把分片直接传过去（见 28 号文档） |
 | 发布与作品管理 | 校验资源归属，事务和行锁，发布更新上传状态，详情、个人列表、作者删除 | internal/video/handler.go、model.go | 发布/查询等部分仍直接在 Handler 使用 GORM；删作品不会立即删除物理文件 |
 | 最新 Feed | created_at+id 稳定排序、签名游标、limit+1、组合索引、批量作者/点赞信息、游客/登录状态 | internal/feed；scripts/migrations/005_feed_index.sql | MySQL 最新流与关注流（GET /feed/following）；最新流已有 Redis 时间线（最新 500 条，发布/删除后整条重建）；没有热榜或推荐模型 |
 | 点赞与评论 | 重复点赞/取消的幂等语义、联合唯一约束、评论校验/分页/本人删除、跨账号权限 | internal/video/like*、comment* | 同步 MySQL 写入，同一事务写发件箱事件（M4 第一步），由 worker 发到 RabbitMQ（第二步）并写成作者的通知（第三步），作者在通知页查看（第四步），有新通知时页面实时收到提示（第五步）；还没有已赞列表或 @ 提及 |
 | 上传生命周期与清理 | pending/published/deleting，发布与清理协调、过期领取、重试、预览/执行、文件和记录清理 | internal/video/upload*、chunk_cleanup.go；cmd/cleanup-uploads（M5 第四步起也删除会话已经结束的分片目录，镜像里有这个命令） | 手工运行，没有定时调度；不是所有物理文件的通用回收系统 |
 | 页面 | 登录注册、上传发布、视频库、我的视频、播放、点赞评论 | frontend/src、frontend/tests | 已迁移 Vue/TS/Pinia/Router/Vite；登录状态只在本页内存；自动浏览器验收为 Chromium |
 | 配置与健康 | YAML+env、启动校验、API/清理共用目录和 DSN；healthz/readyz、超时与取消 | internal/config、internal/health；cmd/server/main.go | YAML 路径仍固定；清理加载完整配置，也要求签名密钥有效；没有热加载 |
-| 容器与测试 | 多阶段前后端构建、非 root、数据库停机/恢复、SIGTERM、五服务 Compose（含 worker）、持久化、真实浏览器 | Dockerfile；compose.yaml；cmd/server/*test.go；frontend/tests；.github/workflows/ci.yml | 基础 CI 已在 GitHub 运行通过；Redis 已用于缓存、限流计数和登录会话；worker 已把发件箱事件发到 RabbitMQ，并把通知队列里的事件写成通知；没有吞吐量结论 |
+| 容器与测试 | 多阶段前后端构建、非 root、数据库停机/恢复、SIGTERM、七个服务的 Compose（含 worker、网关、对象存储，API 两个实例）、持久化、真实浏览器 | Dockerfile；compose.yaml；cmd/server/*test.go；frontend/tests；.github/workflows/ci.yml | 基础 CI 已在 GitHub 运行通过；Redis 已用于缓存、限流计数和登录会话；worker 已把发件箱事件发到 RabbitMQ，并把通知队列里的事件写成通知；没有吞吐量结论 |
 
 现有数据库有 users、videos、uploads、video_likes、video_comments、follows、outbox_events、notifications 八张表（follows 由 006、outbox_events 由 007、notifications 由 008 迁移加入）。
 
@@ -35,7 +35,7 @@
 | SSE / 通知 | 通知持久化、列表/未读/已读与实时流 | 通知持久化（notifications 表，按接收者和事件 ID 去重）、列表、未读数、已读和通知页已实现；SSE 实时提示已实现（M4 第五步：worker 经 Redis 发布订阅提示 API，进程内 Hub 推给 GET /notifications/stream，断开时退回 60 秒轮询） | 跨标签页共用连接、连接规模压测 |
 | Vue 3 / TS / Pinia / Router / Vite | 页面组件、类型约束、状态与路由、前端构建；参考 vite 指向 rolldown-vite 别名 | 已迁移，采用原生 Rolldown 的 Vite 8；构建及浏览器验收通过 | M1 已完成此项；不为复制旧别名降级 |
 | spark-md5 / 分片上传 | 浏览器文件摘要、Redis 会话、上传进度与分片合并 | Redis 上传会话（M5 第一步：绑定用户、每人 3 个没传完的、Lua 原子检查上限、进度查询）、上传分片与取消（第二步：每片校验长度和 MD5、临时文件改名、位图记录、取消释放名额）和合并（第三步：带令牌、会过期的 Lua 锁，同时到达的合并只做一次，校验文件头、片长和整个文件的 MD5，先记录再放文件最后标完成）已实现；发布页用 spark-md5 算摘要，3 片并发，刷新后续传，可以取消（第三步）；清理命令删除会话已经结束的分片目录（第四步） | M5 已完成；不做秒传（摘要不是凭证） |
-| Docker Compose | MySQL/Redis/RabbitMQ/API/Worker/前端、网络、卷和健康依赖 | 五服务已验收（M4 第二步加入 worker，复用 API 镜像）；Vue 构建产物由 API 镜像提供 | M1 环境就绪，worker 在 M4 第二步加入 |
+| Docker Compose | MySQL/Redis/RabbitMQ/API/Worker/前端、网络、卷和健康依赖 | 七个服务已验收（M4 第二步加入 worker，复用 API 镜像；M7 第五步加入网关和对象存储，API 跑两个实例）；Vue 构建产物由 API 镜像提供 | M1 环境就绪，worker 在 M4 第二步加入 |
 | CI / miniredis / pprof | 自动 Go 检查与前端构建、Redis 测试替身、性能诊断 | GitHub Actions 跑 Go 检查、前端检查，以及一次性 MySQL 和 RabbitMQ 上的集成测试；main 上还跑容器和 Compose 验收（M6 第一步）；miniredis 已用于缓存测试；无 pprof | 诊断与性能在 M6 |
 
 核对来源：[后端依赖](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/backend/go.mod)、[前端依赖](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/frontend/package.json)、[Feed 实现](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/backend/internal/feed/service.go)、[路由和装配](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/backend/internal/http/router.go)、[Compose](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/docker-compose.yml)、[CI](https://github.com/LeoninCS/feedsystem_video_go/blob/7c1c27d179bf22246931d249267a57df8b5cca4b/.github/workflows/ci.yml)。
@@ -70,7 +70,7 @@ M4 已实现事件表 outbox_events、投递员（cmd/worker → RabbitMQ）、�
 
 当前可核实的 Feed 策略是最新、关注、点赞榜、热榜和话题流；本轮没有发现独立的个性化推荐模型/训练/在线推理链路。后续继续保留推荐候选与 Feed 组装的扩展边界，暂不开发模型。
 
-本轮所读上传实现与 Compose 使用本地文件和卷。对象存储、转码集群、服务注册发现不列为这份参考栈必须对齐的项目；没有因为名称类似就把最初参考项目的组件混入本计划。
+本轮所读上传实现与 Compose 使用本地文件和卷。对象存储、转码集群、服务注册发现不列为这份参考栈必须对齐的项目；没有因为名称类似就把最初参考项目的组件混入本计划。（2026-12-23，M7 第五步用上了对象存储：不是为了对齐，是几个 API 实例要用同一份文件。）
 
 参考中存在某项实现，不等于该项已经经过我们的运行验证，更不代表可以直接承诺生产规模、正确性或吞吐量。本轮对参考项目进行了源码核对，没有执行它的部署或测试。
 

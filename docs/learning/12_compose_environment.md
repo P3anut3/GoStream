@@ -24,6 +24,18 @@
 
 更新（2026-12-22，M7 第四步）：worker 又多了一个消费者，从新队列 `gostream.feed-inbox` 取事件，把新发布的视频推进粉丝在 Redis 里的收件箱；投递员隔 2 秒往这个队列发一条心跳。服务数不变，compose.yaml 没有改。已有的数据卷按这个顺序升级：先执行 `scripts/migrations/012_videos_author_created_index.sql` 和 `013_big_authors.sql`，再换 worker，最后换 api（[关注流](27_following_feed.md)第 11 节）。gostream-dev 还没有升级。
 
+更新（2026-12-23，M7 第五步）：多了两个服务，现在是七个：网关 `gateway`（HAProxy，配置在 `gateway/haproxy.cfg`）和对象存储 `storage`（SeaweedFS，新的卷 `storage_data`）；api 默认跑两个实例（`COMPOSE_API_REPLICAS`）。为什么这么做、每一段配置在防什么，见[多个 API 实例](28_multiple_instances.md)。和以前不一样的地方：
+
+- **19080 现在是网关的端口**，api 自己不再对外开放；网关的状态页是 `http://127.0.0.1:18404/`（`COMPOSE_GATEWAY_ADMIN_PORT`）。
+- **调试端口每个实例一个**，在 16060～16069 里（`COMPOSE_API_DEBUG_PORTS`，原来的 `COMPOSE_API_DEBUG_PORT` 不再使用），`docker compose --env-file .env.compose ps api` 能看到哪个实例是哪个端口。
+- **上传的文件在 `storage_data` 里**，不再写进 `uploads_data`。旧文件用镜像里的 `/app/gostream-copy-media` 抄过去，默认只看不改，加 `--execute` 才抄；`uploads_data` 还挂着，就是为了能抄。
+- **`.env.compose` 多了一项** `COMPOSE_STORAGE_SECRET_KEY`：再运行一次 `scripts/init-compose-env.ps1`，它只补上缺的，已有的不动。
+- **发布新版本用 `go run ./cmd/rollout`**，不再用 `up -d --build`：后者会把两个实例一起换掉。
+- 停机先等 3 秒让网关发现，再最多等 60 秒让请求做完，所以 api 的 `stop_grace_period` 是 70 秒。
+- 健康检查用的 `/readyz` 不再查 MySQL（[健康检查](09_health_checks.md)）。
+
+没有数据库迁移。gostream-dev 还没有升级，第一次升级会断几秒，步骤在 28 号文档第 13 节。`TestComposeEnvironmentIntegration` 跟着改成两个实例，加真实浏览器的一遍约 2 分钟，已经通过：两个实例都分到请求；客户端自己写的 `X-Forwarded-For` 骗不过限流和日志；一个实例删掉的视频，另一个也马上不显示；没有签名、改过的分片传不上去；整套停掉再起来，传到一半的视频接着传完。
+
 更新（2026-12-06，M6 第三步）：api 多了一个调试端口：环境变量 `GOSTREAM_DEBUG_ADDR: 0.0.0.0:6060`，端口映射 `127.0.0.1:${COMPOSE_API_DEBUG_PORT:-16060}:6060`。宿主机上 `http://127.0.0.1:16060/metrics` 是 Prometheus 格式的指标，`/debug/pprof/` 是 pprof（`go tool pprof` 可以直接读这个地址）。它只映射到 127.0.0.1，局域网里的其他机器访问不到；同一个 Compose 网络里的容器可以访问 `api:6060`，以后加 Prometheus 时靠这一点拉取。19080 上 `/metrics` 和 `/debug/pprof` 是 404。已有的 `.env.compose` 不用改，没写 `COMPOSE_API_DEBUG_PORT` 就用 16060；`init-compose-env.ps1` 新生成的文件会写上这一行。worker 没有调试端口。`TestComposeEnvironmentIntegration` 多了一项检查：用 `docker compose port api 6060` 找到随机端口（必须在 127.0.0.1 上），`/metrics` 里有前面那个 `/videos` 请求的计数、Go 运行时和进程指标，能取到 heap profile，公开端口上这两个路径是 404。
 
 更新（2026-12-05，M6 第二步）：api 和 worker 的日志改成一行一条的 JSON（`log/slog`），还是写到标准输出，用 `docker compose --env-file .env.compose logs --no-log-prefix api` 查看；`--no-log-prefix` 去掉每行前面的容器名，剩下的每一行都能直接当 JSON 解析。每个响应都带 `X-Request-ID`，api 的日志里这个请求的访问日志和错误日志带同一个 `request_id`，用 `Select-String` 按 ID 过滤就能找到它们。健康检查每隔几秒请求一次 `/readyz`，成功的探测不记，日志不会被它刷屏。级别默认 info，compose.yaml 没有改，也没有传 `GOSTREAM_LOG_LEVEL`。`TestComposeEnvironmentIntegration` 多了一项检查：带着已知的 `X-Request-ID` 请求 `/videos`，响应头原样返回，`docker compose logs --no-log-prefix api` 里有这个请求的一行 JSON 访问日志，并且没有 `/readyz` 的记录。
@@ -44,13 +56,15 @@
 
 以前需要分别准备数据库、启动 Go 服务，并手工确认它们使用同一组配置。现在通过根目录 `compose.yaml` 描述 API、MySQL、Redis、RabbitMQ、端口、健康检查和数据卷，让开发环境可以重复启动。
 
-Dockerfile 负责“怎样构建 API 镜像”；Compose 负责“怎样把这些容器组合运行”。当前仍是一个 Go API 进程，增加容器不等于拆分业务微服务。
+Dockerfile 负责“怎样构建 API 镜像”；Compose 负责“怎样把这些容器组合运行”。两个 API 实例是同一个程序的两份，增加容器不等于拆分业务微服务。
 
 ```mermaid
 flowchart LR
-    B[Windows 浏览器] -->|127.0.0.1:19080| API[Gin API :8080]
+    B[Windows 浏览器] -->|127.0.0.1:19080| G[网关 HAProxy :8080]
+    G -->|页面、接口| API[Gin API :8080，两个实例]
+    G -->|看视频、传分片| S[对象存储 :8333] --> FILES[(storage_data)]
+    API -->|storage:8333 合并、删除| S
     API -->|mysql:3306| DB[(MySQL)]
-    API --> FILES[(uploads_data)]
     DB --> DATA[(mysql_data)]
     API -.->|redis:6379 缓存、限流、会话| R[Redis] --> RD[(redis_data)]
     API -.->|rabbitmq:5672 点赞| MQ
@@ -78,7 +92,9 @@ docker compose --env-file .env.compose ps
 
 | 用途 | Windows 访问地址 | Compose 网络内地址 |
 | --- | --- | --- |
-| 页面及 API | http://127.0.0.1:19080/ | api:8080 |
+| 页面及 API（网关） | http://127.0.0.1:19080/ | gateway:8080 → api:8080、storage:8333 |
+| 网关的状态页 | http://127.0.0.1:18404/ | gateway:8404 |
+| 对象存储 | 不对外 | storage:8333 |
 | MySQL | 127.0.0.1:13307 | mysql:3306 |
 | Redis | 127.0.0.1:16379 | redis:6379 |
 | RabbitMQ AMQP | 127.0.0.1:15673 | rabbitmq:5672 |
@@ -98,7 +114,7 @@ docker compose --env-file .env.compose stop
 docker compose --env-file .env.compose down
 ```
 
-再次使用 `up -d --wait` 启动。修改 Go 源码后使用前面的 `up -d --build --wait --wait-timeout 180` 重建 API；修改源码不会自动更新已经构建的镜像。
+再次使用 `up -d --wait` 启动。修改 Go 源码后用 `go run ./cmd/rollout` 发布新版本：构建镜像，再一次换一个实例，期间页面一直能用；修改源码不会自动更新已经构建的镜像。
 
 ## 3. 为什么地址是 mysql:3306
 
@@ -110,7 +126,7 @@ API 容器里的 `127.0.0.1` 是 API 容器自己，并不是 Windows，也不�
 
 新建 MySQL 数据卷第一次启动时，官方镜像执行只读挂载的 `scripts/schema.sql`，创建全部业务表（当前十张，含 006 的 follows、007 的 outbox_events、008 的 notifications、010 的 video_stats 和 013 的 big_authors）。复用已有数据库卷时不会重新执行初始化脚本；以后表结构改变仍需要显式执行迁移，不能只改 schema 后重启。
 
-MySQL 健康检查使用应用账号连接数据库，并确认 users 表可查询。API 的 `depends_on: mysql: condition: service_healthy` 等待这个条件满足后启动；API 自身使用 `/readyz` 做健康检查。Redis 通过带密码的 PING 检查，RabbitMQ 检查节点运行状态。
+MySQL 健康检查使用应用账号连接数据库，并确认 users 表可查询。API 的 `depends_on: mysql: condition: service_healthy` 等待这个条件满足后启动；API 自身使用 `/readyz` 做健康检查（2026-12-23 起它不查 MySQL，只说接不接新请求）。Redis 通过带密码的 PING 检查，RabbitMQ 检查节点运行状态。
 
 API 启动前等待 MySQL 和 Redis 健康。Redis 只是缓存：运行中故障时 API 降级到 MySQL，`/readyz` 也不检查 Redis；RabbitMQ 不是 API 的依赖，不应阻止 API 启动；worker 才依赖它，等 MySQL、RabbitMQ 和 Redis（第五步起）都健康后启动，worker 自己没有健康检查。`depends_on` 处理启动顺序；它不等于运行时自动修复，也不会因为容器变为 unhealthy 就自动重启它。`restart: unless-stopped` 处理进程退出后的重启。依据：[Compose 启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)。
 
@@ -119,7 +135,8 @@ API 启动前等待 MySQL 和 Redis 健康。Redis 只是缓存：运行中故�
 | 卷 | 挂载位置 | 保存什么 |
 | --- | --- | --- |
 | mysql_data | MySQL /var/lib/mysql | 账号、作品、上传记录、点赞、评论 |
-| uploads_data | API /app/uploads | 视频和封面文件，M5 第二步起还有还没合并的分片（`chunks/`）；第三步起合并好的视频从 `chunks/` 改名移进 `videos/`；第四步起，会话已经结束的分片目录由 api 容器里的清理命令删除 |
+| storage_data | 对象存储 /data | 视频、封面和还没合并的分片（2026-12-23 起） |
+| uploads_data | API /app/uploads | 2026-12-23 以前的文件，抄进对象存储以后就用不到了。当时放的是视频和封面文件，M5 第二步起还有还没合并的分片（`chunks/`）；第三步起合并好的视频从 `chunks/` 改名移进 `videos/`；第四步起，会话已经结束的分片目录由 api 容器里的清理命令删除 |
 | redis_data | Redis /data | 启用 AOF 后的数据 |
 | rabbitmq_data | RabbitMQ /var/lib/rabbitmq | 节点、持久队列及消息等数据 |
 
@@ -160,7 +177,7 @@ M5 第三步（2026-12-01）再加合并的检查（在重建全部容器之后�
 
 M5 第四步（2026-12-05）再加清理命令的检查（在合并检查之后）：作者的第三个上传传一片，再建一个上传传一片后直接删掉它在 Redis 里的会话和位图（模拟 24 小时到期）；在 api 容器里把刚合并好的那个上传的分片目录重新建出来（模拟合并后没删掉），另建一个没有会话、刚改动的目录和一个名字不是会话 ID 的目录，再用 `touch -d '1 hour ago'` 把前三个目录和那个不认识的目录改成一小时前。`docker compose exec api /app/gostream-cleanup-uploads` 预览列出两个残留目录（“已经合并好”和“过期或已取消”），没有列出还在上传的和刚改动的；`--execute` 输出“分片目录：删除=2 失败=0”，那两个目录没了，其他三个还在，还在上传的那个上传能接着查到已经收到的分片。本轮 `TestComposeEnvironmentIntegration` 连同真实浏览器测试通过（约 92 秒）。
 
-准备好四个本地镜像后可复现 Compose 测试：
+准备好六个本地镜像（API、MySQL、Redis、RabbitMQ、HAProxy、SeaweedFS）后可复现 Compose 测试：
 
 ```powershell
 $env:GOSTREAM_COMPOSE_TEST = '1'

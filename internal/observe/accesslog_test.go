@@ -21,14 +21,16 @@ func newAccessRouter() (*gin.Engine, *bytes.Buffer) {
 	router.GET("/guest", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	router.GET("/fail", func(c *gin.Context) { c.JSON(http.StatusInternalServerError, gin.H{"error": "x"}) })
 	router.GET("/slow", func(c *gin.Context) { time.Sleep(20 * time.Millisecond); c.Status(http.StatusNoContent) })
-	router.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
-	router.GET("/readyz", func(c *gin.Context) {
+	probe := func(c *gin.Context) {
 		if c.Query("down") != "" {
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}
 		c.Status(http.StatusOK)
-	})
+	}
+	for _, path := range []string{"/healthz", "/healthz/mysql", "/readyz"} {
+		router.GET(path, probe)
+	}
 	return router, buf
 }
 
@@ -87,14 +89,20 @@ func TestAccessLogLevelsAndMissingFields(t *testing.T) {
 
 func TestAccessLogSkipsHealthyProbes(t *testing.T) {
 	router, buf := newAccessRouter()
-	serve(router, "GET", "/healthz")
-	serve(router, "GET", "/readyz")
+	for _, path := range []string{"/healthz", "/healthz/mysql", "/readyz"} {
+		serve(router, "GET", path)
+	}
 	if buf.Len() != 0 {
 		t.Fatalf("healthy probes must not be logged: %s", buf)
 	}
+	// A 503 from /readyz only says that the instance is stopping; the gateway asks every second.
 	serve(router, "GET", "/readyz?down=1")
+	if buf.Len() != 0 {
+		t.Fatalf("an instance that is stopping is not an error: %s", buf)
+	}
+	serve(router, "GET", "/healthz/mysql?down=1")
 	lines := logLines(t, buf)
-	if len(lines) != 1 || lines[0]["path"] != "/readyz" || lines[0]["status"] != float64(503) || lines[0]["level"] != "ERROR" {
+	if len(lines) != 1 || lines[0]["path"] != "/healthz/mysql" || lines[0]["status"] != float64(503) || lines[0]["level"] != "ERROR" {
 		t.Fatalf("a failing probe must be logged: %v", lines)
 	}
 }

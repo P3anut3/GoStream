@@ -9,7 +9,9 @@
 // (scripts/churn-benchmark.sh): what publishing does to the Redis timeline; "churn-limits" raises the
 // reads at fixed publish rates, and the publishes at a fixed read rate, step by step until a step is
 // more than the API can take, so that two builds can be compared by their limits. "following" measures the
-// following feed for readers who follow few and many authors (scripts/following-benchmark.sh). The scripts
+// following feed for readers who follow few and many authors (scripts/following-benchmark.sh). "scale" raises the
+// mixed load on one, two or three API instances behind the gateway, "gateway" measures what the gateway itself adds,
+// and "upload" uploads a large file while others read (scripts/instances-benchmark.sh). The scripts
 // run it on disposable Compose projects; it is not meant for the dev stack, since it writes many rows and
 // deletes the timeline, likes and events.
 //
@@ -22,10 +24,13 @@
 //	feedbench churn -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 [-publish-rates 0,1,5,20,50 ...]
 //	feedbench churn-limits -api http://api:8080 -api-metrics http://api:6060/metrics -redis redis:6379 [-read-ladders 0,50,200,800 -publish-ladders 2000 ...]
 //	feedbench following -api http://api:8080 -redis redis:6379 [-groups 20,200,1000 -concurrency 1,64 ...]
+//	feedbench scale -api http://gateway:8080 -redis redis:6379 -instances 2 [-steps 500,1000,1500 ...]
+//	feedbench gateway -api http://gateway:8080 -direct http://api:8080 -redis redis:6379 [-rates 1000,5000 ...]
+//	feedbench upload -api http://gateway:8080 [-size 1073741824 -parallel 3 -rate 100 ...]
 //
 // Secrets come from the environment, never from flags: FEEDBENCH_MYSQL_DSN (a root DSN without a
 // database, for seeding and for performance_schema), FEEDBENCH_REDIS_PASSWORD and, for every command but
-// "seed", "run" and "drain", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
+// "seed", "run", "drain" and "upload", FEEDBENCH_JWT_SECRET (the API's JWT_SECRET, to sign the users' tokens).
 package main
 
 import (
@@ -45,7 +50,7 @@ import (
 )
 
 func main() {
-	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix|churn|churn-limits|following [flags]"
+	const usage = "usage: feedbench seed|run|hot|drain|ramp|mix|churn|churn-limits|following|scale|gateway|upload [flags]"
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -70,6 +75,12 @@ func main() {
 		err = runChurnLimits(os.Args[2:])
 	case "following":
 		err = runFollowing(os.Args[2:])
+	case "scale":
+		err = runScale(os.Args[2:])
+	case "gateway":
+		err = runGateway(os.Args[2:])
+	case "upload":
+		err = runUpload(os.Args[2:])
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)

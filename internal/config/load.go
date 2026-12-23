@@ -16,6 +16,15 @@ func applyEnv(cfg *Config) error {
 		cfg.HTTP.Addr = value
 	}
 
+	if value, exists := os.LookupEnv("GOSTREAM_TRUSTED_PROXIES"); exists {
+		cfg.HTTP.TrustedProxies = nil
+		for _, proxy := range strings.Split(value, ",") {
+			if proxy = strings.TrimSpace(proxy); proxy != "" {
+				cfg.HTTP.TrustedProxies = append(cfg.HTTP.TrustedProxies, proxy)
+			}
+		}
+	}
+
 	if value, exists := os.LookupEnv("GOSTREAM_DEBUG_ADDR"); exists {
 		cfg.Debug.Addr = value
 	}
@@ -32,10 +41,24 @@ func applyEnv(cfg *Config) error {
 		cfg.Storage.ChunkDir = value
 	}
 
+	if value, exists := os.LookupEnv("GOSTREAM_S3_ENDPOINT"); exists {
+		cfg.Storage.Objects.Endpoint = strings.TrimSpace(value)
+	}
+
+	if value, exists := os.LookupEnv("GOSTREAM_S3_REGION"); exists {
+		cfg.Storage.Objects.Region = strings.TrimSpace(value)
+	}
+
+	if value, exists := os.LookupEnv("GOSTREAM_S3_BUCKET"); exists {
+		cfg.Storage.Objects.Bucket = strings.TrimSpace(value)
+	}
+
 	if value, exists := os.LookupEnv("GOSTREAM_REDIS_ADDR"); exists {
 		cfg.Redis.Addr = value
 	}
 
+	cfg.Storage.Objects.AccessKey = os.Getenv("GOSTREAM_S3_ACCESS_KEY")
+	cfg.Storage.Objects.SecretKey = os.Getenv("GOSTREAM_S3_SECRET_KEY")
 	cfg.Redis.Password = os.Getenv("GOSTREAM_REDIS_PASSWORD")
 	cfg.AMQP.URL = strings.TrimSpace(os.Getenv("GOSTREAM_AMQP_URL"))
 	cfg.Database.DSN = os.Getenv("GOSTREAM_DSN")
@@ -43,7 +66,13 @@ func applyEnv(cfg *Config) error {
 	cfg.Auth.FeedCursorSecret = os.Getenv("GOSTREAM_FEED_CURSOR_SECRET")
 	cfg.Auth.SecureCookie = os.Getenv("GOSTREAM_SECURE_COOKIE")
 
-	// 连接池的参数设了就必须写对：写错时启动失败，不悄悄退回默认值。
+	// 停机的两个时长和连接池的参数，设了就必须写对：写错时启动失败，不悄悄退回默认值。
+	if err := envDuration("GOSTREAM_DRAIN_DELAY", &cfg.HTTP.DrainDelay); err != nil {
+		return err
+	}
+	if err := envDuration("GOSTREAM_SHUTDOWN_TIMEOUT", &cfg.HTTP.ShutdownTimeout); err != nil {
+		return err
+	}
 	if err := envInt("GOSTREAM_DB_MAX_OPEN_CONNS", &cfg.Database.MaxOpenConns); err != nil {
 		return err
 	}
@@ -70,7 +99,7 @@ func envInt(name string, dst *int) error {
 	return nil
 }
 
-// envDuration 在环境变量 name 设了时，把它当时长（3m、90s，不限写 0）写进 dst。
+// envDuration 在环境变量 name 设了时，把它当时长（3m、90s）写进 dst。
 func envDuration(name string, dst *time.Duration) error {
 	value, exists := os.LookupEnv(name)
 	if !exists {
@@ -78,7 +107,7 @@ func envDuration(name string, dst *time.Duration) error {
 	}
 	d, err := time.ParseDuration(strings.TrimSpace(value))
 	if err != nil {
-		return fmt.Errorf("%s 必须是时长，比如 3m 或 90s，不限写 0", name)
+		return fmt.Errorf("%s 必须是时长，比如 3m 或 90s", name)
 	}
 	*dst = d
 	return nil
@@ -87,7 +116,7 @@ func envDuration(name string, dst *time.Duration) error {
 // 读取 YAML → 环境变量覆盖 → 校验最终配置 → 返回 Config
 func Load(path string) (Config, error) {
 	// 先放默认值：YAML 里写了的覆盖它，环境变量再覆盖 YAML。
-	cfg := Config{Database: defaultDatabase()}
+	cfg := Config{HTTP: defaultHTTP(), Database: defaultDatabase()}
 
 	// 1. 读取文件，得到文件内容的字节切片。
 	data, err := os.ReadFile(path)

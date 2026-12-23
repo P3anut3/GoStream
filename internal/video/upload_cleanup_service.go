@@ -23,16 +23,11 @@ type CleanupReport struct {
 
 type UploadCleanupService struct {
 	repository UploadCleanupRepository
-	videoDir   string
-	coverDir   string
+	files      MediaFiles // 和 API 用同一个：文件在磁盘上还是在对象存储里
 }
 
-func NewUploadCleanupService(repository UploadCleanupRepository, videoDir, coverDir string) *UploadCleanupService {
-	return &UploadCleanupService{
-		repository: repository,
-		videoDir:   videoDir,
-		coverDir:   coverDir,
-	}
+func NewUploadCleanupService(repository UploadCleanupRepository, files MediaFiles) *UploadCleanupService {
+	return &UploadCleanupService{repository: repository, files: files}
 }
 
 // CleanupOne 尝试清理一条过期的 pending 上传记录。
@@ -56,9 +51,7 @@ func (s *UploadCleanupService) CleanupOne(ctx context.Context, uploadID uint64, 
 }
 
 func (s *UploadCleanupService) finishCleanup(ctx context.Context, upload Upload) error {
-	if err := removeUploadedFile(
-		upload, s.videoDir, s.coverDir,
-	); err != nil {
+	if err := s.files.Remove(ctx, upload); err != nil {
 		return fmt.Errorf("清理上传文件失败: %w", err)
 	}
 

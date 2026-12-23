@@ -54,7 +54,7 @@ func main() {
 }
 
 // workerPool 是 worker 的数据库连接池。投递员、四个消费者和对账各用一个连接，同时用不了几个；
-// 上限 10 个，和 API 的 50 个加起来也远低于 MySQL 默认的 151 个。用完的连接都留着，3 分钟换一次，空闲 1 分钟就关。
+// 上限 10 个，加上发布新版本时最多三个 API 实例各 40 个，一共 130 个，低于 MySQL 默认的 151 个。用完的连接都留着，3 分钟换一次，空闲 1 分钟就关。
 var workerPool = database.Pool{MaxOpen: 10, MaxIdle: 10, MaxLifetime: 3 * time.Minute, MaxIdleTime: time.Minute}
 
 // run 连接数据库，然后同时运行投递员、四个消费者和对账，直到 ctx 被取消、全部停下来。

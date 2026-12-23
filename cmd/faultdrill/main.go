@@ -1,7 +1,7 @@
 // Command faultdrill runs failure drills against a disposable Compose project of GoStream. While it
 // keeps requests going, it stops, pauses or kills one service at a time with docker compose, locks
-// tables and opens notification streams, and it checks what the API and the worker do during each
-// failure and after it. It prints a Markdown report and exits with status 1 when a check failed.
+// tables, opens notification streams, and replaces the API's instances one by one, and it checks what the
+// API and the worker do during each failure and after it. It prints a Markdown report and exits with status 1 when a check failed.
 //
 // scripts/fault-drill.sh starts the project, runs this program on the host and removes everything
 // afterwards. The program refuses any project whose name does not start with gostream-drill-: it
@@ -44,6 +44,12 @@ var drills = []drill{
 	{"mysql-pause", (*drillEnv).mysqlPause},
 	{"mysql-lock", (*drillEnv).mysqlLock},
 	{"sse-cleanup", (*drillEnv).sseCleanup},
+	{"storage-stop", (*drillEnv).storageStop},
+	// From here on there are two instances.
+	{"api-kill", (*drillEnv).apiKill},
+	{"api-pause", (*drillEnv).apiPause},
+	{"api-release", (*drillEnv).apiRelease},
+	{"api-bad-release", (*drillEnv).apiBadRelease},
 }
 
 // projectPrefix is what the name of every project this program drills starts with.
@@ -67,6 +73,7 @@ type options struct {
 	compose composeCLI
 	api     string
 	metrics string
+	rollout string
 	drills  []drill
 	d       durations
 }
@@ -80,8 +87,9 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags.StringVar(&o.compose.project, "project", "", "the Compose project to drill; its name must start with "+projectPrefix)
 	flags.StringVar(&o.compose.envFile, "env-file", "", "the project's env file")
 	flags.StringVar(&files, "compose-files", "compose.yaml", "the project's Compose files, comma-separated")
-	flags.StringVar(&o.api, "api", "", "base URL of the API")
+	flags.StringVar(&o.api, "api", "", "base URL of the gateway")
 	flags.StringVar(&o.metrics, "metrics", "", "URL of the API's /metrics on its debug port")
+	flags.StringVar(&o.rollout, "rollout", "", "the compiled cmd/rollout (default: go run ./cmd/rollout)")
 	flags.StringVar(&only, "drills", "", "drills to run, comma-separated (default all): "+drillNames())
 	flags.BoolVar(&quick, "quick", false, "shorter failures, to try the program")
 	if err := flags.Parse(args); err != nil {
@@ -159,6 +167,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (failed b
 		store:    db,
 		d:        o.d,
 		progress: stderr,
+
+		rolloutPath: o.rollout,
 	}
 	e.say("准备：注册用户、写入视频")
 	info, err := e.setup(ctx)

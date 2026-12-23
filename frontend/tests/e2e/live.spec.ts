@@ -37,11 +37,13 @@ test('real Vue → Gin → MySQL/media: publish/play, feed paging, two-account i
   await page.locator('#cover-file').setInputFiles({ name: 'cover.png', mimeType: 'image/png', buffer: png })
   const title = 'Vue 迁移验收 · 第一支视频'
   await page.getByLabel('视频标题', { exact: true }).fill(title)
-  // Compose has Redis, so the page uploads the video in chunks: a session, its one chunk, the merge.
+  // Compose has Redis and an object storage: a session, the address of its one chunk, the chunk straight to the
+  // storage, the merge. The storage sees neither the login nor a cookie.
   const uploads: string[] = []
   const recordUpload = (response: import('@playwright/test').Response) => {
     const path = new URL(response.url()).pathname
-    if (path.startsWith('/uploads/') && !path.startsWith('/uploads/covers')) uploads.push(`${response.request().method()} ${path.replace(/[0-9a-f]{32}/, ':id')} ${response.status()}`)
+    if (path.startsWith('/gostream-media/')) expect(response.request().headers()).not.toHaveProperty('authorization')
+    if ((path.startsWith('/uploads/') && !path.startsWith('/uploads/covers')) || path.startsWith('/gostream-media/')) uploads.push(`${response.request().method()} ${path.replace(/[0-9a-f]{32}/, ':id')} ${response.status()}`)
   }
   page.on('response', recordUpload)
   const [publishedResponse] = await Promise.all([
@@ -51,7 +53,7 @@ test('real Vue → Gin → MySQL/media: publish/play, feed paging, two-account i
   page.off('response', recordUpload)
   expect(publishedResponse.status()).toBe(201)
   expect(publishedResponse.request().postDataJSON()).not.toHaveProperty('author_id')
-  expect(uploads).toEqual(['POST /uploads/sessions 201', 'PUT /uploads/sessions/:id/chunks/0 204', 'POST /uploads/sessions/:id/complete 200'])
+  expect(uploads).toEqual(['POST /uploads/sessions 201', 'POST /uploads/sessions/:id/parts/0 200', 'PUT /gostream-media/videos/:id.mp4 200', 'POST /uploads/sessions/:id/complete 200'])
   expect(publishedResponse.request().postDataJSON().play_url).toMatch(/^\/media\/videos\/[0-9a-f]{32}\.mp4$/)
   const published = await publishedResponse.json() as { id: number }
   await expect(page.locator('.video-card')).toHaveCount(1)

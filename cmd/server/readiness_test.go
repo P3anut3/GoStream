@@ -59,7 +59,7 @@ func assertProbeResponse(t *testing.T, response *http.Response, wantCode int, wa
 		t.Fatal("probe must return JSON")
 	}
 	if noStore && response.Header.Get("Cache-Control") != "no-store" {
-		t.Fatal("readiness response must not be cached")
+		t.Fatal("the answer of a probe must not be cached")
 	}
 	data, err := io.ReadAll(response.Body)
 	if err != nil {
@@ -81,10 +81,10 @@ func requestProbe(t *testing.T, router http.Handler, path string, wantCode int, 
 	request.Header.Set("Authorization", "Bearer invalid-token")
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
-	assertProbeResponse(t, response.Result(), wantCode, status, path == "/readyz")
+	assertProbeResponse(t, response.Result(), wantCode, status, path != "/healthz")
 }
 
-func TestReadinessFailureAndRecovery(t *testing.T) {
+func TestMySQLProbeFailureAndRecovery(t *testing.T) {
 	var calls atomic.Int64
 	var unavailable atomic.Bool
 	pool := newProbePool(t, func(context.Context) error {
@@ -99,24 +99,27 @@ func TestReadinessFailureAndRecovery(t *testing.T) {
 		t.Fatal("route registration must not ping the database")
 	}
 	requestProbe(t, router, "/healthz", 200, "ok")
-	if calls.Load() != 0 {
-		t.Fatal("liveness must not ping the database")
-	}
 	requestProbe(t, router, "/readyz", 200, "ok")
+	if calls.Load() != 0 {
+		t.Fatal("liveness and readiness must not ping the database")
+	}
+	requestProbe(t, router, "/healthz/mysql", 200, "ok")
 	unavailable.Store(true)
-	requestProbe(t, router, "/readyz", 503, "not_ready")
+	requestProbe(t, router, "/healthz/mysql", 503, "not_ready")
+	// Every instance shares MySQL: if its failure made them all unready, the gateway would take out every one.
+	requestProbe(t, router, "/readyz", 200, "ok")
 	requestProbe(t, router, "/healthz", 200, "ok")
 	unavailable.Store(false)
-	requestProbe(t, router, "/readyz", 200, "ok")
+	requestProbe(t, router, "/healthz/mysql", 200, "ok")
 	if calls.Load() != 3 {
-		t.Fatalf("expected exactly one ping per readiness request, got %d", calls.Load())
+		t.Fatalf("expected exactly one ping per request, got %d", calls.Load())
 	}
 	if err := pool.PingContext(context.Background()); err != nil {
 		t.Fatal("readiness must leave the shared connection pool usable")
 	}
 }
 
-func TestReadinessUnavailablePool(t *testing.T) {
+func TestMySQLProbeUnavailablePool(t *testing.T) {
 	closed := newProbePool(t, func(context.Context) error { t.Error("closed pool must not call the driver"); return nil })
 	if err := closed.Close(); err != nil {
 		t.Fatal(err)
@@ -131,7 +134,7 @@ func TestReadinessUnavailablePool(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router := newRouter(tc.db, []byte("health-test-only-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil, nil)
-			requestProbe(t, router, "/readyz", 503, "not_ready")
+			requestProbe(t, router, "/healthz/mysql", 503, "not_ready")
 			requestProbe(t, router, "/healthz", 200, "ok")
 		})
 	}
@@ -139,7 +142,7 @@ func TestReadinessUnavailablePool(t *testing.T) {
 
 type probeContextKey struct{}
 
-func TestReadinessTimeout(t *testing.T) {
+func TestMySQLProbeTimeout(t *testing.T) {
 	var cause error
 	pool := newProbePool(t, func(ctx context.Context) error {
 		deadline, ok := ctx.Deadline()
@@ -156,7 +159,7 @@ func TestReadinessTimeout(t *testing.T) {
 		return cause
 	})
 	router := newRouter(database.WrapSQL(pool), []byte("health-test-only-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil, nil)
-	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	request := httptest.NewRequest(http.MethodGet, "/healthz/mysql", nil)
 	request = request.WithContext(context.WithValue(request.Context(), probeContextKey{}, "request-marker"))
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
@@ -166,7 +169,7 @@ func TestReadinessTimeout(t *testing.T) {
 	}
 }
 
-func TestReadinessRequestCancellation(t *testing.T) {
+func TestMySQLProbeRequestCancellation(t *testing.T) {
 	started, done := make(chan struct{}), make(chan struct{})
 	causes := make(chan error, 1)
 	pool := newProbePool(t, func(ctx context.Context) error {
@@ -184,7 +187,7 @@ func TestReadinessRequestCancellation(t *testing.T) {
 	router := newRouter(database.WrapSQL(pool), []byte("health-test-only-jwt-secret-at-least-32-bytes"), newTestFeedCursor(t), newTestStorage(t), nil, false, nil, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	request := httptest.NewRequest(http.MethodGet, "/readyz", nil).WithContext(ctx)
+	request := httptest.NewRequest(http.MethodGet, "/healthz/mysql", nil).WithContext(ctx)
 	response := httptest.NewRecorder()
 	go func() { router.ServeHTTP(response, request); close(done) }()
 	select {

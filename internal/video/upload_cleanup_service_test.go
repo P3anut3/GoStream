@@ -108,7 +108,7 @@ func TestUploadCleanupServiceCleanupOne(t *testing.T) {
 					return tc.deleteError
 				},
 			}
-			done, err := NewUploadCleanupService(repo, videoDir, coverDir).CleanupOne(ctx, 45, before)
+			done, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: videoDir, CoverDir: coverDir}).CleanupOne(ctx, 45, before)
 			if done != tc.wantDone || (err != nil) != tc.wantError {
 				t.Fatalf("expected done=%v error=%v, got done=%v err=%v", tc.wantDone, tc.wantError, done, err)
 			}

@@ -71,7 +71,7 @@ func TestUploadCleanupRunOnceOrderAndPartialFailures(t *testing.T) {
 			return nil
 		},
 	}
-	report, err := NewUploadCleanupService(repo, videoDir, coverDir).RunOnce(ctx, before, 3)
+	report, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: videoDir, CoverDir: coverDir}).RunOnce(ctx, before, 3)
 	if report != (CleanupReport{Succeeded: 2, Skipped: 2, Failed: 2}) {
 		t.Errorf("incorrect report: %+v", report)
 	}
@@ -86,21 +86,21 @@ func TestUploadCleanupRunOnceOrderAndPartialFailures(t *testing.T) {
 
 func TestUploadCleanupRunOnceValidationAndEmpty(t *testing.T) {
 	for _, limit := range []int{-1, 0, 1001} {
-		report, err := NewUploadCleanupService(nil, t.TempDir(), t.TempDir()).RunOnce(context.Background(), time.Now(), limit)
+		report, err := NewUploadCleanupService(nil, DiskFiles{VideoDir: t.TempDir(), CoverDir: t.TempDir()}).RunOnce(context.Background(), time.Now(), limit)
 		if err == nil || report != (CleanupReport{}) {
 			t.Errorf("limit %d must fail before repository access", limit)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if report, err := NewUploadCleanupService(nil, t.TempDir(), t.TempDir()).RunOnce(ctx, time.Now(), 1); !errors.Is(err, context.Canceled) || report != (CleanupReport{}) {
+	if report, err := NewUploadCleanupService(nil, DiskFiles{VideoDir: t.TempDir(), CoverDir: t.TempDir()}).RunOnce(ctx, time.Now(), 1); !errors.Is(err, context.Canceled) || report != (CleanupReport{}) {
 		t.Fatal("pre-canceled run must not access repository")
 	}
 	repo := cleanupRepositoryStub{
 		listDeleting: func(context.Context, int) ([]Upload, error) { return []Upload{}, nil },
 		listExpired:  func(context.Context, time.Time, int) ([]Upload, error) { return []Upload{}, nil },
 	}
-	if report, err := NewUploadCleanupService(repo, t.TempDir(), t.TempDir()).RunOnce(context.Background(), time.Now(), 100); err != nil || report != (CleanupReport{}) {
+	if report, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: t.TempDir(), CoverDir: t.TempDir()}).RunOnce(context.Background(), time.Now(), 100); err != nil || report != (CleanupReport{}) {
 		t.Fatal("empty run must succeed with zero counts")
 	}
 }
@@ -112,7 +112,7 @@ func TestUploadCleanupRunOnceListFailures(t *testing.T) {
 			t.Error("must stop after retry list failure")
 			return nil, nil
 		}}
-		if report, err := NewUploadCleanupService(repo, t.TempDir(), t.TempDir()).RunOnce(context.Background(), time.Now(), 1); !errors.Is(err, first) || report != (CleanupReport{}) {
+		if report, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: t.TempDir(), CoverDir: t.TempDir()}).RunOnce(context.Background(), time.Now(), 1); !errors.Is(err, first) || report != (CleanupReport{}) {
 			t.Fatal("must propagate retry query failure")
 		}
 	})
@@ -122,7 +122,7 @@ func TestUploadCleanupRunOnceListFailures(t *testing.T) {
 			get:          func(context.Context, uint64) (Upload, bool, error) { return Upload{}, false, first },
 			listExpired:  func(context.Context, time.Time, int) ([]Upload, error) { return nil, second },
 		}
-		report, err := NewUploadCleanupService(repo, t.TempDir(), t.TempDir()).RunOnce(context.Background(), time.Now(), 1)
+		report, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: t.TempDir(), CoverDir: t.TempDir()}).RunOnce(context.Background(), time.Now(), 1)
 		if report != (CleanupReport{Failed: 1}) || !errors.Is(err, first) || !errors.Is(err, second) {
 			t.Fatal("must preserve partial report and both causes")
 		}
@@ -155,7 +155,7 @@ func TestUploadCleanupRunOnceCancellation(t *testing.T) {
 					return Upload{}, false, nil
 				},
 			}
-			report, err := NewUploadCleanupService(repo, t.TempDir(), t.TempDir()).RunOnce(ctx, time.Now(), 2)
+			report, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: t.TempDir(), CoverDir: t.TempDir()}).RunOnce(ctx, time.Now(), 2)
 			if calls != 1 || report != (CleanupReport{Skipped: 1}) || !errors.Is(err, context.Canceled) {
 				t.Errorf("cancellation did not stop next item: calls=%d report=%+v err=%v", calls, report, err)
 			}

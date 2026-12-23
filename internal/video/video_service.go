@@ -34,12 +34,16 @@ const loadTimeout = 3 * time.Second
 type VideoService struct {
 	repository VideoRepository
 	cache      VideoCache         // nil 表示没有启用缓存
+	notices    VideoNotices       // nil 表示不通知别的实例
 	loads      singleflight.Group // 合并同一个 ID 的并发回源（只在本进程内有效）
 }
 
 func NewVideoService(repository VideoRepository, cache VideoCache) *VideoService {
 	return &VideoService{repository: repository, cache: cache}
 }
+
+// UseNotices 让视频发布、删除以后通知所有 API 实例，清掉它们进程内缓存里的旧内容。
+func (s *VideoService) UseNotices(notices VideoNotices) { s.notices = notices }
 
 // GetVideo 先查缓存（可能命中"不存在"标记）；未命中时同一个 ID 只回源一次，其余并发请求共享结果。
 func (s *VideoService) GetVideo(ctx context.Context, id uint64) (Video, error) {
@@ -102,6 +106,7 @@ func (s *VideoService) DeleteVideo(ctx context.Context, id, authorID uint64) err
 			slog.WarnContext(ctx, "写入视频删除标记失败，旧缓存会在过期后消失", "error", err)
 		}
 	}
+	s.notify(ctx, id)
 	return nil
 }
 
@@ -112,5 +117,16 @@ func (s *VideoService) Forget(ctx context.Context, id uint64) {
 	}
 	if err := s.cache.Delete(ctx, id); err != nil {
 		slog.WarnContext(ctx, "清除视频缓存失败，过期后会自动恢复", "error", err)
+	}
+	s.notify(ctx, id)
+}
+
+// notify 要在 Redis 里的内容改好以后才调用：别的实例清掉本地缓存，马上就会去读 Redis。
+func (s *VideoService) notify(ctx context.Context, id uint64) {
+	if s.notices == nil {
+		return
+	}
+	if err := s.notices.VideoChanged(ctx, id); err != nil {
+		slog.WarnContext(ctx, "没能通知其他实例，它们的进程内缓存几秒后过期", "error", err, "video_id", id)
 	}
 }

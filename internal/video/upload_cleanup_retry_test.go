@@ -43,7 +43,7 @@ func TestUploadCleanupServiceRetryAfterRecordFailure(t *testing.T) {
 			return nil
 		},
 	}
-	service := NewUploadCleanupService(repo, videoDir, coverDir)
+	service := NewUploadCleanupService(repo, DiskFiles{VideoDir: videoDir, CoverDir: coverDir})
 	if done, err := service.CleanupOne(ctx, 45, time.Now()); done || !errors.Is(err, failure) {
 		t.Fatal("first attempt must preserve record on database failure")
 	}
@@ -101,7 +101,7 @@ func TestUploadCleanupServiceRetryGuards(t *testing.T) {
 					return nil
 				},
 			}
-			done, err := NewUploadCleanupService(repo, videoDir, coverDir).RetryOne(context.Background(), 45)
+			done, err := NewUploadCleanupService(repo, DiskFiles{VideoDir: videoDir, CoverDir: coverDir}).RetryOne(context.Background(), 45)
 			if done || (err != nil) != (tc.lookupError != nil || tc.invalid) {
 				t.Fatalf("unexpected result done=%v err=%v", done, err)
 			}

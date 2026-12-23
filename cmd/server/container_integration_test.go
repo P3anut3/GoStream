@@ -253,14 +253,17 @@ func TestContainerAPIIntegration(t *testing.T) {
 		t.Fatal("container byte-range response incorrect")
 	}
 	t.Log("container HTTP flow verified: register/login, video+cover upload to custom directories, publish, media and Range")
+	// Without MySQL the instance goes on taking requests: its caches answer some of them, and another instance
+	// could not do better, because they all use the same MySQL. /healthz/mysql tells people that it is away.
 	docker("stop", "--timeout", "15", dbName)
-	request("GET", "/readyz", "", nil, "", 503)
+	request("GET", "/healthz/mysql", "", nil, "", 503)
+	request("GET", "/readyz", "", nil, "", 200)
 	request("GET", "/healthz", "", nil, "", 200)
 	docker("start", dbName)
 	waitMySQL()
-	request("GET", "/readyz", "", nil, "", 200)
+	request("GET", "/healthz/mysql", "", nil, "", 200)
 	request("GET", fmt.Sprintf("/videos/%d", published.ID), "", nil, "", 200)
-	t.Log("isolated MySQL stop/restart verified: readiness 200→503→200, API remains alive, data retained")
+	t.Log("isolated MySQL stop/restart verified: /healthz/mysql 200→503→200, the API stays alive and ready, data retained")
 	// No signal override: verify the image's default Docker stop behavior.
 	docker("stop", "--timeout", "8", apiName)
 	if docker("inspect", "--format", "{{.State.ExitCode}}", apiName) != "0" {

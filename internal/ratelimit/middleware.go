@@ -14,7 +14,8 @@ import (
 type KeyFunc func(c *gin.Context) (key string, ok bool)
 
 // ByIP 按客户端 IP 计数，用于还没登录的接口（登录、注册）。
-// 路由器不信任任何代理（SetTrustedProxies(nil)），客户端伪造 X-Forwarded-For 也换不了 IP。
+// 只有从网关来的请求才看它写的 X-Forwarded-For（GOSTREAM_TRUSTED_PROXIES），而网关每次都用真实的地址盖掉这个头，
+// 所以客户端自己写一个 X-Forwarded-For 也换不了 IP。
 func ByIP(c *gin.Context) (string, bool) {
 	ip := c.ClientIP()
 	return "ip:" + ip, ip != ""

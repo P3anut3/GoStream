@@ -1,15 +1,29 @@
 http:
   addr: "127.0.0.1:8080"
+  # 前面网关的 IP 或网段，比如 ["172.16.0.0/12"]。只有从这里来的请求，才相信 X-Forwarded-For 说的客户端 IP。
+  # 空的表示前面没有网关。可以用 GOSTREAM_TRUSTED_PROXIES 覆盖，多个用逗号分开。
+  trusted_proxies: []
+  # 停机：先让 /readyz 回答 503，等 drain_delay（让网关发现），再关端口，最多等 shutdown_timeout 让请求做完。
+  # 本机直接跑，前面没有网关，不用等。可以用 GOSTREAM_DRAIN_DELAY、GOSTREAM_SHUTDOWN_TIMEOUT 覆盖。
+  drain_delay: 0s
+  shutdown_timeout: 5s
 
 # 调试端口（/metrics 和 /debug/pprof）：为空表示不开。本机要看指标、用 pprof 时设 GOSTREAM_DEBUG_ADDR=127.0.0.1:6060，
-# 不要监听在对外的地址上。Compose 里由环境变量设成 0.0.0.0:6060，只映射到宿主机的 127.0.0.1:16060。
+# 不要监听在对外的地址上。Compose 里由环境变量设成 0.0.0.0:6060，每个实例只映射到宿主机 127.0.0.1 上 16060～16069 里的一个端口。
 debug:
   addr: ""
 
+# 上传的视频和封面放在哪里。objects.endpoint 为空时放在本机的这三个目录里，只适合一个 API 实例；
+# 设了 GOSTREAM_S3_ENDPOINT 就放进对象存储（S3 协议），几个实例都能用，这三个目录不再使用。
+# 密钥只走 GOSTREAM_S3_ACCESS_KEY 和 GOSTREAM_S3_SECRET_KEY，不写在这里。
 storage:
   video_dir: "uploads/videos"
   cover_dir: "uploads/covers"
   chunk_dir: "uploads/chunks"
+  objects:
+    endpoint: ""
+    region: "us-east-1"
+    bucket: "gostream-media"
 
 # 为空表示不启用 Redis 缓存；Compose 中由 GOSTREAM_REDIS_ADDR 覆盖，密码只走 GOSTREAM_REDIS_PASSWORD。
 redis:
@@ -22,6 +36,7 @@ redis:
 # GOSTREAM_DB_CONN_MAX_LIFETIME、GOSTREAM_DB_CONN_MAX_IDLE_TIME。改最大连接数时空闲连接数一起改，空闲的不能比上限多。
 database:
   # 最多同时打开 50 个连接，满了的请求排队等；MySQL 默认一共只有 151 个，API、worker（10 个）和清理命令共用。0 表示不限。
+  # 有几个 API 实例时要一起算：Compose 里每个 40 个，发布时最多三个实例，3 × 40 + 10 = 130。
   max_open_conns: 50
   # 和上限一样：用完还回来的连接都留着给下一个请求（驱动 go-sql-driver/mysql 的建议）。至少 1。
   max_idle_conns: 50

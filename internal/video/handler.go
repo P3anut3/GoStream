@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ type Handler struct { // 持有数据库连接池，后续提供处理方法
 	DB             *gorm.DB
 	UploadDir      string
 	CoverDir       string
+	Files          MediaFiles // 保存上传文件的地方；nil 表示放在上面两个目录里
 	CommentService *CommentService
 	LikeService    *LikeService
 	VideoService   *VideoService
@@ -425,7 +425,7 @@ func (h *Handler) Upload(c *gin.Context) {
 		})
 		return
 	}
-	savedName, err := saveVideo(src, h.UploadDir)
+	savedName, err := h.files().Save(ctx, "video", ".mp4", src)
 	if err != nil {
 		slog.ErrorContext(c.Request.Context(), "保存上传文件失败", "error", err)
 		c.JSON(http.StatusInternalServerError, map[string]string{
@@ -439,10 +439,7 @@ func (h *Handler) Upload(c *gin.Context) {
 	if err != nil {
 		slog.ErrorContext(c.Request.Context(), "保存上传记录失败", "error", err)
 		//数据库写入失败，尝试清除本次刚保存的视频
-		path := filepath.Join(h.UploadDir, savedName)
-		if removeErr := os.Remove(path); removeErr != nil {
-			slog.ErrorContext(c.Request.Context(), "清理上传视频失败", "error", removeErr)
-		}
+		h.discardFile(ctx, "video", savedName)
 		c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "视频上传记录 保存失败",
 		})

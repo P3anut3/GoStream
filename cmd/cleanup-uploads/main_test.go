@@ -40,6 +40,7 @@ func TestPreviewNeverExecutesCleanup(t *testing.T) {
 			var cutoff time.Time
 			factory := func() (cleanupRuntime, error) {
 				return cleanupRuntime{
+					chunkNoun: chunkDirs,
 					repository: commandRepository{
 						deleting: func(ctx context.Context, limit int) ([]video.Upload, error) {
 							calls++
@@ -91,6 +92,7 @@ func TestExecuteReportsSuccessAndPartialFailure(t *testing.T) {
 			calls, closed := 0, false
 			factory := func() (cleanupRuntime, error) {
 				return cleanupRuntime{
+					chunkNoun: chunkDirs,
 					runner: commandRunner(func(ctx context.Context, before time.Time, limit int) (video.CleanupReport, error) {
 						calls++
 						if limit != 7 || time.Since(before) < 24*time.Hour {
@@ -161,6 +163,7 @@ func TestPreviewQueryErrorsAndTimeout(t *testing.T) {
 			closed := false
 			factory := func() (cleanupRuntime, error) {
 				return cleanupRuntime{
+					chunkNoun: chunkDirs,
 					repository: commandRepository{
 						deleting: func(ctx context.Context, _ int) ([]video.Upload, error) {
 							if phase == "retry" {
@@ -228,6 +231,7 @@ func TestPreviewListsChunkLeftovers(t *testing.T) {
 			var seen time.Time
 			factory := func() (cleanupRuntime, error) {
 				return cleanupRuntime{
+					chunkNoun:  chunkDirs,
 					repository: emptyRepository(),
 					runner: commandRunner(func(context.Context, time.Time, int) (video.CleanupReport, error) {
 						t.Fatal("preview must not clean uploads")
@@ -286,6 +290,7 @@ func TestWithoutRedisChunkDirectoriesAreLeftAlone(t *testing.T) {
 		t.Run(strings.Join(append([]string{"preview"}, args...), " "), func(t *testing.T) {
 			factory := func() (cleanupRuntime, error) {
 				return cleanupRuntime{
+					chunkNoun:  chunkDirs,
 					repository: emptyRepository(),
 					runner:     commandRunner(func(context.Context, time.Time, int) (video.CleanupReport, error) { return video.CleanupReport{}, nil }),
 					close:      func() {},
@@ -317,6 +322,7 @@ func TestExecuteRemovesChunkDirectoriesAfterUploads(t *testing.T) {
 			var cutoff, chunkNow time.Time
 			factory := func() (cleanupRuntime, error) {
 				return cleanupRuntime{
+					chunkNoun: chunkDirs,
 					runner: commandRunner(func(_ context.Context, before time.Time, _ int) (video.CleanupReport, error) {
 						calls, cutoff = append(calls, "uploads"), before
 						if tc.uploadsFail {

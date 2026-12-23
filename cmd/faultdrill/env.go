@@ -31,9 +31,13 @@ const (
 	kindDetail    = "视频详情"
 	kindMe        = "我的信息 /me"
 	kindLike      = "点赞"
+	kindComment   = "发表评论"
 	kindPublish   = "发布视频"
 	kindLogin     = "登录"
 	kindUpload    = "开始分片上传"
+	kindChunk     = "传一个分片"
+	kindProgress  = "查上传进度"
+	kindMedia     = "看视频文件 /media"
 	kindImpatient = "游客首页（300 毫秒放弃）"
 	kindPatient   = "游客首页（等 30 秒）"
 	kindReady     = "就绪检查 /readyz"
@@ -41,8 +45,8 @@ const (
 	kindStream    = "推送连接"
 )
 
-var kindOrder = []string{kindGuestFeed, kindUserFeed, kindFollowing, kindDetail, kindMe, kindLike, kindPublish, kindLogin, kindUpload,
-	kindImpatient, kindPatient, kindReady, kindLive, kindStream}
+var kindOrder = []string{kindGuestFeed, kindUserFeed, kindFollowing, kindDetail, kindMe, kindLike, kindComment, kindPublish, kindLogin, kindUpload,
+	kindChunk, kindProgress, kindMedia, kindImpatient, kindPatient, kindReady, kindLive, kindStream}
 
 // durations are the lengths of the drills' stretches. RabbitMQ and the worker are away for more than 10 seconds, so that
 // the reader's inbox is no longer believed before they are back.
@@ -55,6 +59,12 @@ type durations struct {
 	workerDown time.Duration // from killing the worker to starting it
 	mysqlDown  time.Duration // MySQL paused
 	lockHold   time.Duration // tables locked
+	// storageDown is how long the object storage is stopped.
+	storageDown time.Duration
+	// instanceDown is how long one of two API instances is away: longer than the 12 seconds that the gateway waits for
+	// an answer, or nobody sees what it does then. observe is how long a release watches a new instance.
+	instanceDown time.Duration
+	observe      time.Duration
 	// lockRequests is the first part of the lock, in which clients give up on requests. It ends more
 	// than lockWaitTimeout before the unlock, so that MySQL's giving up shows before the unlock.
 	lockRequests time.Duration
@@ -63,10 +73,10 @@ type durations struct {
 var (
 	normalDurations = durations{before: 10 * time.Second, after: 20 * time.Second, redisDown: 30 * time.Second,
 		rabbitDown: 60 * time.Second, rabbitHang: 20 * time.Second, workerDown: 15 * time.Second, mysqlDown: 10 * time.Second,
-		lockHold: 15 * time.Second, lockRequests: 8 * time.Second}
+		lockHold: 15 * time.Second, lockRequests: 8 * time.Second, storageDown: 15 * time.Second, instanceDown: 15 * time.Second, observe: 8 * time.Second}
 	quickDurations = durations{before: 3 * time.Second, after: 8 * time.Second, redisDown: 10 * time.Second,
 		rabbitDown: 15 * time.Second, rabbitHang: 12 * time.Second, workerDown: 12 * time.Second, mysqlDown: 5 * time.Second,
-		lockHold: 10 * time.Second, lockRequests: 3 * time.Second}
+		lockHold: 10 * time.Second, lockRequests: 3 * time.Second, storageDown: 10 * time.Second, instanceDown: 14 * time.Second, observe: 3 * time.Second}
 )
 
 // account is a user the drills registered. Its token changes when it signs in again, possibly while
@@ -96,6 +106,8 @@ type drillEnv struct {
 	store    *store
 	d        durations
 	progress io.Writer
+	// rolloutPath is the compiled cmd/rollout; empty means go run.
+	rolloutPath string
 
 	author *account
 	reader *account // follows the author and many others, and so has an inbox for the following feed
@@ -312,14 +324,14 @@ func (e *drillEnv) startLoad(ctx context.Context, p *prober) {
 			if a != nil {
 				token = a.bearer()
 			}
-			return e.api.get(context.Background(), path, token, requestTimeout)
+			return e.api.get(context.Background(), path, token, 0)
 		}
 	}
 	p.every(ctx, kindGuestFeed, 100*time.Millisecond, get("/feed?limit=10", nil))
 	p.every(ctx, kindUserFeed, 500*time.Millisecond, get("/feed?limit=10", e.fans[0]))
 	p.every(ctx, kindDetail, 200*time.Millisecond, func() (int, error) {
 		video := e.videos[e.next.Add(1)%uint64(len(e.videos))]
-		return e.api.get(context.Background(), "/videos/"+strconv.FormatUint(video, 10), "", requestTimeout)
+		return e.api.get(context.Background(), "/videos/"+strconv.FormatUint(video, 10), "", 0)
 	})
 	p.every(ctx, kindMe, time.Second, get("/me", e.fans[1]))
 }

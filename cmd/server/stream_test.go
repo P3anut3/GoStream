@@ -30,7 +30,7 @@ func TestNotificationStreamRoute(t *testing.T) {
 		{name: "the_stream_needs_a_login", hub: notification.NewHub(), want: http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			router := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, tc.hub, nil, nil)
+			router := newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), nil, false, &instance{hub: tc.hub}, nil, nil)
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/notifications/stream", nil))
 			if response.Code != tc.want {
@@ -71,15 +71,15 @@ func TestNotificationStreamThroughRedis(t *testing.T) {
 	secret := []byte("stream-test-only-jwt-secret-at-least-32-bytes")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if newHub(ctx, nil) != nil {
+	if newInstance(ctx, nil).hub != nil {
 		t.Fatal("without Redis there must be no hub, so no stream")
 	}
-	hub := newHub(ctx, redisClient)
+	self := newInstance(ctx, redisClient)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := newServer(listener.Addr().String(), newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), redisClient, false, hub, nil, nil), hub)
+	server := newServer(listener.Addr().String(), newRouter(nil, secret, newTestFeedCursor(t), newTestStorage(t), redisClient, false, self, nil, nil), self.hub)
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	t.Cleanup(func() { server.Close() })

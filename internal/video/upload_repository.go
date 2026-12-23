@@ -111,6 +111,15 @@ func (r *SQLUploadRepository) ListDeleting(ctx context.Context, limit int) ([]Up
 	return uploads, nil
 }
 
+// RemoveMergedVideo 删掉 AddMergedVideo 刚记下的记录：文件没有通过检查，已经删掉了。已经发布的不删。
+func (r *SQLUploadRepository) RemoveMergedVideo(ctx context.Context, userID uint64, savedName string) error {
+	err := r.DB.WithContext(ctx).Where("saved_name = ? AND user_id = ? AND file_type = ? AND status = ?", savedName, userID, "video", "pending").Delete(&Upload{}).Error
+	if err != nil {
+		return fmt.Errorf("删除上传记录失败: %w", err)
+	}
+	return nil
+}
+
 // AddMergedVideo 给 userID 记一条 pending 的视频上传记录，和普通上传写的一样，之后照常发布、照常清理。
 // 这条记录已经有了 (唯一键冲突 1062) 也算成功：合并做第二遍时，上一遍已经写过它。文件名由会话 ID 决定，
 // 会话只属于创建它的用户，所以撞上的只会是同一个用户的同一个文件；就算不是，发布时也会查记录属于谁

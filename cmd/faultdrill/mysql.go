@@ -61,7 +61,7 @@ func (s *store) seedVideos(ctx context.Context, author uint64, n int) ([]uint64,
 	if _, err := s.db.ExecContext(ctx, query.String(), args...); err != nil {
 		return nil, fmt.Errorf("write the videos: %w", err)
 	}
-	ids, err := s.ids(ctx, "SELECT id FROM videos WHERE author_id = ? ORDER BY id", author)
+	ids, err := s.ids(ctx, "SELECT id FROM (SELECT id FROM videos WHERE author_id = ? ORDER BY id DESC LIMIT ?) AS newest ORDER BY id", author, n)
 	if err != nil {
 		return nil, err
 	}
@@ -69,6 +69,14 @@ func (s *store) seedVideos(ctx context.Context, author uint64, n int) ([]uint64,
 		return nil, fmt.Errorf("wrote %d videos, found %d", n, len(ids))
 	}
 	return ids, nil
+}
+
+// comments counts the comments whose text begins with marker, and how many different texts they have.
+func (s *store) comments(ctx context.Context, marker string) (rows, distinct int, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT content) FROM video_comments WHERE content LIKE CONCAT(?, ' %')", marker).Scan(&rows, &distinct)
+	return rows, distinct, err
 }
 
 // ids runs a query for IDs.

@@ -22,8 +22,9 @@ const requestTimeout = 5 * time.Second
 // apiClient sends the drills' requests to the API. Every request has a timeout of its own, carried
 // by its context; the client has none, so that notification streams can stay open.
 type apiClient struct {
-	base   string
-	client *http.Client
+	base    string
+	client  *http.Client
+	timeout time.Duration // of a request that does not bring its own
 }
 
 func newAPIClient(base string) *apiClient {
@@ -36,16 +37,24 @@ func newAPIClient(base string) *apiClient {
 		// it. It must be longer than every request timeout of the drills (30 seconds at most).
 		ResponseHeaderTimeout: 35 * time.Second,
 	}
-	return &apiClient{base: strings.TrimRight(base, "/"), client: &http.Client{Transport: transport}}
+	return &apiClient{base: strings.TrimRight(base, "/"), client: &http.Client{Transport: transport}, timeout: requestTimeout}
 }
 
-// call is one request: body is sent as JSON, a 2xx answer is decoded into out when it is not nil.
+// freshConnections returns a client that opens a new connection for every request. When a connection that was used
+// before is cut, net/http repeats a GET by itself, and a request that the gateway lost would look like a good one.
+func (a *apiClient) freshConnections(timeout time.Duration) *apiClient {
+	transport := a.client.Transport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	return &apiClient{base: a.base, client: &http.Client{Transport: transport}, timeout: timeout}
+}
+
+// call is one request.
 type call struct {
 	method  string
 	path    string
 	token   string
-	body    any
-	out     any
+	body    any // sent as JSON; a []byte is sent as it is
+	out     any // gets a 2xx answer, decoded from JSON; a *[]byte gets it as it is
 	header  http.Header
 	timeout time.Duration
 }
@@ -54,15 +63,18 @@ type call struct {
 // carry the next request; an error means that no complete answer came.
 func (a *apiClient) do(ctx context.Context, c call) (int, error) {
 	if c.timeout <= 0 {
-		c.timeout = requestTimeout
+		c.timeout = a.timeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	var body io.Reader
+	data, raw := c.body.([]byte)
 	if c.body != nil {
-		data, err := json.Marshal(c.body)
-		if err != nil {
-			return 0, err
+		if !raw {
+			var err error
+			if data, err = json.Marshal(c.body); err != nil {
+				return 0, err
+			}
 		}
 		body = bytes.NewReader(data)
 	}
@@ -70,7 +82,7 @@ func (a *apiClient) do(ctx context.Context, c call) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if c.body != nil {
+	if c.body != nil && !raw {
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if c.token != "" {
@@ -85,8 +97,13 @@ func (a *apiClient) do(ctx context.Context, c call) (int, error) {
 	}
 	defer response.Body.Close()
 	if c.out != nil && response.StatusCode/100 == 2 {
-		if err := json.NewDecoder(response.Body).Decode(c.out); err != nil {
-			return response.StatusCode, fmt.Errorf("%s %s: decode the answer: %w", c.method, c.path, err)
+		if file, ok := c.out.(*[]byte); ok {
+			*file, err = io.ReadAll(response.Body)
+		} else if err = json.NewDecoder(response.Body).Decode(c.out); err != nil {
+			err = fmt.Errorf("%s %s: decode the answer: %w", c.method, c.path, err)
+		}
+		if err != nil {
+			return response.StatusCode, err
 		}
 	}
 	if _, err := io.Copy(io.Discard, response.Body); err != nil {
@@ -95,7 +112,7 @@ func (a *apiClient) do(ctx context.Context, c call) (int, error) {
 	return response.StatusCode, nil
 }
 
-// get sends a GET with the given timeout; token may be empty.
+// get sends a GET with the given timeout, 0 meaning the client's own; token may be empty.
 func (a *apiClient) get(ctx context.Context, path, token string, timeout time.Duration) (int, error) {
 	return a.do(ctx, call{method: http.MethodGet, path: path, token: token, timeout: timeout})
 }

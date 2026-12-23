@@ -22,7 +22,8 @@ func ClientClosed(ctx context.Context) bool {
 // AccessLog 在每个请求结束时写一行访问日志：方法、路由模板、实际路径、状态码、响应字节数、耗时、
 // 客户端 IP、用户 ID，以及 ContextHandler 从 ctx 里加上的请求 ID。5xx 记 ERROR，其余记 INFO。
 //   - 不记请求头、查询串和请求体：里面可能有 token、Cookie 和密码。
-//   - 健康检查成功的请求不记：Compose 每隔几秒探测一次，全记下来会把别的日志淹没；失败的照样记。
+//   - 健康检查成功的请求不记：全记下来会把别的日志淹没；失败的照样记。/readyz 一律不记：网关每秒问一次，
+//     它答 503 只说明正在停机，不是出错。
 //   - 客户端已经断开的请求带上 client_closed；如果处理失败（5xx），状态记成 499、级别记 WARN：
 //     失败是因为客户端走了、操作被取消，不是服务器出错，不该拉高 5xx 错误率、触发告警。
 func AccessLog(logger *slog.Logger) gin.HandlerFunc {
@@ -31,7 +32,7 @@ func AccessLog(logger *slog.Logger) gin.HandlerFunc {
 		c.Next()
 		status := c.Writer.Status()
 		path := c.Request.URL.Path // 只有路径，不带 ? 后面的查询串
-		if (path == "/healthz" || path == "/readyz") && status < 300 {
+		if path == "/readyz" || (path == "/healthz" || path == "/healthz/mysql") && status < 300 {
 			return
 		}
 		ctx := c.Request.Context()

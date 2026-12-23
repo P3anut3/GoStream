@@ -3,6 +3,7 @@ import { ApiError, type RequestOptions } from '../api/client'
 import type { VideoUpload } from '../types'
 
 // 分片上传（M5 第三步）：算出整个文件的 MD5 → 建上传会话 → 几片同时传还缺的分片 → 合并。
+// 分片传到哪里由服务端定（会话里的 direct）：直接传给对象存储，视频的内容不经过 API；没有对象存储时传给 API。
 // 会话 ID 按用户记在 localStorage 里：刷新页面后重新选同一个文件，只传还缺的分片。
 // 会话 ID 不是凭证：服务端每个接口都比对用户，别人拿到也用不了。
 
@@ -17,7 +18,12 @@ export interface ChunkSession {
   received: number[]
   state: 'uploading' | 'merging' | 'completed'
   expires_at: string
+  /** 分片直接传给对象存储：先向 API 要每一片的上传地址。 */
+  direct?: boolean
 }
+
+/** 一片的上传地址，15 分钟内有效。地址里有签名，不用（也不能）再带登录的 token。 */
+interface PartAddress { url: string; content_md5: string }
 
 export interface UploadProgress {
   phase: 'hashing' | 'uploading' | 'merging'
@@ -118,7 +124,7 @@ export async function uploadInChunks(file: File, options: ChunkedUploadOptions):
   const { call, signal, userId } = options
   const storage = options.storage === undefined ? defaultStorage() : options.storage
   const report = options.onProgress ?? (() => {})
-  let session = await resume(file, options, storage)
+  let session = await resume(file, options, storage, report)
   if (!session) {
     const md5 = await hashFile(file, signal, report)
     try {
@@ -143,12 +149,15 @@ export async function uploadInChunks(file: File, options: ChunkedUploadOptions):
 
 // resume 找回这个文件之前没传完的会话：没记过、过期了或者对不上时返回 null。服务端暂时用不了（503）
 // 也返回 null，但不忘掉记录：接下来建会话会再试一次，还是不行就改用普通上传。
-async function resume(file: File, options: ChunkedUploadOptions, storage: Store | null): Promise<ChunkSession | null> {
+async function resume(file: File, options: ChunkedUploadOptions, storage: Store | null, report: (progress: UploadProgress) => void): Promise<ChunkSession | null> {
   const saved = savedUploads(storage, options.userId)[fileKey(file)]
   if (!saved) return null
   try {
     const session = await options.call<ChunkSession>(`/uploads/sessions/${saved.id}`, { signal: options.signal })
-    if (session.size === file.size && session.md5 === saved.md5) return session
+    // 直接传给对象存储时，服务端不再核对整个文件的 MD5（每一片的由存储核对），所以接着传以前自己核对一次：
+    // 万一这是另一个文件，只是名字、大小、修改时间都一样，不能把它的分片接在后面。
+    if (session.size === file.size && session.md5 === saved.md5 &&
+      (!session.direct || await hashFile(file, options.signal, report) === session.md5)) return session
   } catch (error) {
     if (error instanceof ApiError && error.status === 503) return null
     if (!(error instanceof ApiError) || error.status !== 404) throw error
@@ -177,7 +186,23 @@ async function finish(file: File, session: ChunkSession, options: ChunkedUploadO
   }
 }
 
-// uploadMissing 同时传 parallel 片还没收到的分片。每片先算这一片的 MD5，放进 X-Chunk-MD5，由服务端校验。
+// putPart 把一片直接传给对象存储。失败都当成"等一会儿可以再试"：地址过期了、存储刚好在重启、网络断了，
+// 重试的时候会重新要一个地址。
+async function putPart(address: PartAddress, body: ArrayBuffer, signal: AbortSignal): Promise<void> {
+  let status = 0
+  try {
+    const response = await fetch(address.url, { method: 'PUT', headers: { 'Content-MD5': address.content_md5 }, body, signal, credentials: 'omit' })
+    if (response.ok) return
+    status = response.status
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+  }
+  signal.throwIfAborted()
+  throw new ApiError(status ? `保存视频的服务没有收下这一片（${status}），请稍后再试` : '无法连接服务，请检查网络并确认 GoStream 正在运行', status ? 503 : 0)
+}
+
+// uploadMissing 同时传 parallel 片还没收到的分片。每片先算这一片的 MD5，由收下它的一方校验：API 看 X-Chunk-MD5，
+// 对象存储看 Content-MD5。
 // 网络错误和 503 最多重试 3 次（等 1、2、4 秒），429 按服务端给的 Retry-After 等；别的错误马上停下，
 // 同时取消正在传的其他分片。409 说明已经开始合并了（比如在另一个标签页），交给合并那一步。
 async function uploadMissing(file: File, session: ChunkSession, options: ChunkedUploadOptions, report: (progress: UploadProgress) => void) {
@@ -197,11 +222,15 @@ async function uploadMissing(file: File, session: ChunkSession, options: Chunked
   const send = async (index: number): Promise<boolean> => {
     const start = index * session.chunk_size
     const body = await file.slice(start, start + length(index)).arrayBuffer()
-    const headers = { 'X-Chunk-MD5': SparkMD5.ArrayBuffer.hash(body) }
+    const md5 = SparkMD5.ArrayBuffer.hash(body)
     for (let retry = 0; ; retry++) {
       stop.signal.throwIfAborted()
       try {
-        await call<void>(`/uploads/sessions/${session.session_id}/chunks/${index}`, { method: 'PUT', body, headers, signal: stop.signal })
+        if (session.direct) {
+          await putPart(await call<PartAddress>(`/uploads/sessions/${session.session_id}/parts/${index}`, { method: 'POST', body: { md5 }, signal: stop.signal }), body, stop.signal)
+        } else {
+          await call<void>(`/uploads/sessions/${session.session_id}/chunks/${index}`, { method: 'PUT', body, headers: { 'X-Chunk-MD5': md5 }, signal: stop.signal })
+        }
         return true
       } catch (error) {
         if (error instanceof ApiError && error.status === 409) return false

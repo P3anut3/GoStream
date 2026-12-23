@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,10 @@ import (
 // newTestChunkRouter serves the chunk routes of service as userID, as the JWT middleware would;
 // userID 0 stands for a route that forgot the middleware.
 func newTestChunkRouter(service *ChunkService, userID uint64) *gin.Engine {
+	return newTestChunkRouterWith(NewChunkHandler(service), userID)
+}
+
+func newTestChunkRouterWith(handler *ChunkHandler, userID uint64) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -25,9 +30,9 @@ func newTestChunkRouter(service *ChunkService, userID uint64) *gin.Engine {
 			c.Set("userID", userID)
 		}
 	})
-	handler := NewChunkHandler(service)
 	router.POST("/uploads/sessions", handler.Start)
 	router.GET("/uploads/sessions/:id", handler.Status)
+	router.POST("/uploads/sessions/:id/parts/:index", handler.SignChunk)
 	router.PUT("/uploads/sessions/:id/chunks/:index", handler.UploadChunk)
 	router.DELETE("/uploads/sessions/:id", handler.Cancel)
 	router.POST("/uploads/sessions/:id/complete", handler.Complete)
@@ -61,7 +66,7 @@ func expectChunkSession(t *testing.T, response *httptest.ResponseRecorder, sessi
 	want := map[string]string{
 		"session_id": `"` + session.ID + `"`, "filename": `"` + session.Filename + `"`, "size": "10485761",
 		"chunk_size": "5242880", "chunks": "3", "md5": `"` + testMD5 + `"`, "received": received,
-		"state": `"uploading"`, "expires_at": `"2026-11-17T09:00:00Z"`,
+		"state": `"uploading"`, "expires_at": `"2026-11-17T09:00:00Z"`, "direct": strconv.FormatBool(session.ObjectUpload != ""),
 	}
 	if got := slices.Sorted(maps.Keys(fields)); !slices.Equal(got, slices.Sorted(maps.Keys(want))) {
 		t.Fatalf("the session must have exactly the fields %v, got %v", slices.Sorted(maps.Keys(want)), got)

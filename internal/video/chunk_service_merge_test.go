@@ -18,10 +18,18 @@ import (
 // fakeUploads records the merged videos it is asked to record; err, when set, fails every call, and
 // onAdd runs in every call before it returns. It is safe for concurrent use.
 type fakeUploads struct {
-	mu    sync.Mutex
-	added []string // "userID savedName" of every call, in order
-	onAdd func(ctx context.Context, savedName string)
-	err   error
+	mu      sync.Mutex
+	added   []string // "userID savedName" of every call, in order
+	removed []string // the same for RemoveMergedVideo
+	onAdd   func(ctx context.Context, savedName string)
+	err     error
+}
+
+func (f *fakeUploads) RemoveMergedVideo(_ context.Context, userID uint64, savedName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed = append(f.removed, fmt.Sprintf("%d %s", userID, savedName))
+	return nil
 }
 
 func (f *fakeUploads) AddMergedVideo(ctx context.Context, userID uint64, savedName string) error {
